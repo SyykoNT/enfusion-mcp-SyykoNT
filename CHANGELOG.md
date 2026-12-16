@@ -2,6 +2,13 @@
 
 What changed for users, newest first. Full release notes are on the [releases page](https://github.com/SyykoNT/enfusion-mcp-SyykoNT/releases). What this fork changed since enfusion-mcp-BK is in [docs/SINCE-BK.md](docs/SINCE-BK.md).
 
+## 0.17.1 (2026-12-16)
+
+No code changes. The npm package gets the new README.
+
+- New README.
+- Linux CI runs the Windows-only tests only on Windows, and the tests no longer assume one time zone.
+
 ## 0.17.0 (2026-12-15)
 
 ### Before you update
