@@ -23,16 +23,34 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function expectPresetNames(block: string, toolsets: typeof TOOLSETS): void {
+function expectPresetNames(block: string, toolsets: Readonly<Record<string, readonly string[]>>): void {
   const sections = block.trim().split(/(?=^### )/m);
-  const parsed = sections.map((section) => [
-    section.match(/^### `([^`]+)`\n/)?.[1],
-    [...section.matchAll(/^\| `([^`]+)` \|$/gm)].map(([, name]) => name).sort(),
-  ]);
-  expect(parsed).toEqual(Object.entries(toolsets).map(
+  const listed = new Map<string, string[]>();
+  for (const section of sections) {
+    const preset = section.match(/^### `([^`]+)`\n/)?.[1] ?? "";
+    const base = section.match(/^Everything in \[`([^`]+)`\]\(#\1\), plus:$/m)?.[1];
+    const own = [...section.matchAll(/^\| `([^`]+)` \|$/gm)].map(([, name]) => name);
+    expect(own.filter((name) => base !== undefined && listed.get(base)?.includes(name))).toEqual([]);
+    listed.set(preset, [...(base === undefined ? [] : listed.get(base) ?? []), ...own].sort());
+  }
+  expect([...listed]).toEqual(Object.entries(toolsets).map(
     ([preset, names]) => [preset, [...names].sort()],
   ));
 }
+
+it("lists each preset as the largest earlier preset it contains plus its own tools", () => {
+  const block = toolsetsDoc(TOOLSETS);
+  expect(block).toContain("### `coalition`\n\nEverything in [`missions`](#missions), plus:\n");
+  expect(block).toContain("### `missions`\n\nEverything in [`core`](#core), plus:\n");
+  expect(block).toContain("### `modding`\n\nEverything in [`core`](#core), plus:\n");
+  expect(block).not.toMatch(/### `core`\n\nEverything/);
+  const coalition = block.slice(block.indexOf("### `coalition`"));
+  expect([...coalition.matchAll(/^\| `([^`]+)` \|$/gm)].map(([, name]) => name)).toEqual([
+    "coalition_doctor", "coalition_pr_synopsis", "gearscript_inspect", "mission_border", "mission_git", "mission_inspect",
+    "mission_names", "mission_pr_draft", "mission_preflight", "mission_qa_lint", "mission_test_addon", "mission_validate",
+    "server_params",
+  ]);
+});
 
 it("pins the marker pair, generated block and actual tool names for each preset", () => {
   const doc = readFileSync(realDoc, "utf8").replaceAll("\r\n", "\n");

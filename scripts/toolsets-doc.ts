@@ -7,14 +7,30 @@ type Toolsets = Readonly<Record<string, readonly string[]>>;
 const start = "<!-- toolsets:start -->";
 const end = "<!-- toolsets:end -->";
 
+export function presetBase(toolsets: Toolsets, preset: string): string | undefined {
+  const names = new Set(toolsets[preset]);
+  let base: string | undefined;
+  for (const [other, list] of Object.entries(toolsets)) {
+    if (other === preset) break;
+    if (list.length < names.size && list.every((name) => names.has(name)) &&
+        (base === undefined || list.length > toolsets[base].length)) base = other;
+  }
+  return base;
+}
+
 export function toolsetsDoc(toolsets: Toolsets): string {
-  return Object.entries(toolsets).map(([preset, names]) => [
-    `### \`${preset}\``,
-    "",
-    "| Tool |",
-    "|---|",
-    ...names.map((name) => `| \`${name}\` |`),
-  ].join("\n")).join("\n\n");
+  return Object.entries(toolsets).map(([preset, names]) => {
+    const base = presetBase(toolsets, preset);
+    const inherited = new Set(base === undefined ? [] : toolsets[base]);
+    return [
+      `### \`${preset}\``,
+      "",
+      ...(base === undefined ? [] : [`Everything in [\`${base}\`](#${base}), plus:`, ""]),
+      "| Tool |",
+      "|---|",
+      ...names.filter((name) => !inherited.has(name)).map((name) => `| \`${name}\` |`),
+    ].join("\n");
+  }).join("\n\n");
 }
 
 export function writeToolsetsDoc(path: string, toolsets: Toolsets): void {

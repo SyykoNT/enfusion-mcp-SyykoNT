@@ -10,7 +10,7 @@ A tool with an `action` argument runs its read action when `action` is left out;
 
 ## Toolsets
 
-`all` is the default and leaves the eligible tool list unchanged unless `ENFUSION_TOOLS` adjusts it. The `coalition` preset does not turn on `ENFUSION_COALITION_TOOLS`. The tables below show the named lists before session restrictions and adjustments. See [Configuration](CONFIGURATION.md#toolsets) for how the settings apply.
+`all` is the default and leaves the eligible tool list unchanged unless `ENFUSION_TOOLS` adjusts it. The `coalition` preset is `missions` plus the [COALITION tools](COALITION.md#tools), and it does not turn on `ENFUSION_COALITION_TOOLS`: without that setting it lists only the `missions` tools. Each table below lists only the tools a preset adds to the one it names. The tables show the named lists before session restrictions and adjustments. See [Configuration](CONFIGURATION.md#toolsets) for how the settings apply.
 
 <!-- toolsets:start -->
 
@@ -54,50 +54,30 @@ A tool with an `action` argument runs its read action when `action` is left out;
 
 ### `modding`
 
+Everything in [`core`](#core), plus:
+
 | Tool |
 |---|
 | `addon_deps` |
 | `addon_git_guard` |
 | `animation_graph` |
-| `api_search` |
-| `asset_search` |
 | `building_setup` |
 | `capture_screenshot` |
 | `capture_viewport` |
-| `component_search` |
 | `config_create` |
 | `config_override` |
 | `economy` |
-| `env_check` |
-| `game_browse` |
 | `game_duplicate` |
-| `game_read` |
 | `gamemode_scaffold` |
 | `layer_edit` |
 | `layout_create` |
 | `layout_recipe` |
-| `log_read` |
-| `log_sessions` |
-| `log_watch` |
 | `menu_create` |
-| `mod` |
 | `pak_extract` |
 | `pak_search_text` |
-| `prefab` |
-| `project` |
 | `release_audit` |
-| `resource_resolve` |
-| `script_check` |
-| `script_create` |
-| `script_errors` |
-| `wb_cleanup` |
 | `wb_clipboard` |
-| `wb_close` |
 | `wb_component` |
-| `wb_connect` |
-| `wb_diagnose` |
-| `wb_dialog_action` |
-| `wb_dialogs` |
 | `wb_entity_create` |
 | `wb_entity_delete` |
 | `wb_entity_duplicate` |
@@ -107,70 +87,39 @@ A tool with an `action` argument runs its read action when `action` is left out;
 | `wb_entity_select` |
 | `wb_execute_action` |
 | `wb_handlers` |
-| `wb_knowledge` |
-| `wb_launch` |
 | `wb_layers` |
 | `wb_layout_preview` |
 | `wb_localization` |
-| `wb_open_resource` |
-| `wb_play` |
 | `wb_prefabs` |
 | `wb_projects` |
 | `wb_read_props` |
-| `wb_reload` |
 | `wb_resources` |
-| `wb_save` |
 | `wb_script_editor` |
-| `wb_state` |
-| `wb_stop` |
 | `wb_texture_import` |
 | `wb_undo_redo` |
 | `wb_validate` |
-| `wb_watch` |
-| `wiki_read` |
-| `wiki_search` |
 | `workshop_info` |
 
 ### `missions`
 
+Everything in [`core`](#core), plus:
+
 | Tool |
 |---|
 | `addon_deps` |
-| `api_search` |
-| `asset_search` |
 | `capture_screenshot` |
 | `capture_viewport` |
-| `component_search` |
 | `config_create` |
-| `env_check` |
 | `game` |
-| `game_browse` |
 | `game_duplicate` |
-| `game_read` |
 | `layer_edit` |
-| `log_read` |
-| `log_sessions` |
-| `log_watch` |
 | `mission_server` |
-| `mod` |
 | `pak_search_text` |
-| `prefab` |
-| `project` |
-| `resource_resolve` |
 | `scenario_create` |
 | `scenario_create_conflict` |
-| `script_check` |
-| `script_create` |
-| `script_errors` |
 | `server` |
 | `server_config` |
-| `wb_cleanup` |
-| `wb_close` |
 | `wb_component` |
-| `wb_connect` |
-| `wb_diagnose` |
-| `wb_dialog_action` |
-| `wb_dialogs` |
 | `wb_entity_create` |
 | `wb_entity_delete` |
 | `wb_entity_duplicate` |
@@ -178,46 +127,21 @@ A tool with an `action` argument runs its read action when `action` is left out;
 | `wb_entity_list` |
 | `wb_entity_modify` |
 | `wb_entity_select` |
-| `wb_knowledge` |
-| `wb_launch` |
 | `wb_layers` |
-| `wb_open_resource` |
-| `wb_play` |
 | `wb_prefabs` |
 | `wb_read_props` |
-| `wb_reload` |
-| `wb_save` |
-| `wb_state` |
-| `wb_stop` |
 | `wb_terrain` |
 | `wb_undo_redo` |
-| `wb_watch` |
-| `wiki_read` |
-| `wiki_search` |
 
 ### `coalition`
 
+Everything in [`missions`](#missions), plus:
+
 | Tool |
 |---|
-| `addon_deps` |
-| `api_search` |
-| `asset_search` |
-| `capture_screenshot` |
-| `capture_viewport` |
 | `coalition_doctor` |
 | `coalition_pr_synopsis` |
-| `component_search` |
-| `config_create` |
-| `env_check` |
-| `game` |
-| `game_browse` |
-| `game_duplicate` |
-| `game_read` |
 | `gearscript_inspect` |
-| `layer_edit` |
-| `log_read` |
-| `log_sessions` |
-| `log_watch` |
 | `mission_border` |
 | `mission_git` |
 | `mission_inspect` |
@@ -225,52 +149,9 @@ A tool with an `action` argument runs its read action when `action` is left out;
 | `mission_pr_draft` |
 | `mission_preflight` |
 | `mission_qa_lint` |
-| `mission_server` |
 | `mission_test_addon` |
 | `mission_validate` |
-| `mod` |
-| `pak_search_text` |
-| `prefab` |
-| `project` |
-| `resource_resolve` |
-| `scenario_create` |
-| `scenario_create_conflict` |
-| `script_check` |
-| `script_create` |
-| `script_errors` |
-| `server` |
-| `server_config` |
 | `server_params` |
-| `wb_cleanup` |
-| `wb_close` |
-| `wb_component` |
-| `wb_connect` |
-| `wb_diagnose` |
-| `wb_dialog_action` |
-| `wb_dialogs` |
-| `wb_entity_create` |
-| `wb_entity_delete` |
-| `wb_entity_duplicate` |
-| `wb_entity_inspect` |
-| `wb_entity_list` |
-| `wb_entity_modify` |
-| `wb_entity_select` |
-| `wb_knowledge` |
-| `wb_launch` |
-| `wb_layers` |
-| `wb_open_resource` |
-| `wb_play` |
-| `wb_prefabs` |
-| `wb_read_props` |
-| `wb_reload` |
-| `wb_save` |
-| `wb_state` |
-| `wb_stop` |
-| `wb_terrain` |
-| `wb_undo_redo` |
-| `wb_watch` |
-| `wiki_read` |
-| `wiki_search` |
 
 <!-- toolsets:end -->
 
