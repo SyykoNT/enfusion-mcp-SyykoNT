@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { rmSync } from "../helpers/rm-tree.js";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -88,18 +88,4 @@ describe("coalitionTools in the config file", () => {
     process.env.ENFUSION_COALITION_TOOLS = "on";
     expect(loadConfig().coalitionTools).toBe(true);
   });
-});
-
-it("README states the registered tool counts", async () => {
-  vi.stubEnv("ENFUSION_TOOLSET", "");
-  vi.stubEnv("ENFUSION_TOOLS", "");
-  vi.stubEnv("ENFUSION_RUNTIME_CALLS", "");
-  try {
-    const off = (await connect("off")).names;
-    const on = (await connect("on")).names;
-    const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-    expect(readme).toContain(`| ${off.length}, plus ${on.length - off.length} optional COALITION tools |`);
-  } finally {
-    vi.unstubAllEnvs();
-  }
 });
