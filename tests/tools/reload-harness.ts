@@ -17,7 +17,7 @@ export const FOLDER = "logs_2026-11-29_14-42-14";
 const SECOND = new Date(2026, 10, 29, 14, 42, 14).getTime();
 export const OWNER_CREATED = SECOND + 200;
 
-export const HEADER = ["----------------------------------------------", "Log C:\\logs\\console.log started at 2026-11-29 14:42:14 (2026-11-29 19:42:14 UTC)"];
+export const HEADER = ["----------------------------------------------", `Log C:\\logs\\console.log started at 2026-11-29 14:42:14 (${new Date(SECOND).toISOString().slice(0, 19).replace("T", " ")} UTC)`];
 export const MARK = (name: string) => `14:45:01.389 NETWORK   (E): Failed to call not existing Net API function '${name}'`;
 export const START1 = "14:45:01.837  SCRIPT       : SCRIPT       : Reloading game scripts";
 export const START2 = "14:45:02.409 SCRIPT       : Reloading game scripts";

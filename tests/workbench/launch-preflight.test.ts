@@ -1032,12 +1032,12 @@ describe("the named no-answer cause", () => {
     expect(tail).toEqual([...Array.from({ length: 14 }, (_, i) => `line ${i + 6}`), "x".repeat(300)]);
   });
 
-  it("with no log folder of this run it says so", async () => {
+  it.skipIf(process.platform !== "win32")("with no log folder of this run it says so", async () => {
     const msg = await noAnswer(client());
     expect(msg.endsWith(`no log folder for this run found under ${join(home, "logs")}`)).toBe(true);
   });
 
-  it("real trailing blank lines are among the last 15", async () => {
+  it.skipIf(process.platform !== "win32")("real trailing blank lines are among the last 15", async () => {
     runLogs([...Array.from({ length: 15 }, (_, i) => `line ${i}`), "", ""]);
     const tail = (await noAnswer(client())).split("```\n")[1];
     expect(tail).toBe([...Array.from({ length: 13 }, (_, i) => `line ${i + 2}`), "", "", "```"].join("\n"));

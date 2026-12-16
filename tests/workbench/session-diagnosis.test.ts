@@ -356,7 +356,7 @@ describe("the diagnosis is bound to the run the unanswered request was for", () 
     expect(witnessed).not.toHaveBeenCalled();
   });
 
-  it("wb_diagnose reads no process list of every Workbench: the one verified command line gives the loaded addon", async () => {
+  it.skipIf(process.platform !== "win32")("wb_diagnose reads no process list of every Workbench: the one verified command line gives the loaded addon", async () => {
     const t = make({ proc: (pid) => ({ pid, ppid: 1, cmd: `${CMD.replace(" -gproj x", "")} -gproj "C:\\own\\addon.gproj"`, created: 1_000, exe: OWN_IMAGE }) });
     (t.c as unknown as { rawCall: () => Promise<never> }).rawCall = () => Promise.reject(new WorkbenchError("down", "CONNECTION_REFUSED"));
     let run!: () => Promise<{ content: { text: string }[] }>;

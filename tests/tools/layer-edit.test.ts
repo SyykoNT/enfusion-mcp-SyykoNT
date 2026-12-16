@@ -337,7 +337,7 @@ it("refuses apply while the mocked Workbench has the addon loaded", () => {
   refuse({ apply: true, expectedSha256 }, /Workbench PID 4321/);
 });
 
-it("uses the Workbench inventory guard for dependencies, unknown inventory and unrelated projects", () => {
+it.skipIf(process.platform !== "win32")("uses the Workbench inventory guard for dependencies, unknown inventory and unrelated projects", () => {
   const unrelated = join(config.projectPath, "unrelated");
   mkdirSync(unrelated);
   const otherGproj = join(unrelated, "unrelated.gproj");

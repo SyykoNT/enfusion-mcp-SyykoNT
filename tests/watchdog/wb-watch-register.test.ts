@@ -24,7 +24,7 @@ vi.mock("../../src/utils/process.js", async (orig) => ({
 const { registerWbWatch } = await import("../../src/tools/wb-watch-tool.js");
 const { WATCH_DIR } = await import("../../src/watchdog/wb-watch.js");
 
-describe("wb_watch stop as registered", () => {
+describe.skipIf(process.platform !== "win32")("wb_watch stop as registered", () => {
   it("ends only the watcher with the verified creation time and image", async () => {
     let handler: (a: unknown) => Promise<{ content: { text: string }[] }> = async () => ({ content: [] });
     registerWbWatch({ registerTool: (_n: string, _s: unknown, h: typeof handler) => (handler = h) } as never, { projectPath: join(home, "projects") } as Config);

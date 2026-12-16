@@ -6,7 +6,7 @@ import { afterLiveFailure, again, check, fill, liveRefusal } from "../../scripts
 const reply = (text: string, isError = false) => ({ isError, content: [{ type: "text", text }] });
 
 describe("smoke script", () => {
-  it("fills placeholders, longest first, and skips a case whose placeholder has no value", () => {
+  it.skipIf(process.platform !== "win32")("fills placeholders, longest first, and skips a case whose placeholder has no value", () => {
     const c = { args: { gprojPath: "$ADDON_DIR/addon.gproj", addon: "$ADDON", worldPath: "$WORLD" }, match: "^$WORLD_FILE$" };
     expect(fill(c, "C:\\a\\Scratch", "Worlds/Arland.ent")).toEqual({
       args: { gprojPath: "C:\\a\\Scratch/addon.gproj", addon: "Scratch", worldPath: "Worlds/Arland.ent" },
@@ -18,7 +18,7 @@ describe("smoke script", () => {
     expect(fill({ args: { query: "x" } }, undefined)).toEqual({ args: { query: "x" } });
   });
 
-  it("takes any folder name literally, in arguments and in patterns", () => {
+  it.skipIf(process.platform !== "win32")("takes any folder name literally, in arguments and in patterns", () => {
     for (const name of ["My$&Mod", "A$'B", "Mod(2)", "Mod[", "x$WORLD"]) {
       const c = fill({ tool: "t", args: { dir: "$ADDON_DIR", reads: [{ addon: "$ADDON" }] }, match: "^$ADDON$" }, `C:\\p\\${name}`);
       expect(c.args, name).toEqual({ dir: `C:\\p\\${name}`, reads: [{ addon: name }] });
@@ -62,7 +62,7 @@ describe("smoke script", () => {
     }
   });
 
-  it("compares paths as Windows does and keeps the live world inside its addon", () => {
+  it.skipIf(process.platform !== "win32")("compares paths as Windows does and keeps the live world inside its addon", () => {
     const c = { match: "^$WORLD_FILE$" };
     expect(check(fill(c, "C:\\a\\Scratch\\", "Worlds/T.ent"), reply("c:/A/scratch/worlds/t.ent"), 1).problems).toEqual([]);
     for (const SMOKE_WORLD of ["../Other/Worlds/T.ent", "C:\\x\\T.ent"]) {

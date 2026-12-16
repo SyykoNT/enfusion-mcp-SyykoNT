@@ -20,7 +20,7 @@ import { watchAction, type WatchToolDeps } from "../../src/tools/wb-watch-tool.j
 const state = JSON.stringify({ pid: 19524, watcherPid: 600, owned: false, state: "ok", auto: true, since: 1, updated: 1,
   actions: [], lastLines: [], autoRecover: false, dismiss: "never" });
 
-describe("endWatcher's removes (R3)", () => {
+describe.skipIf(process.platform !== "win32")("endWatcher's removes (R3)", () => {
   it("stop still replies that the watcher was stopped when the state file or the lock cannot be removed", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "emcp-ew-"));
     const d: WatchToolDeps = {

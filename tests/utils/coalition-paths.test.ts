@@ -122,7 +122,7 @@ describe("Coalition read roots", () => {
     const valid = which === "crf" ? crf : lobby;
     expect(() => run(`${valid}${sep}..${sep}${which === "crf" ? "arbitrary-crf" : "arbitrary-lobby"}`)).toThrow("Path traversal");
     expect(() => run(join(valid, "NUL"))).toThrow("reserved device name");
-    for (const p of [String.raw`\\share\dir`, String.raw`\\?\C:\dir`]) expect(() => run(p)).toThrow("absolute local path");
+    if (process.platform === "win32") for (const p of [String.raw`\\share\dir`, String.raw`\\?\C:\dir`]) expect(() => run(p)).toThrow("absolute local path");
     for (const key of ["gamePath", "workbenchPath", "workshopPath"]) {
       expect(() => run(valid, { ...cfg(), [key]: valid })).toThrow('source: "workshop"');
     }

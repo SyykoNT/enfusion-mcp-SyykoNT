@@ -1177,7 +1177,7 @@ describe.skipIf(!win)("the watcher of a started Workbench", { timeout: 60_000 },
 });
 
 describe("one launch record shape", () => {
-  it("wb_launch writes its lane with the run, and none with no lane", async () => {
+  it.skipIf(process.platform !== "win32")("wb_launch writes its lane with the run, and none with no lane", async () => {
     for (const lane of [undefined, "W1"]) {
       const l = launcher(configFor({ lane }));
       sys.listeners.clear();

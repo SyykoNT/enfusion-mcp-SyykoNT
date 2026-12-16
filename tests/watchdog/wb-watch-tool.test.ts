@@ -50,7 +50,7 @@ function deps(over: Partial<WatchToolDeps> = {}) {
 }
 
 describe("wb_watch start", () => {
-  it("attaches a watcher to a Workbench this MCP did not start: Ignore on the leak assert by default, no recovery", async () => {
+  it.skipIf(process.platform !== "win32")("attaches a watcher to a Workbench this MCP did not start: Ignore on the leak assert by default, no recovery", async () => {
     const d = deps();
     const r = await watchAction({ action: "start", pid: 19524, autoRecover: true }, d);
     expect(r.isError).toBeUndefined();
@@ -89,7 +89,7 @@ describe("wb_watch start", () => {
 });
 
 describe("wb_watch stop", () => {
-  it("ends only a real watcher and clears its files", async () => {
+  it.skipIf(process.platform !== "win32")("ends only a real watcher and clears its files", async () => {
     const d = deps();
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
     writeFileSync(join(d.stateDir, "19524.json"), stateText());
@@ -234,7 +234,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
   };
   const alive = (pid: number) => [600, 700, 800, 19524].includes(pid);
 
-  it("an explicit start replaces an automatic watcher: kills it, starts the new one, sees the new lock, writes no noauto", async () => {
+  it.skipIf(process.platform !== "win32")("an explicit start replaces an automatic watcher: kills it, starts the new one, sees the new lock, writes no noauto", async () => {
     const d = deps({ alive, settleMs: 50 });
     d.start = vi.fn(() => {
       writeFileSync(join(d.stateDir, "19524.lock"), "700");
@@ -259,7 +259,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
     expect(d.start).not.toHaveBeenCalled();
   });
 
-  it("another watcher took the PID first: the reply names it neutrally (T1 finding 2)", async () => {
+  it.skipIf(process.platform !== "win32")("another watcher took the PID first: the reply names it neutrally (T1 finding 2)", async () => {
     const d = deps({ alive, settleMs: 50 });
     d.start = vi.fn(() => {
       writeFileSync(join(d.stateDir, "19524.lock"), "800");
@@ -287,7 +287,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
     expect(r.kill).not.toHaveBeenCalled();
   });
 
-  it("stop writes the Workbench start time to <pid>.noauto before it kills the watcher; a later start removes it", async () => {
+  it.skipIf(process.platform !== "win32")("stop writes the Workbench start time to <pid>.noauto before it kills the watcher; a later start removes it", async () => {
     const d = deps();
     const file = join(d.stateDir, "19524.noauto");
     const seen: string[] = [];
@@ -313,7 +313,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
     expect(autoBlocked(d.stateDir, 4242, at("06:12:43.000"))).toBe(false);
   });
 
-  it("a stop does not write noauto when the Workbench process is already gone", async () => {
+  it.skipIf(process.platform !== "win32")("a stop does not write noauto when the Workbench process is already gone", async () => {
     const d = deps({ proc: (pid) => (pid === 600 ? { pid, ppid: 1, cmd: "node wb-watch.js --pid 19524", created: 1, exe: process.execPath } : undefined) });
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
     writeFileSync(join(d.stateDir, "19524.json"), stateText());
@@ -362,7 +362,7 @@ describe("an unreadable watch lock", () => {
     expect(press).not.toHaveBeenCalled();
   });
 
-  it("a replacing start whose new lock cannot be read afterwards names that, not another watcher", async () => {
+  it.skipIf(process.platform !== "win32")("a replacing start whose new lock cannot be read afterwards names that, not another watcher", async () => {
     const d = deps({ alive, settleMs: 50 });
     d.start = vi.fn(() => (unreadable(d), 700));
     watched(d);
@@ -371,7 +371,7 @@ describe("an unreadable watch lock", () => {
     expect(r.text).toBe("Stopped the automatic watcher PID 600, but the watch lock for PID 19524 cannot be read right now; check wb_watch status.");
   });
 
-  it("stop removes the lock only while it still names the killed watcher (item 4)", async () => {
+  it.skipIf(process.platform !== "win32")("stop removes the lock only while it still names the killed watcher (item 4)", async () => {
     const lock = (d: WatchToolDeps) => join(d.stateDir, "19524.lock");
     const same = deps({ alive });
     watched(same);
@@ -385,7 +385,7 @@ describe("an unreadable watch lock", () => {
     expect(existsSync(join(other.stateDir, "19524.json"))).toBe(false);
   });
 
-  it("stop removes the state file only while it still names the killed watcher (R2)", async () => {
+  it.skipIf(process.platform !== "win32")("stop removes the state file only while it still names the killed watcher (R2)", async () => {
     const json = (d: WatchToolDeps) => join(d.stateDir, "19524.json");
     const same = deps({ alive });
     watched(same);

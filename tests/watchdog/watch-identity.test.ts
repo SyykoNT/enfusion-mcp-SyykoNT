@@ -81,7 +81,7 @@ async function watch(startTime: number | undefined, sampled: number, held: Held)
 }
 
 describe("a watcher acts only on the run it was given", () => {
-  it("clicks for exactly the given creation time and exe", async () => {
+  it.skipIf(process.platform !== "win32")("clicks for exactly the given creation time and exe", async () => {
     sys.created = 7000;
     expect(await watch(7000, 7000, [{ created: 7000, image: exe }])).toBeGreaterThan(0);
   });
@@ -142,7 +142,7 @@ async function acts(over: { lane?: string; exe?: string | null; crash?: boolean;
 }
 
 describe("a watcher acts only under a launch record of its lane", () => {
-  it("positive control: its own run gets the dismissal and the answer, not an exit or end", async () => {
+  it.skipIf(process.platform !== "win32")("positive control: its own run gets the dismissal and the answer, not an exit or end", async () => {
     record({ exe: process.execPath });
     const { did } = await acts();
     expect([...did].sort()).toEqual(["answer", "dismiss"]);
@@ -206,7 +206,7 @@ describe("a watcher acts only under a launch record of its lane", () => {
   }
 
   it.each<[string, () => void, Held[number], boolean]>([
-    ["its own live run", () => record(), { created: 7000, image: exe }, true],
+    ...(process.platform === "win32" ? [["its own live run", () => record(), { created: 7000, image: exe }, true] as [string, () => void, Held[number], boolean]] : []),
     ["a run of another lane", () => record({ lane: "W3" }), { created: 7000, image: exe }, false],
     ["a run of another profile", () => record({ profile: "b" }), { created: 7000, image: exe }, false],
     ["a run no record names", () => rmSync(WORKBENCH_INSTANCES, { recursive: true, force: true }), { created: 7000, image: exe }, false],

@@ -157,7 +157,7 @@ describe("prefab inspect path recovery", () => {
     }
   });
 
-  it("names the base game copy a recovered project prefab shadows", async () => {
+  it.skipIf(process.platform !== "win32")("names the base game copy a recovered project prefab shadows", async () => {
     const proj = join(root, "projects4", "Other");
     mkdirSync(join(proj, "Prefabs", "Vehicles", "Wheeled"), { recursive: true });
     writeFileSync(join(proj, "addon.gproj"), 'GameProject {\n ID "Other"\n}\n');

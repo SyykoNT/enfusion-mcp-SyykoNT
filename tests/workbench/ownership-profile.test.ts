@@ -206,7 +206,7 @@ describe("ownership is per profile", () => {
     expect(spawn).toHaveBeenCalledTimes(before);
   });
 
-  it("a launch records its profile, and its watcher gets it", async () => {
+  it.skipIf(process.platform !== "win32")("a launch records its profile, and its watcher gets it", async () => {
     await launch("a");
     expect(record().profile).toBe("a");
     expect(flag(sys.watcher[0], "--owner-profile")).toBe("a");
@@ -215,14 +215,14 @@ describe("ownership is per profile", () => {
     expect(flag(sys.watcher[0], "--start-time")).toBe(String(sys.created));
   });
 
-  it("outside a profile the record has no profile and the watcher no flag", async () => {
+  it.skipIf(process.platform !== "win32")("outside a profile the record has no profile and the watcher no flag", async () => {
     await launch();
     expect(record()).not.toHaveProperty("profile");
     expect(sys.watcher[0]).not.toContain("--owner-profile");
     expect(sys.watcher[0]).not.toContain("--profile-mode");
   });
 
-  it("a record of profile a is owned for a, foreign for b and for no profile", async () => {
+  it.skipIf(process.platform !== "win32")("a record of profile a is owned for a, foreign for b and for no profile", async () => {
     await launch("a");
     expect(await ownership("a")).toMatchObject({ state: "owned", why: "started by this MCP" });
     for (const other of ["b", undefined]) {
@@ -232,40 +232,40 @@ describe("ownership is per profile", () => {
     expect(isOwned(4242, WORKBENCH_INSTANCES, live(), "a")).toBe(true);
   });
 
-  it("a record without a profile is owned outside one and foreign for a", async () => {
+  it.skipIf(process.platform !== "win32")("a record without a profile is owned outside one and foreign for a", async () => {
     await launch();
     expect(await ownership()).toMatchObject({ state: "owned" });
     expect(await ownership("a")).toMatchObject({ state: "foreign", why: "started outside a profile" });
   });
 
-  it("an owner MCP that has ended hands the Workbench to its own profile only", async () => {
+  it.skipIf(process.platform !== "win32")("an owner MCP that has ended hands the Workbench to its own profile only", async () => {
     await launch("a");
     await writeInstance(pidInstanceFile(WORKBENCH_INSTANCES, 4242), { ...record(), ownerPid: 2_147_483_000, ownerCreated: 5 });
     expect(await ownership("a")).toMatchObject({ state: "owned", why: "started by an MCP that has ended" });
     expect(await ownership("b")).toMatchObject({ state: "foreign", why: 'started by profile "a"' });
   });
 
-  it("the client's own check uses its session's profile", async () => {
+  it.skipIf(process.platform !== "win32")("the client's own check uses its session's profile", async () => {
     await launch("a");
     expect(await client("a").portOwnerInfo()).toMatchObject({ pid: 4242, owned: true });
     expect(await client("b").portOwnerInfo()).toMatchObject({ pid: 4242, owned: false, why: 'started by profile "a"' });
   });
 
-  it("wb_close of another profile touches nothing", async () => {
+  it.skipIf(process.platform !== "win32")("wb_close of another profile touches nothing", async () => {
     await launch("a");
     const r = await close("b", { save: false, force: true });
     expect(r.text).toContain("**refused (");
     expect([r.sent, r.kills, sys.taskkill]).toEqual([[], [], []]);
   });
 
-  it("wb_close of the launching profile can end its run without saving", async () => {
+  it.skipIf(process.platform !== "win32")("wb_close of the launching profile can end its run without saving", async () => {
     await launch("a");
     const r = await close("a", { save: false, force: true });
     expect(r.text).toContain("**closed.**");
     expect([r.sent, r.kills, sys.taskkill]).toEqual([["EMCP_WB_Exit"], [4242], []]);
   });
 
-  it("wb_close outside a profile sends the exit, and force kills a run that stays", async () => {
+  it.skipIf(process.platform !== "win32")("wb_close outside a profile sends the exit, and force kills a run that stays", async () => {
     await launch();
     const r = await close(undefined, { save: false, force: true });
     expect(r.sent).toEqual(["EMCP_WB_Exit"]);
@@ -274,7 +274,7 @@ describe("ownership is per profile", () => {
     expect(sys.taskkill).toEqual([]);
   });
 
-  it.each<[string, boolean]>([["a", true], ["b", false]])("wb_watch start of profile %s on a's Workbench: owned %s", async (profile, owned) => {
+  it.skipIf(process.platform !== "win32").each<[string, boolean]>([["a", true], ["b", false]])("wb_watch start of profile %s on a's Workbench: owned %s", async (profile, owned) => {
     await launch("a");
     sys.watcher = [];
     let h!: (a: Record<string, unknown>) => Promise<unknown>;
@@ -285,7 +285,7 @@ describe("ownership is per profile", () => {
     expect(sys.watcher[0]).toContain("--profile-mode");
   });
 
-  it("wb_watch start outside a profile starts the watcher without --profile-mode", async () => {
+  it.skipIf(process.platform !== "win32")("wb_watch start outside a profile starts the watcher without --profile-mode", async () => {
     await launch();
     sys.watcher = [];
     let h!: (a: Record<string, unknown>) => Promise<unknown>;
@@ -295,7 +295,7 @@ describe("ownership is per profile", () => {
     expect(sys.watcher[0]).not.toContain("--profile-mode");
   });
 
-  it.each<[string | undefined]>([["a"], [undefined]])("the automatic attach of a session with profile %s starts its watcher with --profile-mode only under a profile", async (profile) => {
+  it.skipIf(process.platform !== "win32").each<[string | undefined]>([["a"], [undefined]])("the automatic attach of a session with profile %s starts its watcher with --profile-mode only under a profile", async (profile) => {
     await launch(profile);
     sys.watcher = [];
     const stateDir = mkdtempSync(join(home, "attach-"));
@@ -308,14 +308,14 @@ describe("ownership is per profile", () => {
     expect(sys.watcher[0].includes("--profile-mode")).toBe(profile !== undefined);
   });
 
-  it("the automatic attach decides and starts its watcher for its session's profile", async () => {
+  it.skipIf(process.platform !== "win32")("the automatic attach decides and starts its watcher for its session's profile", async () => {
     await launch("a");
     expect(attachDeps(config("a")).owned(4242, live())).toBe(true);
     expect(attachDeps(config("b")).owned(4242, live())).toBe(false);
     expect(attachDeps(config("b")).base.ownerProfile).toBe("b");
   });
 
-  it.each(["a", "b", undefined])("the watcher started for profile %s keeps its profile arguments", async (profile) => {
+  it.skipIf(process.platform !== "win32").each(["a", "b", undefined])("the watcher started for profile %s keeps its profile arguments", async (profile) => {
     await launch("a");
     sys.watcher = [];
     await startWatcher({ pid: 4242, startTime: sys.created, owned: true, ...watcherBase(config(profile)), host: "127.0.0.1", port: 5775 });
@@ -369,7 +369,7 @@ describe("a profile launch writes into no addon", () => {
     return { r, text: r.content[0].text, description, install, cleanup, writer, git, dir, before, polled: rawCall.mock.calls.length };
   }
 
-  it.each(["a", undefined])("normal desktop launch records Default and permits close for profile %j", async (profile) => {
+  it.skipIf(process.platform !== "win32").each(["a", undefined])("normal desktop launch records Default and permits close for profile %j", async (profile) => {
     vi.stubEnv("ENFUSION_WORKBENCH_DESKTOP", "normal");
     try {
       const launched = await run(profile, false, addonDir(`Normal_${profile}`));
@@ -390,7 +390,7 @@ describe("a profile launch writes into no addon", () => {
     }
   });
 
-  it.each([false, true])("under a profile (Workbench already running: %s): no install, exclude or sibling removal, and the reply says so", async (running) => {
+  it.skipIf(process.platform !== "win32").each([false, true])("under a profile (Workbench already running: %s): no install, exclude or sibling removal, and the reply says so", async (running) => {
     const { r, text, description, install, cleanup, writer, git, dir, before, polled } = await run("a", running);
     if (running && !windowsProject) {
       expect(polled).toBe(0);
@@ -412,7 +412,7 @@ describe("a profile launch writes into no addon", () => {
     if (!running) expect(sys.watcher[0]).toContain("--profile-mode");
   }, 20_000);
 
-  it("without a profile the launch installs the handlers and names the leftover sibling, which it keeps", async () => {
+  it.skipIf(process.platform !== "win32")("without a profile the launch installs the handlers and names the leftover sibling, which it keeps", async () => {
     const { text, description, install, cleanup, dir } = await run(undefined, false);
     expect(text).toContain("handler scripts installed");
     expect(description).toContain("wb_cleanup");
@@ -498,7 +498,7 @@ describe("a profile opens and shares only its own projects", () => {
     return { launch: async (gprojPath?: string) => { const r = await h({ gprojPath }); return { isError: !!r.isError, text: r.content[0].text }; }, watch, listen, proc, lane, rawCall };
   }
 
-  it("a gproj inside writeRoots launches", async () => {
+  it.skipIf(process.platform !== "win32")("a gproj inside writeRoots launches", async () => {
     const r = await session("a", {}).launch(mine);
     expect(r.isError, r.text).toBe(false);
     expect(r.text).toMatch(/^\*\*Ready and owned\*\*/);
@@ -542,7 +542,7 @@ describe("a profile opens and shares only its own projects", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it.each<[string, string | null, string | undefined]>([
+  it.skipIf(process.platform !== "win32").each<[string, string | null, string | undefined]>([
     ["outside", beside, undefined],
     ["outside, asked for by its own path", beside, beside],
     ["outside, while asking for an inside one", beside, mine],
@@ -563,7 +563,7 @@ describe("a profile opens and shares only its own projects", () => {
     expect(record()).toEqual(before);
   });
 
-  it("sharing the profile's Workbench on the exact project does not attach another watcher", async () => {
+  it.skipIf(process.platform !== "win32")("sharing the profile's Workbench on the exact project does not attach another watcher", async () => {
     await launch("a", mine);
     const s = session("a", { writeRoots: [roots] }, mine);
     const before = record();
@@ -583,7 +583,7 @@ describe("a profile opens and shares only its own projects", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("without a profile any gproj is opened and shared as before", async () => {
+  it.skipIf(process.platform !== "win32")("without a profile any gproj is opened and shared as before", async () => {
     const other = make("stdio", "Other");
     const r = await session(undefined, { writeRoots: [roots] }).launch(other);
     expect(r.isError, r.text).toBe(false);

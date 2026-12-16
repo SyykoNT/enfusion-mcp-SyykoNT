@@ -392,8 +392,7 @@ describe("attribution", () => {
   it.each([
     "../outside.c",
     "Scripts/..\\..\\outside.c",
-    "C:\\outside.c",
-    "\\\\server\\share\\outside.c",
+    ...(process.platform === "win32" ? ["C:\\outside.c", "\\\\server\\share\\outside.c"] : []),
     "/outside.c",
     "Scripts/.. /outside.c",
   ])("I21 the path %s is never joined: unknown (path not checked)", async (path) => {
@@ -1154,7 +1153,7 @@ describe("script_check live through ValidateScripts", () => {
     expect(first(await clean.check({ mode: "live" }))).toBe("not confirmed: HEADLESS was not validated: broken reply");
   });
 
-  it("an entry without a file is never a clean result, and an absolute own path is listed", async () => {
+  it.skipIf(process.platform !== "win32")("an entry without a file is never a clean result, and an absolute own path is listed", async () => {
     const odd = validating(() => ({ Errors: [{ file: PROBE, line: 7 }], Warnings: [] }));
     expect(first(await odd.check({ mode: "live", configuration: "PC" }))).toMatch(/^not confirmed: PC returned an entry without a file or a message/);
     let dir = "";

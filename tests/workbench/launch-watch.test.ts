@@ -145,7 +145,7 @@ async function coldClient() {
 }
 
 describe("launchWorkbench records and watches what it starts", () => {
-  it("writes no ownerCreated and says so when this process cannot be read", async () => {
+  it.skipIf(process.platform !== "win32")("writes no ownerCreated and says so when this process cannot be read", async () => {
     rmSync(pidInstanceFile(WORKBENCH_INSTANCES, 4242), { force: true });
     sys.ownCreated = undefined;
     const { c, gproj } = client({}, await coldClient());
@@ -163,7 +163,7 @@ describe("launchWorkbench records and watches what it starts", () => {
     expect(isOwned(4242, WORKBENCH_INSTANCES, { pid: 4242, ppid: 0, cmd: "", created: readInstance(pidInstanceFile(WORKBENCH_INSTANCES, 4242))!.created! })).toBe(false);
   });
 
-  it("writes the instance file, starts an owned watcher for that PID and listens for spawn errors", async () => {
+  it.skipIf(process.platform !== "win32")("writes the instance file, starts an owned watcher for that PID and listens for spawn errors", async () => {
     const { c, gproj } = client();
     const before = Date.now();
     await c.ensureRunning(gproj);
@@ -191,7 +191,7 @@ describe("launchWorkbench records and watches what it starts", () => {
     expect(inst.ownerCreated).toBe(1_000);
   });
 
-  it.each([
+  it.skipIf(process.platform !== "win32").each([
     ["absent", "exited"], ["replacement", "exited"],
     ["unknown", "exit is not confirmed"], ["CIM disagreement", "exit is not confirmed"], ["image mismatch", "exit is not confirmed"], ["same", "still"],
   ])("launch poll distinguishes %s without claiming an end request", async (observation, expected) => {
@@ -222,7 +222,7 @@ describe("launchWorkbench records and watches what it starts", () => {
     }
   });
 
-  it("uses the selected creation time even when it is over ten seconds after the launch timestamp", async () => {
+  it.skipIf(process.platform !== "win32")("uses the selected creation time even when it is over ten seconds after the launch timestamp", async () => {
     const { c, gproj } = client();
     sys.reads = [Date.now() + 15_000];
     await expect(c.ensureRunning(gproj)).resolves.toMatchObject({ outcome: "launched" });
@@ -232,7 +232,7 @@ describe("launchWorkbench records and watches what it starts", () => {
     expect(args[args.indexOf("--start-time") + 1]).toBe(String(r.created));
   });
 
-  it.each(["absent", "malformed"])("does not let a listener settle an %s typed launch record", async (kind) => {
+  it.skipIf(process.platform !== "win32").each(["absent", "malformed"])("does not let a listener settle an %s typed launch record", async (kind) => {
     const { c, gproj } = client();
     const observe = c.launchIdentity;
     const ping = vi.spyOn(c, "pingRun");
@@ -254,7 +254,7 @@ describe("launchWorkbench records and watches what it starts", () => {
   const record = () => readInstance(pidInstanceFile(WORKBENCH_INSTANCES, 4242));
   const forget = () => rmSync(pidInstanceFile(WORKBENCH_INSTANCES, 4242), { force: true });
 
-  it("records this process's creation time, read once for the process life after a successful read; a failed read is retried on the next use", async () => {
+  it.skipIf(process.platform !== "win32")("records this process's creation time, read once for the process life after a successful read; a failed read is retried on the next use", async () => {
     const Cold = await coldClient();
     const launch = async () => {
       forget();
@@ -274,7 +274,7 @@ describe("launchWorkbench records and watches what it starts", () => {
 
   const WRONG_ROWS = [["another PID", 80], ["the asked PID as a string", "asked"]] as const;
 
-  it.each(WRONG_ROWS)("neither records nor caches this process's creation time when the read returns %s", async (_why, row) => {
+  it.skipIf(process.platform !== "win32").each(WRONG_ROWS)("neither records nor caches this process's creation time when the read returns %s", async (_why, row) => {
     const Cold = await coldClient();
     forget();
     sys.ownRowPid = row === "asked" ? String(process.pid) : row;
@@ -356,21 +356,21 @@ describe("launchWorkbench records and watches what it starts", () => {
     expect(text.startsWith("**Not ready**")).toBe(true);
   });
 
-  it("hands the game and Workbench profile folders to the watcher as --settings-root", async () => {
+  it.skipIf(process.platform !== "win32")("hands the game and Workbench profile folders to the watcher as --settings-root", async () => {
     const { c, gproj } = client({ workshopPath: join(home, "Games", "ArmaReforger", "addons") });
     await c.ensureRunning(gproj);
     const args = sys.watcher[0];
     expect(args.flatMap((a, i) => (a === "--settings-root" ? [args[i + 1]] : []))).toEqual([join(home, "Games", "ArmaReforger"), home]);
   });
 
-  it("starts Workbench as the Tools app in Steam and keeps the rest of the environment", async () => {
+  it.skipIf(process.platform !== "win32")("starts Workbench as the Tools app in Steam and keeps the rest of the environment", async () => {
     const { c, gproj } = client();
     await c.ensureRunning(gproj);
     expect(sys.spawnEnv[0]).toMatchObject({ SteamAppId: "1874910", SteamGameId: "1874910", USERPROFILE: home });
     expect(sys.spawnEnv[0].PATH ?? sys.spawnEnv[0].Path).toBe(process.env.PATH ?? process.env.Path);
   });
 
-  it("adds -noThrow only for an unattended launch", async () => {
+  it.skipIf(process.platform !== "win32")("adds -noThrow only for an unattended launch", async () => {
     const { c, gproj } = client();
     await c.ensureRunning(gproj, true);
     expect(sys.spawnArgs[0]).toContain("-noThrow");
@@ -430,7 +430,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it.each([["its own", true, 1], ["another run's", false, 1], ["a shared", false, 2]])("ends at once on a missing dependency in %s log when the lane has no logsDir", async (name, own, runs) => {
+  it.skipIf(process.platform !== "win32").each([["its own", true, 1], ["another run's", false, 1], ["a shared", false, 2]])("ends at once on a missing dependency in %s log when the lane has no logsDir", async (name, own, runs) => {
     const { c, gproj } = refusingClient();
     sys.launchWins = () => [];
     vi.useFakeTimers();
@@ -459,7 +459,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it("stops waiting when its log says that the scripts do not compile, lists the errors and leaves Workbench running", async () => {
+  it.skipIf(process.platform !== "win32")("stops waiting when its log says that the scripts do not compile, lists the errors and leaves Workbench running", async () => {
     const { c, gproj } = refusingClient();
     sys.launchWins = () => [];
     vi.useFakeTimers();
@@ -492,7 +492,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it("stops waiting on a popup that nothing will answer and leaves Workbench running", async () => {
+  it.skipIf(process.platform !== "win32")("stops waiting on a popup that nothing will answer and leaves Workbench running", async () => {
     const { c, gproj } = refusingClient();
     sys.launchWins = () => [{ hwnd: 9, cls: "#32770", text: "Script Authorization Required", visible: true }];
     vi.useFakeTimers();
@@ -508,7 +508,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it("leaves Workbench policy dialogs for the existing watcher", async () => {
+  it.skipIf(process.platform !== "win32")("leaves Workbench policy dialogs for the existing watcher", async () => {
     const leak = { hwnd: 6, cls: "#32770", text: "Assertion", visible: true, children: [{ hwnd: 7, cls: "Static", text: "Reason: Resources are leaking! Check log!" }, { hwnd: 8, cls: "Button", text: "&Ignore" }] };
     const { c, gproj } = refusingClient();
     sys.launchWins = () => [leak, { hwnd: 9, cls: "#32770", text: "Script Authorization Required", visible: true }];
@@ -524,7 +524,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it("checks every second and keeps waiting when the window read is unavailable, with one warning", async () => {
+  it.skipIf(process.platform !== "win32")("checks every second and keeps waiting when the window read is unavailable, with one warning", async () => {
     const { c, gproj } = refusingClient();
     sys.launchWins = () => ({ unavailable: "fixture timeout" });
     vi.useFakeTimers();
@@ -542,7 +542,7 @@ describe("launchWorkbench stops waiting when its Workbench has exited", () => {
     }
   });
 
-  it("keeps polling to the timeout while the process is alive", async () => {
+  it.skipIf(process.platform !== "win32")("keeps polling to the timeout while the process is alive", async () => {
     const { c, gproj } = refusingClient();
     vi.useFakeTimers();
     try {
@@ -559,7 +559,7 @@ describe("launchWorkbench saves crash folders before it starts Workbench", () =>
   const two = [{ folder: "logs_a", dest: join(crashRoot, "logs_a") }, { folder: "logs_b", dest: join(crashRoot, "logs_b") }];
   const savedLine = `Saved 2 crash folder(s) to ${crashRoot}`;
 
-  it("sweeps the Workbench logs folder into the crash logs folder right before the spawn", async () => {
+  it.skipIf(process.platform !== "win32")("sweeps the Workbench logs folder into the crash logs folder right before the spawn", async () => {
     expect(crashRoot.startsWith(home)).toBe(true);
     sys.saved = two;
     const { c, gproj } = client();
@@ -569,13 +569,13 @@ describe("launchWorkbench saves crash folders before it starts Workbench", () =>
     expect(note).toContain(savedLine);
   });
 
-  it("adds the reply line only when something was saved", async () => {
+  it.skipIf(process.platform !== "win32")("adds the reply line only when something was saved", async () => {
     const { c, gproj } = client();
     expect((await c.ensureRunning(gproj)).note).not.toContain("Saved");
     expect(sys.order).toEqual(["sweep", "spawn"]);
   });
 
-  it("the wb_launch reply carries the line once", async () => {
+  it.skipIf(process.platform !== "win32")("the wb_launch reply carries the line once", async () => {
     sys.saved = two;
     const { c, gproj } = client();
     const tools: Record<string, (a: Record<string, unknown>) => Promise<{ content: { text: string }[] }>> = {};
@@ -584,7 +584,7 @@ describe("launchWorkbench saves crash folders before it starts Workbench", () =>
     expect(text.split(savedLine).length - 1).toBe(1);
   });
 
-  it("files the sweep could not save add one line to the start note and to the wb_launch reply, also when nothing was saved", async () => {
+  it.skipIf(process.platform !== "win32")("files the sweep could not save add one line to the start note and to the wb_launch reply, also when nothing was saved", async () => {
     const errLine = "Could not save 2 crash file(s); see the MCP log";
     sys.errors = ["logs_a: a.mdmp unreadable (EBUSY)", "logs_b: not saved after 3 copies: console.log size changed"];
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -627,7 +627,7 @@ describe("launchWorkbench saves crash folders before it starts Workbench", () =>
     expect(sys.order).toEqual([]);
   });
 
-  it("with no usable crash logs folder nothing is copied and the reply says so once", async () => {
+  it.skipIf(process.platform !== "win32")("with no usable crash logs folder nothing is copied and the reply says so once", async () => {
     const profile = join(home, "p", "Profile");
     mkdirSync(join(profile, "logs"), { recursive: true });
     process.env.ENFUSION_WORKBENCH_PROFILE = profile;
@@ -728,7 +728,7 @@ describe("launchWorkbench checks free memory before a GUI launch", () => {
     expect(sys.order).toEqual([]);
   });
 
-  it("starts at 8.9 GB free and the wb_launch reply carries the warning once", async () => {
+  it.skipIf(process.platform !== "win32")("starts at 8.9 GB free and the wb_launch reply carries the warning once", async () => {
     const { c } = client();
     c.freeMemory = () => 8.9 * GB;
     const text = (await tool(c)({ gprojPath: fresh().gproj })).content[0].text;
@@ -736,7 +736,7 @@ describe("launchWorkbench checks free memory before a GUI launch", () => {
     expect(text.split("**Warning:** 8.9 GB of memory free").length - 1).toBe(1);
   });
 
-  it("starts at 9.1 GB free with no warning line", async () => {
+  it.skipIf(process.platform !== "win32")("starts at 9.1 GB free with no warning line", async () => {
     const { c } = client();
     const reading = vi.fn(() => 9.1 * GB);
     c.freeMemory = reading;

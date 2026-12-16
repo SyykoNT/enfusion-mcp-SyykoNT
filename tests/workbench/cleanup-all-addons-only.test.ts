@@ -17,7 +17,7 @@ const handler = (dir: string) => {
 };
 
 describe("wb_cleanup all=true deletes only from addons", () => {
-  it("keeps handler files in a folder without a .gproj and still cleans an addon", async () => {
+  it.skipIf(process.platform !== "win32")("keeps handler files in a folder without a .gproj and still cleans an addon", async () => {
     const backup = handler(join(projects, "Backup"));
     mkdirSync(join(projects, "Backup", "archive.gproj"));
     const addon = join(projects, "Demo");

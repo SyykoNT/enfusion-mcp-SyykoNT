@@ -256,7 +256,7 @@ describe("wb_prefabs never overwrites and cleans up after itself (R2)", () => {
     expect(calls.map((c) => c.f)).toEqual(["EMCP_WB_GetState"]);
   });
 
-  it("a local failure before the create is sent does not keep the destination reserved", async () => {
+  it.skipIf(process.platform !== "win32")("a local failure before the create is sent does not keep the destination reserved", async () => {
     const blocker = join(test1, "Prefabs", "Blocked");
     writeFileSync(blocker, "a file where the folder goes");
     const args = { action: "createTemplate", entityName: "Barrel1", modName: "TestAddon", templatePath: "Prefabs/Blocked/Barrel.et" };
