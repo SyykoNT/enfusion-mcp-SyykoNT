@@ -2143,9 +2143,9 @@ Area1 (Area.et)  — ON_INIT=3, DynamicDespawn=1
    Use `{47D49EA6A216CFD5}Prefabs/Systems/ScenarioFramework/Triggers/TriggerCharacterSlow.et`
    for a 5 m sphere that detects any character.
 
-3. **`m_aNameOfObjectsToSpawnOnActivation` must be set manually in Workbench UI.**
-   The MCP API cannot set string arrays (`SetVariableValue` returns false / `CreateObjectArrayVariableMember`
-   returns false for string arrays). Set the layer name in the UI directly.
+3. **`m_aNameOfObjectsToSpawnOnActivation` is a string array and can be set with the MCP.**
+   Use `wb_entity_modify` `setArray` (for example `value` `["LayerName"]`) or `addArrayItem`. A string that
+   contains a comma, and an empty string, cannot be written this way; set those in the UI.
 
 4. **`SCR_GameModeSFManager.m_bDynamicDespawn=1` on the GameMode is required** — nothing spawns without it.
 

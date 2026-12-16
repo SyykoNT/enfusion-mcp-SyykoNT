@@ -35,7 +35,7 @@ describe("renderRecipe", () => {
     const r = renderRecipe(sample, { text: "Hello", fontRef: "{ABC}x.fnt" });
     const child = r.tree.children![0];
     expect(child.props!.Text).toBe("Hello");
-    expect(child.props!["Font Size"]).toBe("20"); // default
+    expect(child.props!["Font Size"]).toBe("20");
     expect(child.font!.font).toBe("{ABC}x.fnt");
   });
 
@@ -62,7 +62,6 @@ describe("renderRecipe", () => {
     const r = renderRecipe(sample, { text: "Hi", unnamed: "My", fontRef: "{ABC}x.fnt" });
     const out = generateLayoutTree(r.tree);
     expect(out).toContain('Name "MyLabel"');
-    // Text is a string field, so it is quoted even for a bare-looking value.
     expect(out).toContain('Text "Hi"');
     expect(() => parse(out)).not.toThrow();
   });
@@ -85,7 +84,6 @@ describe("uiRecipeLoader (shipped recipes)", () => {
       const out = generateLayoutTree(rendered.tree);
       expect(out, `${id} should start with a root frame`).toContain("FrameWidgetClass {");
       expect(() => parse(out), `${id} should parse`).not.toThrow();
-      // Defaults resolve all declared params -> no unresolved tokens.
       expect(rendered.unresolved, `${id} has unresolved tokens`).toEqual([]);
     }
   });

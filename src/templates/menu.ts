@@ -1,91 +1,40 @@
 import type { WidgetNode } from "./layout.js";
 
-/**
- * Custom menu scaffolding.
- *
- * A working custom menu needs three artefacts that must agree on one name, and the
- * failure mode when they don't is silence — the menu simply never opens. On top of
- * that the input layer has several traps that all present as "my keybinds don't work
- * but the mouse does". This module emits all three artefacts pre-wired.
- *
- * Every non-obvious line in the generated script is commented with WHY, because the
- * generated file is the only place a user will see that reasoning.
- *
- * Sourced from the StrongPoint mod; see the arma-knowledge pattern file
- * patterns/UI_And_Interface/custom-menus-and-menu-modding.md.
- */
-
-/** WidgetLibrary nav button every footer hint derives from. */
 const WLIB_NAV_BUTTON =
   "{08CF3B69CB1ACBC4}UI/layouts/WidgetLibrary/Buttons/WLib_NavigationButton.layout";
 
 const FONT_BOLD = "{EABA4FE9D014CCEF}UI/Fonts/RobotoCondensed/RobotoCondensed_Bold.fnt";
 
-/**
- * Base classes a menu may inherit.
- *
- * `SCR_SuperMenuBase` is deliberately NOT offered: its only job is to find an
- * SCR_SuperMenuComponent in the layout root and forward the menu lifecycle to it, and
- * without that component it prints an error on every open while doing nothing. A menu
- * that draws itself wants MenuRootBase, which is that class's own parent.
- */
 export type MenuBaseClass = "ChimeraMenuBase" | "MenuRootBase";
 
 export const MENU_BASE_CLASSES: readonly MenuBaseClass[] = ["ChimeraMenuBase", "MenuRootBase"];
 
-/** A footer hint button: a nav button carrying an SCR_InputButtonComponent. */
 export interface MenuHint {
-  /** Widget name, used by both the layout and the script lookup, e.g. "HintBack". */
   widget: string;
-  /** Visible label, e.g. "Back". */
   label: string;
-  /**
-   * Input action bound to the hint, e.g. "MenuBack" / "MenuSelect" / "MenuRefresh".
-   * MUST be a tap action — a hold action crashes the hint's hold animation.
-   */
   action: string;
-  /** Generated handler method name, e.g. "OnBack". */
   handler: string;
 }
 
 export interface MenuScaffoldOptions {
-  /** Enforce class name, e.g. "TAG_ShopMenu". */
   className: string;
-  /** MenuPreset name — must match the ChimeraMenuPreset enum constant exactly. */
   presetName: string;
-  /** Layout file name without extension, e.g. "TAG_ShopMenu". */
   layoutName: string;
-  /** Base class to inherit. */
   baseClass: MenuBaseClass;
-  /** ActionContext declared on the MenuPreset. */
   actionContext: string;
-  /** Footer hint buttons. */
   hints: MenuHint[];
-  /** Optional description for the file header. */
   description?: string;
 }
 
-/** Default footer: a Back hint, which every menu needs to be escapable. */
 export const DEFAULT_HINTS: MenuHint[] = [
   { widget: "HintBack", label: "Back", action: "MenuBack", handler: "OnBack" },
 ];
 
-// ---------------------------------------------------------------------------
-// Enforce script
-// ---------------------------------------------------------------------------
-
-/**
- * Generate the menu class .c file.
- *
- * The Back hint is special-cased: its handler closes the menu, and the polled
- * MenuBack branch returns immediately so a later hint cannot also fire on the same
- * press. Every other hint gets an empty handler stub for the caller to fill in.
- */
 export function generateMenuScript(opts: MenuScaffoldOptions): string {
   const { className, presetName, baseClass, actionContext, hints } = opts;
 
   const L: string[] = [];
-  const header = opts.description ?? `${className} — custom menu.`;
+  const header = opts.description ?? `${className}: custom menu.`;
 
   L.push(`//------------------------------------------------------------------------------------------------`);
   L.push(`//! ${header}`);
@@ -104,18 +53,16 @@ export function generateMenuScript(opts: MenuScaffoldOptions): string {
   L.push(`class ${className} : ${baseClass}`);
   L.push(`{`);
 
-  // --- debounce state -----------------------------------------------------
   L.push(`\t//! Per-action press timestamps for the dual-route debounce in ActionReady().`);
   L.push(`\tprotected ref map<string, float> m_mActionStampMs;`);
   L.push(``);
   L.push(`\t//! Two routes report the SAME physical press: a hint button's m_OnActivated invoker`);
-  L.push(`\t//! (mouse) and the per-frame poll in OnMenuUpdate (keyboard / gamepad). Both are needed —`);
+  L.push(`\t//! (mouse) and the per-frame poll in OnMenuUpdate (keyboard / gamepad). Both are needed:`);
   L.push(`\t//! drop the poll and Enter/pad-A stop working, drop the buttons and clicks stop.`);
   L.push(`\t//! 150 ms is comfortably longer than one frame at any playable rate.`);
   L.push(`\tprotected static const float ACTION_DEBOUNCE_MS = 150;`);
   L.push(``);
 
-  // --- OnMenuOpen ---------------------------------------------------------
   L.push(`\t//------------------------------------------------------------------------------------------------`);
   L.push(`\toverride void OnMenuOpen()`);
   L.push(`\t{`);
@@ -141,9 +88,8 @@ export function generateMenuScript(opts: MenuScaffoldOptions): string {
   L.push(`\t}`);
   L.push(``);
 
-  // --- OnMenuUpdate -------------------------------------------------------
   L.push(`\t//------------------------------------------------------------------------------------------------`);
-  L.push(`\t//! Input contexts must be re-activated EVERY FRAME. Without this only raw mouse clicks work —`);
+  L.push(`\t//! Input contexts must be re-activated EVERY FRAME. Without this only raw mouse clicks work;`);
   L.push(`\t//! Enter, ESC, tab keys and the whole gamepad appear dead, which reads as a keybinding problem`);
   L.push(`\t//! and is not one.`);
   L.push(`\toverride void OnMenuUpdate(float tDelta)`);
@@ -156,21 +102,21 @@ export function generateMenuScript(opts: MenuScaffoldOptions): string {
   L.push(``);
   L.push(`\t\tinput.ActivateContext("${actionContext}");`);
   L.push(``);
-  L.push(`\t\t// MenuUp / MenuDown are NOT in MenuContext — they live in MenuWithEditorContext and`);
+  L.push(`\t\t// MenuUp / MenuDown are NOT in MenuContext: they live in MenuWithEditorContext and`);
   L.push(`\t\t// friends, so polling them under MenuContext alone can never fire. This context is a pure`);
   L.push(`\t\t// menu-action superset, so co-activating it is safe. Remove only if this menu polls no`);
   L.push(`\t\t// directional actions at all.`);
   L.push(`\t\tinput.ActivateContext("MenuWithEditorContext");`);
   L.push(``);
-  L.push(`\t\t// TODO: per-frame menu work goes here. Keep it cheap — this runs every frame. Text and`);
+  L.push(`\t\t// TODO: per-frame menu work goes here. Keep it cheap: this runs every frame. Text and`);
   L.push(`\t\t// number fills belong on a slower accumulator pass (~0.25 s) rather than here.`);
-  L.push(`\t\t// Deliberately BEFORE the hint polling below, which returns early on a handled press —`);
+  L.push(`\t\t// Deliberately BEFORE the hint polling below, which returns early on a handled press;`);
   L.push(`\t\t// work placed after it would silently not run on those frames.`);
 
   if (hints.length > 0) {
     L.push(``);
     L.push(`\t\t// Action LISTENERS do not fire reliably in this menu family, so actions are POLLED`);
-    L.push(`\t\t// here instead. The debounce lives inside each handler, not in these conditions — see`);
+    L.push(`\t\t// here instead. The debounce lives inside each handler, not in these conditions: see`);
     L.push(`\t\t// the note on ActionReady().`);
 
     for (const h of hints) {
@@ -185,7 +131,6 @@ export function generateMenuScript(opts: MenuScaffoldOptions): string {
   L.push(`\t}`);
   L.push(``);
 
-  // --- ActionReady --------------------------------------------------------
   L.push(`\t//------------------------------------------------------------------------------------------------`);
   L.push(`\t//! Call this at the TOP OF EVERY HANDLER, never in the poll condition.`);
   L.push(`\t//!`);
@@ -218,9 +163,6 @@ export function generateMenuScript(opts: MenuScaffoldOptions): string {
   L.push(`\t\treturn true;`);
   L.push(`\t}`);
 
-  // --- handlers -----------------------------------------------------------
-  // The debounce guard goes at the top of the handler so BOTH the invoker route and the
-  // polled route are covered (see C1 in the scaffold's review history).
   for (const h of hints) {
     L.push(``);
     L.push(`\t//------------------------------------------------------------------------------------------------`);
@@ -247,31 +189,13 @@ function lowerFirst(s: string): string {
   return s.length === 0 ? s : s[0].toLowerCase() + s.slice(1);
 }
 
-/**
- * Render free text safely inside a generated `//` comment.
- *
- * Labels are user-supplied free text and land in emitted source; a newline would end the
- * comment and let the rest of the label be parsed as code.
- */
 function commentSafe(text: string): string {
   const flat = text.replace(/[\r\n]+/g, " ").trim();
   return JSON.stringify(flat);
 }
 
-/** Bare Enforce identifier — safe to embed in a generated string literal. */
 export const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-// ---------------------------------------------------------------------------
-// chimeraMenus.conf preset block
-// ---------------------------------------------------------------------------
-
-/**
- * The MenuPreset block to paste into an overridden Configs/System/chimeraMenus.conf.
- *
- * Emitted as text rather than written directly: chimeraMenus.conf is a full override of
- * the vanilla file (hundreds of presets), and silently creating a stub containing only
- * this one entry would delete every vanilla menu in the game. The tool refuses to guess.
- */
 export function generateMenuPresetBlock(opts: {
   presetName: string;
   layoutRef: string;
@@ -287,15 +211,6 @@ export function generateMenuPresetBlock(opts: {
   ].join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// Layout tree
-// ---------------------------------------------------------------------------
-
-/**
- * Root layout for the menu: a full-bleed background, a titled content area for the
- * caller to fill, and a footer hint bar whose buttons carry SCR_InputButtonComponent
- * so the generated script's lookups actually resolve.
- */
 export function buildMenuLayoutTree(opts: {
   layoutName: string;
   title: string;
@@ -304,8 +219,6 @@ export function buildMenuLayoutTree(opts: {
   const hintButtons: WidgetNode[] = opts.hints.map((h) => ({
     type: "Button",
     name: h.widget,
-    // Derive from the WidgetLibrary nav button so the glyph, sizing and focus visuals
-    // match every other footer in the game.
     inherits: WLIB_NAV_BUTTON,
     slot: { horizontalAlign: 2, verticalAlign: 1 },
     components: [
@@ -324,8 +237,6 @@ export function buildMenuLayoutTree(opts: {
         type: "Image",
         name: "Background",
         slot: { anchor: "0 0 1 1" },
-        // Dark translucent scrim rather than opaque: the blurred world showing through
-        // is what makes foreground panels read as panels.
         props: { Color: "0.016 0.019 0.025 0.92" },
       },
       {

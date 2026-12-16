@@ -3,7 +3,6 @@ import { makeReader } from "../../src/tuning-server/config-chain.js";
 import { resolveEngineFields } from "../../src/tuning-server/resolve-engine.js";
 import { resolveChassis } from "../../src/tuning-server/resolve-chassis.js";
 
-// join() gives OS-native separators; normalise back to the map's posix keys.
 const norm = (p: string) => p.split("\\").join("/").replace("/vanilla/", "").replace("/addon/", "");
 const fromMap = (files: Record<string, string>) => (p: string) => files[norm(p)] ?? null;
 
@@ -24,7 +23,6 @@ const ENGINE_CONF = `Engine {
 const PACEJKA_CONF = `Pacejka2002 : "{DDDD4444DDDD4444}Cfg/Pacejka_Base.conf" {\n Longitudinal Pacejka2002Longitudinal "{9}" {\n  PCX1 0.8\n }\n}\n`;
 const PACEJKA_BASE_CONF = `Pacejka2002 {\n Longitudinal Pacejka2002Longitudinal "{9}" {\n  PCX1 1.6\n  PDX2 20\n }\n}\n`;
 
-// What the installed paks would hold: addon-relative path -> text.
 const PAKS: Record<string, string> = {
   [REL]: VANILLA_ET,
   "Cfg/Engine_X.conf": ENGINE_CONF,
@@ -33,7 +31,6 @@ const PAKS: Record<string, string> = {
 };
 const readBase = (rel: string) => PAKS[rel] ?? null;
 
-// A mod prefab that shadows the vanilla path and defines no values of its own.
 const MOD_ET = et(`    Engine Engine Engine {\n     MaxPower 120\n    }\n`);
 const noFiles = () => null;
 
@@ -58,7 +55,6 @@ describe("makeReader", () => {
       readBase: paks,
     });
     expect(r.base("Cfg/Engine_X.conf")).toBe("extracted copy");
-    // A file only the paks have stays unresolved: the extracted folder is the whole base.
     expect(r.base("Cfg/Other.conf")).toBeNull();
     expect(paks).not.toHaveBeenCalled();
   });
@@ -98,10 +94,8 @@ describe("makeReader", () => {
     }
     expect(readFile).not.toHaveBeenCalled();
     expect(readBase).not.toHaveBeenCalled();
-    // One line per distinct bad path, however often it is asked for.
     expect(log).toHaveBeenCalledTimes(bad.length);
     expect(r.ref("{AAAA1111AAAA1111}Cfg/A.conf")).toBe("text");
-    // A hostile ref cannot split the log line.
     for (const [msg] of log.mock.calls) expect(String(msg)).not.toMatch(/[\r\n]/);
     log.mockRestore();
   });

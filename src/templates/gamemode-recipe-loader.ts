@@ -4,10 +4,6 @@ import { logger } from "../utils/logger.js";
 import { loadConfig } from "../config.js";
 import type { GamemodeFeature } from "./gamemode-recipe.js";
 
-/**
- * GamemodeRecipeLoader — loads/validates/caches campaign gamemode feature recipes
- * from data/recipes/gamemode/*.json. Mirrors the UI recipe loader.
- */
 export class GamemodeRecipeLoader {
   private cache: Map<string, GamemodeFeature> = new Map();
   private loaded = false;
@@ -37,7 +33,7 @@ export class GamemodeRecipeLoader {
 
   private ensureLoaded(): void {
     if (this.loaded) return;
-    this.loaded = true; // set first so any re-entrant call short-circuits
+    this.loaded = true;
 
     const config = loadConfig();
     const dir = join(config.dataDir, "recipes", "gamemode");

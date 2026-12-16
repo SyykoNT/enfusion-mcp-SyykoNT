@@ -7,12 +7,13 @@ export function registerWikiSearch(server: McpServer, searchEngine: SearchEngine
     "wiki_search",
     {
       description:
-        "Search an offline snapshot of about 270 Bohemia Interactive Wiki (BIKI) pages: tutorials and guides about Enfusion engine concepts, scripting patterns, and Arma Reforger modding topics. " +
+        "Search an offline snapshot of about 270 Bohemia Interactive Wiki (BIKI) pages: tutorials and guides about Enfusion engine concepts, scripting patterns, and modding Arma Reforger. " +
         "For API facts, api_search and the local Workbench API docs are more current. " +
-        "Results are previews — use wiki_read with the page title to get the full content including code examples.",
+        "Results are previews: use wiki_read with the page title to get the full content including code examples.",
       inputSchema: {
         query: z
           .string()
+          .max(512)
           .describe(
             "Topic to search for (e.g., 'replication', 'event system', 'world systems')"
           ),
@@ -47,18 +48,17 @@ export function registerWikiSearch(server: McpServer, searchEngine: SearchEngine
             : page.source === "enfusion"
               ? "Enfusion Engine docs"
               : "Arma Reforger docs";
-        lines.push(`Source: ${sourceLabel}${page.url ? ` — ${page.url}` : ""}`);
+        lines.push(`Source: ${sourceLabel}${page.url ? `: ${page.url}` : ""}`);
         lines.push(`Read: wiki_read title="${page.title}"`);
         lines.push("");
 
-        // Show more content when only 1 result matches; otherwise truncate to preview length
         const MAX_LENGTH = results.length === 1 ? 8000 : 2000;
         if (page.content.length <= MAX_LENGTH) {
           lines.push(page.content);
         } else {
           lines.push(page.content.slice(0, MAX_LENGTH));
           lines.push(
-            `\n... (truncated, ${page.content.length} chars total — use wiki_read to get the full page)`
+            `\n... (truncated, ${page.content.length} chars total: use wiki_read to get the full page)`
           );
         }
 

@@ -21,7 +21,6 @@ const RESCAN = "Headless rescan: -gproj <gproj> -addonsDir <dirs> -wbModule=Reso
 const list = (xs: string[], n = 10) => xs.slice(0, n).join(", ") + (xs.length > n ? `, and ${xs.length - n} more` : "");
 const lower = (s: string) => s.toLowerCase();
 
-/** H1 the MCP's own handler files, H2 anything else in their folder (it ships too). */
 export function checkHandlers(addonDir: string): Finding[] {
   const files = handlerFiles(addonDir).filter((f) => f !== `${HANDLER_DIR}.meta`);
   const ours = files.filter((f) => /^EMCP_/i.test(posix.basename(f)));
@@ -36,7 +35,6 @@ export function checkHandlers(addonDir: string): Finding[] {
   return out;
 }
 
-/** P1 to P4: the .gproj parses with ID, GUID and base dependency; TITLE fits the Publish dialog; all platforms; one .gproj. */
 export function checkGprojFindings(addonDir: string): Finding[] {
   const gprojs = readdirSync(addonDir).filter((f) => /\.gproj$/i.test(f));
   const out: Finding[] = checkGproj(addonDir)
@@ -56,10 +54,8 @@ export function checkGprojFindings(addonDir: string): Finding[] {
   return out;
 }
 
-/** Owners of resource GUIDs outside this addon (base game and dependencies): GUID to path and addon name. */
 export type GuidOwners = Map<string, { path: string; addon: string }>;
 
-/** M1 to M7: meta names, rdb registration, orphans, duplicate and shared GUIDs, missing metas, mission config images. */
 export function checkMeta(addonDir: string, scan: AddonScan, rdb: Map<string, RdbEntry> | null, owners?: GuidOwners): Finding[] {
   const out: Finding[] = [];
   const files = new Set(scan.files.map((f) => lower(f.rel)));
@@ -87,7 +83,6 @@ export function checkMeta(addonDir: string, scan: AddonScan, rdb: Map<string, Rd
         : { id: "M3", level: "warning", check: "meta", path: m.rel, message: `Orphan meta: no ${posix.basename(actual)}${known.length ? " and no source" : ""}`, fix: "Restore the file, or remove the meta (after the user agrees)" });
       continue;
     }
-    // Scripts sit in the rdb with an all-zero GUID, which the parser drops
     if (rdb && m.guid && files.has(lower(actual)) && !/\.c$/i.test(actual)) {
       const e = rdb.get(lower(actual));
       if (!e) out.push({ id: "M2", level: "warning", check: "meta", path: actual, message: "Not in resourceDatabase.rdb", fix: `${RESCAN}, or open the addon in Workbench` });
@@ -97,7 +92,6 @@ export function checkMeta(addonDir: string, scan: AddonScan, rdb: Map<string, Rd
     if (o) {
       out.push(lower(o.path) === lower(actual)
         ? { id: "M5", level: "info", check: "meta", path: actual, message: `Overrides ${o.addon}'s ${o.path} (same GUID and path)` }
-        // Whether a same-GUID file at another path works as an override is unverified, so this cannot block
         : { id: "M5", level: "warning", check: "meta", path: actual, message: `Same GUID ${m.guid} as ${o.addon}'s ${o.path}: a deliberate override by GUID, or a copied meta`, fix: "If it is a copy, give it a new GUID" });
     }
   }
@@ -115,9 +109,8 @@ export function checkMeta(addonDir: string, scan: AddonScan, rdb: Map<string, Rd
     try {
       text = readFileSync(join(addonDir, f.rel), "utf-8");
     } catch {
-      continue; // listed as unreadable by the walk
+      continue;
     }
-    // BI names mission config images; gearscripts pointing at compiled-only flag images publish fine (CRF)
     if (!/^\uFEFF?\s*\w*MissionHeader\b/.test(text)) continue;
     for (const r of text.matchAll(/\{([0-9A-Fa-f]{16})\}[^"\s{}]*\.edds/gi)) {
       const stem = eddsMetas.get(r[1].toUpperCase());
@@ -129,7 +122,6 @@ export function checkMeta(addonDir: string, scan: AddonScan, rdb: Map<string, Rd
   return out;
 }
 
-/** L1 leftover files and folders, L2 material assigns Workbench rewrote to its fallback emat. */
 export function checkLeftovers(addonDir: string, scan: AddonScan): Finding[] {
   const out = new Map<string, Finding>();
   for (const f of scan.files) {
@@ -158,7 +150,6 @@ export function checkLeftovers(addonDir: string, scan: AddonScan): Finding[] {
 
 const PUBLIC_TEXT = /^(readme[^/]*|license[^/]*|credits[^/]*|\.github\/.+\.md)$/i;
 
-/** T1 BOM scripts, T2 dashes or AI names in public text (only with ENFUSION_TEXT_STYLE=strict), T3 dev-only code, C1 licence and credits reminders. */
 export function checkText(addonDir: string, scan: AddonScan): Finding[] {
   const out: Finding[] = [];
   const read = (rel: string) => readFileSync(join(addonDir, rel));
@@ -188,10 +179,8 @@ export function checkText(addonDir: string, scan: AddonScan): Finding[] {
 
 export interface Sizes { packableBytes: number; largest: [string, number][] }
 
-/** Files that do not ship: metas and texture import settings (per BI), repo-only files. */
 const notPacked = (rel: string) => /\.(meta|txa|txo)$/i.test(rel) || /^\.github\//i.test(rel) || /^(readme|license|credits)[^/]*$/i.test(rel);
 
-/** S1 packable size and the 10 largest files. */
 export function checkSize(scan: AddonScan): { findings: Finding[]; sizes: Sizes } {
   const packable = scan.files.filter((f) => !notPacked(f.rel));
   const sizes: Sizes = {
@@ -202,7 +191,6 @@ export function checkSize(scan: AddonScan): { findings: Finding[]; sizes: Sizes 
   return { findings: [{ id: "S1", level: "info", check: "size", message: `About ${mb(sizes.packableBytes)} packable in ${packable.length} files; largest ${sizes.largest.slice(0, 3).map(([r, s]) => `${r} (${mb(s)})`).join(", ")}` }], sizes };
 }
 
-/** S2 files byte-identical to the copy a dependency already ships at the same path (topmost dependency first). */
 export function checkOverrides(addonDir: string, scan: AddonScan, deps: Layer[]): Finding[] {
   const out: Finding[] = [];
   for (const f of scan.files.filter((x) => !notPacked(x.rel))) {
@@ -215,7 +203,6 @@ export function checkOverrides(addonDir: string, scan: AddonScan, deps: Layer[])
   return out;
 }
 
-/** V1 preview image: present, PNG or JPG, at most 2 MB; info when not 1920x1080. */
 export function checkPreview(addonDir: string, scan: AddonScan, previewImage?: string): Finding[] {
   const path = previewImage ?? ["thumbnail.png", ".github/preview.png"].map((r) => scan.files.find((f) => lower(f.rel) === r)?.rel).find(Boolean);
   if (!path) return [{ id: "V1", level: "warning", check: "preview", message: "No preview image (thumbnail.png or .github/preview.png), and none passed", fix: "PNG or JPG, at most 2 MB, 1920x1080" }];
@@ -233,7 +220,6 @@ export function checkPreview(addonDir: string, scan: AddonScan, previewImage?: s
   return out;
 }
 
-/** G1 to G6 from the repo state. */
 export function checkGit(s: GitState): Finding[] {
   if (!s.repo) return [{ id: "G6", level: "info", check: "git", message: s.note ?? "Not a git repository: git checks skipped" }];
   const out: Finding[] = [];
@@ -243,9 +229,11 @@ export function checkGit(s: GitState): Finding[] {
   if (untracked.length) out.push({ id: "G1", level: "blocker", check: "git", message: `${untracked.length} untracked resource files: ${list(untracked)}`, fix: "Commit them or ignore them; show the user the list" });
   if (s.trackedForbidden.length) out.push({ id: "G2", level: "blocker", check: "git", message: `Tracked or staged: ${list(s.trackedForbidden)}`, fix: "git rm --cached (ask the user first)" });
   if (!s.ignoresHandlers) out.push({ id: "G3", level: "warning", check: "git", message: `${HANDLER_DIR}/ is not ignored`, fix: "Add it to .git/info/exclude (local) or .gitignore (own repos)" });
-  if (!s.hasCommitMsgHook) out.push({ id: "G4", level: "warning", check: "git", message: "No commit-msg hook (strips AI tool attribution)", fix: "addon_git_guard install" });
-  if (s.scanError) out.push({ id: "G5", level: "blocker", check: "git", message: `Unpushed commit messages could not be scanned for AI attribution: ${s.scanError}`, fix: "Run git log in the repo to see why, then audit again" });
-  if (s.aiMessages.length) out.push({ id: "G5", level: "blocker", check: "git", message: `${s.aiMessages.length} unpushed commits carry AI tool attribution: ${list(s.aiMessages)}`, fix: "Remove the lines (git commit --amend for the last commit, or an interactive rebase for older ones); for an AI author, recommit under your own name. Human Co-Authored-By lines are fine." });
+  if (textStyleStrict()) {
+    if (!s.hasCommitMsgHook) out.push({ id: "G4", level: "warning", check: "git", message: "No commit-msg hook (strips AI tool attribution)", fix: "addon_git_guard install" });
+    if (s.scanError) out.push({ id: "G5", level: "blocker", check: "git", message: `Unpushed commit messages could not be scanned for AI attribution: ${s.scanError}`, fix: "Run git log in the repo to see why, then audit again" });
+    if (s.aiMessages.length) out.push({ id: "G5", level: "blocker", check: "git", message: `${s.aiMessages.length} unpushed commits carry AI tool attribution: ${list(s.aiMessages)}`, fix: "Remove the lines (git commit --amend for the last commit, or an interactive rebase for older ones); for an AI author, recommit under your own name. Human Co-Authored-By lines are fine." });
+  }
   if (s.note) out.push({ id: "G6", level: "info", check: "git", message: s.note });
   if (s.unborn) out.push({ id: "G6", level: "info", check: "git", message: "No commit yet" });
   else out.push({ id: "G6", level: "info", check: "git", message: s.note ? `Branch ${s.branch}` : s.upstream ? `Branch ${s.branch}, upstream ${s.upstream}, ${s.ahead} commits not pushed` : `Branch ${s.branch} has no upstream; ${s.ahead} commits on no remote branch` });

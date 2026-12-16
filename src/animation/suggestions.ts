@@ -5,7 +5,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
 
   for (const sheet of agf.sheets) {
     for (const node of sheet.nodes) {
-      // Performance: Blend without Optimization
       if (node.type === "AnimSrcNodeBlend") {
         const weight = node.properties.blendWeight as string | undefined;
         const opt = node.properties.optimization as boolean | undefined;
@@ -19,7 +18,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
         }
       }
 
-      // Smoothing: Instant transitions
       if (node.type === "AnimSrcNodeStateMachine") {
         const transitions = (node.properties.transitions ?? []) as Array<Record<string, unknown>>;
         for (const t of transitions) {
@@ -34,7 +32,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
         }
       }
 
-      // Flexibility: Hardcoded ProcTransform Amount
       if (node.type === "AnimSrcNodeProcTransform") {
         const boneItems = (node.properties.boneItems ?? []) as Array<Record<string, unknown>>;
         for (const bi of boneItems) {
@@ -50,7 +47,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
         }
       }
 
-      // Robustness: Queue items without InterruptExpr
       if (node.type === "AnimSrcNodeQueue") {
         const items = (node.properties.queueItems ?? []) as Array<Record<string, unknown>>;
         for (const item of items) {
@@ -65,7 +61,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
         }
       }
 
-      // Sync: Locomotion transitions without GetLowerTime
       if (node.type === "AnimSrcNodeStateMachine") {
         const transitions = (node.properties.transitions ?? []) as Array<Record<string, unknown>>;
         for (const t of transitions) {
@@ -81,7 +76,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
         }
       }
 
-      // IK completeness: TwoBoneSolver without PoleSolver
       if (node.type === "AnimSrcNodeIK2") {
         const solver = node.properties.solver as string | undefined;
         if (solver && /TwoBone/i.test(solver)) {
@@ -102,7 +96,6 @@ export function generateSuggestions(agf: ParsedAgf, agr?: ParsedAgr): Suggestion
     }
   }
 
-  // Architecture: turret/chassis split detection (requires AGR)
   if (agr) {
     const hasTurretMask = agr.boneMasks.some(m =>
       /turret|hull|chassis|body|upper|lower/i.test(m.name)

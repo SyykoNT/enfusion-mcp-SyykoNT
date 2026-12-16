@@ -6,7 +6,6 @@ import { registerTools } from "../../src/server.js";
 import { loadConfig } from "../../src/config.js";
 import { SERVER_INSTRUCTIONS } from "../../src/server-instructions.js";
 
-// src/index.ts connects to stdio at import time, so build the same server here.
 async function connect(): Promise<Client> {
   const server = new McpServer({ name: "t", version: "0" }, { instructions: SERVER_INSTRUCTIONS });
   registerTools(server, loadConfig());
@@ -27,6 +26,12 @@ describe("server text", () => {
     expect(text.length).toBeLessThan(4096);
   });
 
+  it("instructions name 5775 only as the default NET API port", () => {
+    const text = client.getInstructions() ?? "";
+    expect(text).toContain("Live: Enfusion Workbench over its NET API at the configured NET API host and port (127.0.0.1:5775 by default).");
+    expect(text.match(/5775/g)).toHaveLength(1);
+  });
+
   it("prompts carry no autonomy directives or close-Workbench advice", async () => {
     for (const p of PROMPTS) {
       const text = JSON.stringify(await client.getPrompt(p));
@@ -35,7 +40,6 @@ describe("server text", () => {
   });
 
   it("tool descriptions drop the claims PX-I3 found wrong", async () => {
-    // Stringifying covers top-level and every inputSchema property description.
     const text = JSON.stringify((await client.listTools()).tools);
     expect(text).not.toMatch(/rarely need to call this directly|Tools,Reload Scripts|opens to its launcher|all wiki content is already available|on the server \(clients download it automatically\)/);
   });
@@ -51,12 +55,11 @@ describe("server text", () => {
   });
 });
 
-// Each entry was found in 1.8 game data with asset_search or game_read (2026-10-31).
 const VERIFIED_GUIDS = new Set([
-  "{ECC61978EDCC2B5A}", // Missions/23_Campaign.conf
-  "{9DF143A76F5C6460}", // worlds/MP/CTI_Campaign_Eden.ent (World line of 23_Campaign.conf)
-  "{657590C1EC9E27D3}", // Prefabs/Groups/OPFOR/Group_USSR_LightFireTeam.et
-  "{51BC713E81C18CF3}", // config_override object ID example, an ID inside a config, not a resource
+  "{ECC61978EDCC2B5A}",
+  "{9DF143A76F5C6460}",
+  "{657590C1EC9E27D3}",
+  "{51BC713E81C18CF3}",
 ]);
 
 function unknownGuids(text: string): string[] {

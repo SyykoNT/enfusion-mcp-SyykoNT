@@ -1,15 +1,23 @@
 import { describe, it, expect, vi } from "vitest";
+import { stubLaunch } from "../helpers/launch.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../../src/config.js";
 
-// No Workbench counts as running; the temp Tools folder has no exe, so nothing is ever spawned.
+vi.mock("../../src/utils/held-files.js", async (orig) => (await import("../helpers/held-by-looks.js")).heldWhereItCan(orig));
+
 vi.mock("../../src/utils/process.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/process.js")>()),
   findPids: vi.fn(() => []),
 }));
+vi.mock("../../src/workbench/launch-preflight.js", async (orig) => {
+  const m = await orig<typeof import("../../src/workbench/launch-preflight.js")>();
+  m.probe.platform = "linux";
+  return m;
+});
 const { WorkbenchClient, excludeHandlersFromGit } = await import("../../src/workbench/client.js");
 
 const LINE = "Scripts/WorkbenchGame/EnfusionMCP/";
@@ -37,39 +45,39 @@ function setup(opts: { git?: boolean; protect?: boolean; sub?: string } = {}) {
   const handlers = () => (existsSync(handlerDir) ? readdirSync(handlerDir).filter((f) => f.startsWith("EMCP_")) : []);
   const excludeFile = () => join(repo, ".git", "info", "exclude");
   const lines = () => (existsSync(excludeFile()) ? readFileSync(excludeFile(), "utf-8").split(/\r?\n/).filter((l) => l.endsWith(LINE)) : []);
-  return { repo, addon, config, handlers, lines, excludeFile, client: new WorkbenchClient("127.0.0.1", 1, config) };
+  return { repo, addon, config, handlers, lines, excludeFile, client: stubLaunch(new WorkbenchClient("127.0.0.1", 1, config)) };
 }
 const launch = (s: ReturnType<typeof setup>) => s.client.ensureRunning(join(s.addon, "addon.gproj"));
 
 describe("wb_launch keeps the handlers out of a git addon's commits", () => {
   it("adds the folder to .git/info/exclude once, and git status shows no handler files", async () => {
     const s = setup();
-    await expect(launch(s)).rejects.toThrow(/Cannot find/); // handlers copied, then no exe
+    await expect(launch(s)).rejects.toThrow(/Workbench did not start/);
     expect(s.handlers().length).toBeGreaterThan(20);
     expect(s.lines()).toEqual([LINE]);
     expect(g(s.repo, "status", "--short")).toBe("");
-    await expect(launch(s)).rejects.toThrow(/Cannot find/);
+    await expect(launch(s)).rejects.toThrow(/Workbench did not start/);
     expect(s.lines()).toEqual([LINE]);
-    expect(excludeHandlersFromGit(s.addon)).toBeUndefined(); // already ignored: no note
+    expect(await excludeHandlersFromGit(s.addon)).toBeUndefined();
   });
 
-  it("reports what it did", () => {
+  it("reports what it did", async () => {
     const s = setup();
-    expect(excludeHandlersFromGit(s.addon)).toMatch(/^Added Scripts\/WorkbenchGame\/EnfusionMCP\/ to .*exclude \(local, not committed\)/);
+    expect(await excludeHandlersFromGit(s.addon)).toMatch(/^Added Scripts\/WorkbenchGame\/EnfusionMCP\/ to .*exclude \(local, not committed\)/);
   });
 
   it("an addon in a subfolder of the repo gets a line relative to the repo root", async () => {
     const s = setup({ sub: "Addons/Mine" });
-    await expect(launch(s)).rejects.toThrow(/Cannot find/);
+    await expect(launch(s)).rejects.toThrow(/Workbench did not start/);
     expect(s.lines()).toEqual([`Addons/Mine/${LINE}`]);
     expect(g(s.repo, "status", "--short")).toBe("");
   });
 
-  it("a git worktree writes to the common info/exclude", () => {
+  it("a git worktree writes to the common info/exclude", async () => {
     const s = setup();
     const wt = join(s.repo, "..", "MyMission-wt");
     g(s.repo, "worktree", "add", "-q", "-b", "wt", wt);
-    expect(excludeHandlersFromGit(wt)).toMatch(/Added/);
+    expect(await excludeHandlersFromGit(wt)).toMatch(/Added/);
     expect(s.lines()).toEqual([LINE]);
     mkdirSync(join(wt, LINE), { recursive: true });
     writeFileSync(join(wt, LINE, "EMCP_WB_Ping.c"), "");
@@ -90,15 +98,32 @@ describe("wb_launch keeps the handlers out of a git addon's commits", () => {
   it("refuses when the exclude file cannot be written, and copies nothing", async () => {
     const s = setup();
     rmSync(s.excludeFile(), { force: true });
-    mkdirSync(s.excludeFile(), { recursive: true }); // a folder where the file should be
+    mkdirSync(s.excludeFile(), { recursive: true });
+    const spawn = vi.fn();
+    s.client.startLock = async () => ({ alive: () => true, close: () => {}, spawn });
     await expect(launch(s)).rejects.toThrow(/could not write .*by hand/);
     expect(s.handlers()).toEqual([]);
+    expect(readdirSync(s.excludeFile())).toEqual([]);
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("refuses a hard-linked exclude without changing either name or starting Workbench", async () => {
+    const s = setup();
+    const other = join(s.repo, "exclude-copy");
+    const before = readFileSync(s.excludeFile(), "utf-8");
+    linkSync(s.excludeFile(), other);
+    const startLock = vi.spyOn(s.client, "startLock");
+    await expect(launch(s)).rejects.toThrow(`the git exclude ${s.excludeFile()} has a second hard link`);
+    expect(readFileSync(s.excludeFile(), "utf-8")).toBe(before);
+    expect(readFileSync(other, "utf-8")).toBe(before);
+    expect(s.handlers()).toEqual([]);
+    expect(startLock).not.toHaveBeenCalled();
   });
 
   it("leaves a non-git addon as before", async () => {
     const s = setup({ git: false });
-    expect(excludeHandlersFromGit(s.addon)).toBeUndefined();
-    await expect(launch(s)).rejects.toThrow(/Cannot find/);
+    expect(await excludeHandlersFromGit(s.addon)).toBeUndefined();
+    await expect(launch(s)).rejects.toThrow(/Workbench did not start/);
     expect(s.handlers().length).toBeGreaterThan(20);
     expect(existsSync(join(s.repo, ".git"))).toBe(false);
   });
@@ -108,7 +133,7 @@ describe("wb_launch keeps the handlers out of a git addon's commits", () => {
     mkdirSync(join(s.addon, LINE), { recursive: true });
     writeFileSync(join(s.addon, LINE, "EMCP_WB_Ping.c"), "// by hand\n");
     const before = existsSync(s.excludeFile()) ? readFileSync(s.excludeFile(), "utf-8") : null;
-    await expect(launch(s)).rejects.toThrow(/Cannot find/);
+    await expect(launch(s)).rejects.toThrow(/Workbench did not start/);
     expect(existsSync(s.excludeFile()) ? readFileSync(s.excludeFile(), "utf-8") : null).toBe(before);
     expect(s.handlers()).toEqual(["EMCP_WB_Ping.c"]);
   });
@@ -119,7 +144,7 @@ describe("wb_launch reply", () => {
     const { registerWbLaunch } = await import("../../src/tools/wb-launch.js");
     const s = setup();
     vi.spyOn(s.client, "ping").mockResolvedValue(false);
-    vi.spyOn(s.client, "ensureRunning").mockResolvedValue("Added Scripts/WorkbenchGame/EnfusionMCP/ to x/.git/info/exclude (local, not committed)"); // never starts a real Workbench
+    vi.spyOn(s.client, "ensureRunning").mockResolvedValue({ outcome: "launched", note: "Added Scripts/WorkbenchGame/EnfusionMCP/ to x/.git/info/exclude (local, not committed)" });
     const tools: Record<string, (a: Record<string, unknown>) => Promise<{ content: { text: string }[] }>> = {};
     registerWbLaunch({ registerTool: (n: string, _d: unknown, h: (typeof tools)[string]) => { tools[n] = h; } } as never, s.config, s.client);
     const r = await tools.wb_launch({ gprojPath: join(s.addon, "addon.gproj") });
@@ -130,7 +155,6 @@ describe("wb_launch reply", () => {
 describe.skipIf(spawnSync("git", ["--version"]).status !== 0)("wb_handlers on a protected git worktree (mission root)", { timeout: 30_000 }, () => {
   type Result = { content: { text: string }[]; isError?: boolean };
   const tree = (dir: string) => readdirSync(dir, { recursive: true }).map(String).filter((f) => !/^\.git([\\/]|$)/.test(f)).sort();
-  // The clone commits the owner's own script in the handler folder (as CRF does), then a worktree of it sits in a mission-roots folder.
   async function mission(ignore?: "exclude" | "gitignore") {
     const { registerWbLaunch } = await import("../../src/tools/wb-launch.js");
     const s = setup({ protect: true });
@@ -164,7 +188,7 @@ describe.skipIf(spawnSync("git", ["--version"]).status !== 0)("wb_handlers on a 
     expect(wtBefore.filter((f) => !after.includes(f))).toEqual([]);
     expect(readFileSync(join(m.wt, LINE, "SYK_Own.c"), "utf-8")).toBe(own);
     expect(tree(m.s.repo)).toEqual(mainBefore);
-    expect(statSync(join(m.wt, ".git")).isFile()).toBe(true); // a worktree: its own .git is a pointer file
+    expect(statSync(join(m.wt, ".git")).isFile()).toBe(true);
     expect(m.s.lines()).toEqual([LINE]);
     expect(g(m.wt, "status", "--porcelain")).toBe("");
     expect(g(m.s.repo, "status", "--porcelain")).toBe("");

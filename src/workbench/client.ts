@@ -1,128 +1,325 @@
-/**
- * TCP client for the Workbench NET API.
- *
- * Each rawCall() opens a fresh TCP connection, sends one request, reads the
- * response, and closes the socket (protocol requirement).
- *
- * call() never starts Workbench: only wb_launch does, through ensureRunning().
- */
-
+import { AsyncLocalStorage } from "node:async_hooks";
+import { lookup } from "node:dns/promises";
 import { Socket } from "node:net";
-import { appendFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve, dirname, isAbsolute } from "node:path";
+import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, join, resolve, dirname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { freemem } from "node:os";
-import { spawn } from "node:child_process";
 import { encodeRequest, decodeResponse } from "./protocol.js";
 import { logger } from "../utils/logger.js";
-import { findGproj, findWorkbenchExe, isProtectedAddon } from "../utils/game-paths.js";
-import { forbiddenRoot, sameRealPath } from "../utils/safe-path.js";
-import { argValue, crashReporters, findPids, isAlive, netstat, newestDir, processInfoAsync, type ProcInfo } from "../utils/process.js";
-import { OWNER, WORKBENCH_INSTANCES, isOwned, pidInstanceFile, writeInstance } from "../utils/instances.js";
-import { DIALOG_CHECK_AFTER_MS, DIALOG_CHECK_EVERY_MS, workbenchEnv, workbenchProfileDir } from "./cli.js";
-import { duplicateAddonError } from "../pak/stack.js";
-import { startWatcher, sweepForStart, watcherBase } from "../watchdog/wb-watch.js";
+import { findGproj, findWorkbenchExe, holds, isProtectedAddon, myGamesDir, protectedAddonOf, UNLISTED } from "../utils/game-paths.js";
+import { fullyQualified } from "../http/profiles.js";
+import { FORBIDDEN_HINT, forbiddenReason, forbiddenRoot, sameRealPath } from "../utils/safe-path.js";
+import { argValue, fullImage, listProcesses, netstat, probeProcess, processInfoAsync, processVerdict, readProcessIdentity, sameProcessImage, sleep, steamInSession, validCreation, type ProcInfo, type ProcessIdentity } from "../utils/process.js";
+import { OWNER, WORKBENCH_INSTANCES, authorizingRecord, connectionPid, createdOf, diagnosticRecordAllows, ownCreated, pidInstanceFile, pidsOn, readInstance, readLaunchRecord, readListeners, workbenchOwnership, writeInstance, type Instance, type LaunchGrant, type OwnershipDeps } from "../utils/instances.js";
+import { laneWorkbenchLogs, parseScriptIssues, workbenchProfileDir } from "./cli.js";
+import { LaunchWatchdogError, sharedLaunchLog, watchLaunch } from "../watchdog/launch.js";
+import { untilPopup } from "../watchdog/popups.js";
+import { pinLog } from "./own-log.js";
+import { duplicateAddonError, readInfo } from "../pak/stack.js";
+import { newEventCursor, recordedLogs, stamp, startWatcher, sweepForStart, watcherAnswers, watcherBase, type EventCursor } from "../watchdog/wb-watch.js";
 import { LOCAL_HOSTS, attachDeps, ensureWatched, type AttachResult } from "../watchdog/auto-attach.js";
-import { probeDialogs, probeTitles, type TitleProbe } from "../watchdog/probe.js";
-import { dialogKind, formatDialogs, portOwner, unsavedWorld, type DialogProbe } from "../watchdog/signals.js";
-import type { Config } from "../config.js";
+import { probeDialogs, probeMainTitles, probeTitles, type TitleProbe } from "../watchdog/probe.js";
+import { formatDialogs, portOwner, unsavedWorld, type DialogProbe, type WinInfo } from "../watchdog/signals.js";
+import { checkLaneLogs, type Config } from "../config.js";
+import { logCandidates } from "./reload-log.js";
+import { checkNetApi, checkable, classifyNoAnswer, leftoverHoldsPort, noAnswerText, portPids, preflight, probe as preflightDefaults, runLog, witnessedReporters, type PreflightInput } from "./launch-preflight.js";
 import { generateGproj } from "../templates/gproj.js";
+import { STOCK_WORKBENCH_EXE, findWorkbenchPids, isStockImage, isWorkbenchCmd, workbenchImages } from "../utils/workbench-image.js";
 import { git, gitOrNull } from "../release/git.js";
+import { isLiftedLane, isRead, LANE_BIND_RECOVERY, laneActingRefusal, netRefusal } from "../utils/lane-acting.js";
+import { HeldError, assertHeldWrites, hold, holdByLooks, type Held } from "../utils/held-files.js";
+import { addonsDirsOfCmd, answerText, fileId, closeCandidates, closeSocket, holdCloseRun, type RunHolder, holdRun, holdStart, laneBoundPeer, lanePin, laneProcess, launchExe, loadedConflict, pinOfPeer, profileProjectOfCmd, workbenchRuns, type LanePin, type LaneProcess, type SpawnReport, type StartHolder, type WorkbenchRun } from "../utils/lane-process.js";
+import { holdLaunchEvidence, type EvidenceHold } from "./native.js";
+import { absentHandlers, handlerEvidenceLine, handlerProject, inspectHandlerDisk, netstatConnection, UNKNOWN_HANDLERS, type HandlerEvidence } from "./handler-presence.js";
 
 const DEFAULT_CLIENT_ID = "EnfusionMCP";
 const DEFAULT_TIMEOUT_MS = 10_000;
-/** Maximum response size (10 MB) to prevent memory exhaustion from malformed/unexpected data. */
+const DIALOG_CHECK_MS = 1000;
+const WATCHER_ANSWER_MS = 20_000;
+const BOUND_CHECK_MS = 20_000;
 const MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
-const WORKBENCH_EXE = "ArmaReforgerWorkbenchSteamDiag.exe";
 const WORKBENCH_SUBDIR = "Workbench";
 const HANDLER_FOLDER = "EnfusionMCP";
 const HANDLER_PATH = `Scripts/WorkbenchGame/${HANDLER_FOLDER}/`;
+const BUNDLED_HANDLERS = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "mod", "Scripts", "WorkbenchGame", HANDLER_FOLDER);
 const LAUNCH_POLL_INTERVAL_MS = 3_000;
+const SCRIPTS_FAILED_WAIT_MS = 4_000;
+type PopupWatch = ReturnType<typeof watchLaunch> & { popup: ReturnType<typeof untilPopup>["popup"] };
 const LAUNCH_TIMEOUT_MS = 90_000;
 const WORLD_LAUNCH_TIMEOUT_MS = 300_000;
-// A GUI Workbench held 4.3 to 8.9 GB of working set on the PC this was measured on.
 const MIN_FREE_GB = 4;
 const WARN_FREE_GB = 9;
+const START_GAP_MS = 2_000;
+const MAX_START_WAIT_MS = 4_000;
+const PIN_CHECK_MS = 20_000;
 
-/** The reply line when a Workbench is already up or starting: it keeps the -addonsDir it began with. */
+const SENT_UNCONFIRMED = ". The request was sent, and its outcome could not be confirmed";
+
+interface PinSlot {
+  readonly binding: Readonly<Instance> | undefined;
+  taken?: Promise<string | undefined>;
+  pin?: LanePin;
+  peer?: BoundPeer;
+  invocationAuthority?: ReturnType<WorkbenchClient["issuePinned"]>;
+  acted?: boolean;
+  deliveryUnknown?: boolean;
+  refused?: string;
+}
+const invocations = new AsyncLocalStorage<Map<object, PinSlot>>();
+
+export const inInvocation = <T>(run: () => T, client?: WorkbenchClient): T =>
+  client ? client.inInvocation(run) : invocations.run(new Map(), run);
+
+export const laneGate = async (client: WorkbenchClient): Promise<string | undefined> =>
+  isLiftedLane(client) ? client.takePin() : laneActingRefusal(client);
+
+export const pinnedBy = (client: object): LanePin | undefined => invocations.getStore()?.get(client)?.pin;
+
+export const pinRefusal = (client: object): string | undefined => invocations.getStore()?.get(client)?.refused;
+
+const LIVE_TOOL = /^(wb_|runtime_|scenario_create|capture_viewport$|game_duplicate$|script_check$|mission_preflight$)/;
+
+async function withPending(client: WorkbenchClient, reply: unknown): Promise<unknown> {
+  const result = (await reply) as { content?: { type: string; text?: string }[] };
+  const shown = result.content?.some((c) => c.text?.includes("`Pending: "));
+  const note = shown ? "" : client.pendingNote();
+  return note ? { ...result, content: [...(result.content ?? []), { type: "text", text: `\`Pending: ${note}\`` }] } : result;
+}
+
+export function invocationTools(server: McpServer, client?: WorkbenchClient): McpServer {
+  return new Proxy(server, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (typeof value !== "function") return value;
+      if (key !== "registerTool") return value.bind(target);
+      return (name: string, def: unknown, handler: (...a: unknown[]) => unknown) =>
+        value.call(target, name, def, (...a: unknown[]) => inInvocation(() => (client?.hasPending && LIVE_TOOL.test(name) ? withPending(client, handler(...a)) : handler(...a)), client));
+    },
+  });
+}
+
 export const ADDONS_DIRS_NOT_APPLIED = (why: string) =>
   `addonsDirs was not applied: ${why}, and a running Workbench keeps the -addonsDir it started with. Close it and launch again to use these folders.`;
 
-/**
- * Workbench command line. worldPath (a .ent of the opened project) adds the World Editor flags
- * verified with the COALITION launcher: -wbModule=WorldEditor -run -load <world>.
- */
-export function buildLaunchArgs(opts: { gproj?: string | null; addonsDir?: string; unattended?: boolean; worldPath?: string }): string[] {
+export function buildLaunchArgs(opts: { gproj?: string | null; addonsDir?: string; unattended?: boolean; worldPath?: string; logsDir?: string }): string[] {
   const { gproj, addonsDir, unattended, worldPath } = opts;
   if (worldPath && !gproj) {
     throw new WorkbenchError(`Refused: worldPath needs a project to open it in; pass gprojPath (or set ENFUSION_DEFAULT_MOD).`, "LAUNCH_FAILED");
   }
-  // A quote could end the argument early if Workbench splits its command line differently from Node's quoting.
   if (worldPath && (worldPath.includes('"') || !worldPath.toLowerCase().endsWith(".ent"))) {
     throw new WorkbenchError(`Refused: worldPath must be a world (.ent) file with no quote characters: ${worldPath}`, "LAUNCH_FAILED");
   }
   const args: string[] = [];
   if (gproj) args.push("-gproj", gproj);
   if (addonsDir) args.push("-addonsDir", addonsDir);
-  // Bohemia's CLI docs: "Disable all kinds of error message dialogs. (VME's, asserts, crashes, ...)"
   if (unattended) args.push("-noThrow");
-  // shortcut: -load with a {GUID}path is unprobed, so the GUID is dropped; keep it once a live run shows -load takes it.
   if (worldPath) args.push("-wbModule=WorldEditor", "-run", "-load", worldPath.replace(/^\{[0-9A-Fa-f]{16}\}/, ""));
+  if (opts.logsDir) args.push("-logsDir", opts.logsDir);
   return args;
 }
 
-/**
- * Keep the handler folder out of the commits of the git repo that holds addonDir (PRD F1.21): adds it to the
- * repo's local exclude file (never .gitignore) when it is not ignored yet. Throws, before anything is copied,
- * when handler files are already tracked or the exclude file cannot be written. Returns a note for the reply.
- * git gets addonDir only as the -C value.
- */
-export function excludeHandlersFromGit(addonDir: string): string | undefined {
+function excludeNeeded(addonDir: string): { place: GitPlace; line: string; note?: undefined } | { note: string; place?: undefined } | undefined {
   let state: ReturnType<typeof handlerGitState>;
   try {
     state = handlerGitState(addonDir);
   } catch {
-    return `git was not found on PATH, so the MCP could not check whether ${addonDir} is a git repo; if it is, keep ${HANDLER_PATH} out of your commits.`;
+    return { note: `git was not found on PATH, so the MCP could not check whether ${addonDir} is a git repo; if it is, keep ${HANDLER_PATH} out of your commits.` };
   }
   if (!state) return undefined;
-  const handlerPath = HANDLER_PATH;
   if (state.tracked.length) {
     throw new WorkbenchError(
       `Refused: handler files are committed in this repo (${state.tracked.length}, e.g. ${state.tracked[0]}); an exclude cannot hide tracked files. ` +
-        `Remove them from git first (git rm -r --cached ${handlerPath}, then commit), then try again. Nothing was copied.`,
+        `Remove them from git first (git rm -r --cached ${HANDLER_PATH}, then commit), then try again. Nothing was copied.`,
       "LAUNCH_FAILED"
     );
   }
   if (state.ignored) return undefined;
-  const probe = `${handlerPath}EMCP_WB_Ping.c`;
-  // Relative to the repo root, so an addon in a subfolder of the repo is covered too.
-  const line = `${gitOrNull(addonDir, ["rev-parse", "--show-prefix"]) ?? ""}${handlerPath}`;
-  const exclude = resolve(addonDir, git(addonDir, ["rev-parse", "--git-path", "info/exclude"]).trim());
+  const place = gitPlace(addonDir);
+  if (!place) throw new WorkbenchError(`Refused: git did not name the exclude file of ${addonDir}. Nothing was copied.`, "LAUNCH_FAILED");
+  return { place, line: `${place.prefix}${HANDLER_PATH}` };
+}
+
+const EXCLUDE_COMMENT = "# enfusion-mcp: keep the MCP Workbench handler scripts out of commits";
+
+const excludeRefusal = (exclude: string, line: string, why: string) =>
+  new WorkbenchError(
+    `Refused: could not write ${exclude} (${why}), so the MCP handlers would show up in your commits. ` +
+      `Add the line ${line} to that file (or to the repo's .gitignore) by hand, then try again. Nothing was copied.`,
+    "LAUNCH_FAILED"
+  );
+
+const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const refusedWrite = (why: string) => new WorkbenchError(`Refused: ${why}. Nothing was written.`, "LAUNCH_FAILED");
+
+async function holdDeepest(path: string): Promise<{ dir: string; held: Held }> {
+  for (let dir = path; ; dir = dirname(dir)) {
+    const held = await hold(dir);
+    if (held) return { dir, held };
+    if (dirname(dir) === dir) throw new HeldError(`${dir} is not there`);
+  }
+}
+
+interface ExcludePlan {
+  exclude: string;
+  line: string;
+  chain: string;
+  file: string;
+}
+
+async function planExclude(addonDir: string, need: { place: GitPlace; line: string }): Promise<ExcludePlan> {
+  const problem = excludeProblem(addonDir, need.place);
+  if (problem) throw refusedWrite(problem);
+  const { exclude } = need.place;
   try {
-    mkdirSync(dirname(exclude), { recursive: true });
-    const old = existsSync(exclude) ? readFileSync(exclude, "utf-8") : "";
-    // Already there from a refused earlier try: append once only.
-    if (!old.split(/\r?\n/).includes(line)) {
-      appendFileSync(exclude, `${old && !old.endsWith("\n") ? "\n" : ""}# enfusion-mcp: keep the MCP Workbench handler scripts out of commits\n${line}\n`);
+    const { dir, held } = await holdDeepest(dirname(exclude));
+    try {
+      const entry = dir === dirname(exclude) ? await held.look(basename(exclude)) : undefined;
+      if (entry?.kind === "other" || (entry?.kind === "file" && entry.links !== 1)) throw new HeldError("it is a link, a folder or has a second hard link");
+      return { exclude, line: need.line, chain: held.id, file: entry?.kind === "file" ? entry.id : "" };
+    } finally {
+      await held.release();
     }
   } catch (e) {
-    throw new WorkbenchError(
-      `Refused: could not write ${exclude} (${e instanceof Error ? e.message : e}), so the MCP handlers would show up in your commits. ` +
-        `Add the line ${line} to that file (or to the repo's .gitignore) by hand, then try again. Nothing was copied.`,
-      "LAUNCH_FAILED"
-    );
+    throw excludeRefusal(exclude, need.line, reasonOf(e));
   }
-  if (gitOrNull(addonDir, ["check-ignore", "-q", probe]) === null) {
+}
+
+async function writeExclude(addonDir: string, { exclude, line, chain, file }: ExcludePlan, effects: string[] = []): Promise<string> {
+  let result: "added" | "present";
+  try {
+    assertHeldWrites();
+    const folder = (await hold(dirname(exclude), { create: true, pin: true, expect: chain }))!;
+    try {
+      result = await folder.append(basename(exclude), line, EXCLUDE_COMMENT, file);
+    } finally {
+      await folder.release();
+    }
+  } catch (e) {
+    if (e instanceof HeldError && e.unsure) {
+      effects.push(`whether the git exclude ${exclude} was written is not known`);
+      throw new WorkbenchError(
+        `Refused: whether the line ${line} was added to ${exclude} is not known (${e.message}). Look in that file, then try again. Nothing was copied.`,
+        "LAUNCH_FAILED"
+      );
+    }
+    throw excludeRefusal(exclude, line, reasonOf(e));
+  }
+  const added = result === "added";
+  if (added) effects.push("the git exclude was written");
+  if (gitOrNull(addonDir, ["check-ignore", "-q", `${HANDLER_PATH}EMCP_WB_Ping.c`]) === null) {
     throw new WorkbenchError(
-      `Refused: added ${line} to ${exclude}, but git still does not ignore ${probe} (a .gitignore rule may re-include it). ` +
+      `Refused: ${added ? `added ${line} to` : `${line} is already in`} ${exclude}, but git still does not ignore ${HANDLER_PATH}EMCP_WB_Ping.c (a .gitignore rule may re-include it). ` +
         `Fix the ignore rules so that folder is ignored, then try again. Nothing was copied.`,
       "LAUNCH_FAILED"
     );
   }
-  return `Added ${line} to ${exclude} (local, not committed) so the MCP handlers stay out of your commits.`;
+  return added
+    ? `Added ${line} to ${exclude} (local, not committed) so the MCP handlers stay out of your commits.`
+    : `${line} is already in ${exclude} (local, not committed).`;
 }
 
-/** True when dir or a parent holds .git (a folder, or a file in a worktree); needs no git binary. */
+export async function excludeHandlersFromGit(addonDir: string): Promise<string | undefined> {
+  const need = excludeNeeded(addonDir);
+  if (!need?.place) return need?.note;
+  return writeExclude(addonDir, await planExclude(addonDir, need));
+}
+
+const HANDLER_FILE = /^EMCP_.*\.c(\.meta)?$/i;
+
+export interface HandlerFolder {
+  modDir: string;
+  handlerDir: string;
+  id: string;
+  files: { name: string; id: string }[];
+  kept: string[];
+}
+
+async function inspectHandlers(modDir: string, byLooks = false): Promise<HandlerFolder | undefined> {
+  const handlerDir = resolve(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
+  const held = byLooks ? holdByLooks(handlerDir, {}) : await hold(handlerDir);
+  if (!held) return undefined;
+  try {
+    const files: HandlerFolder["files"] = [];
+    const kept: string[] = [];
+    for (const name of readdirSync(handlerDir)) {
+      if (!HANDLER_FILE.test(name)) continue;
+      const entry = await held.look(name);
+      if (entry.kind === "file") files.push({ name, id: entry.id });
+      else if (entry.kind === "other") kept.push(name);
+    }
+    return { modDir, handlerDir, id: held.id, files, kept };
+  } finally {
+    await held.release();
+  }
+}
+
+export interface CleanupOutcome {
+  deleted: { modDir: string; name: string }[];
+  kept: string[];
+  skipped: string[];
+  failed?: { path: string; why: string; unknown: boolean; notTried: string[] };
+}
+
+interface HandlerFiles {
+  bundledDir: string;
+  handlerDir: string;
+  missing: string[];
+  stale: string[];
+  current: string[];
+  extra: string[];
+}
+
+interface Preflight {
+  found: HandlerFiles;
+  old: Map<string, string>;
+  chain: string;
+  exclude?: ExcludePlan;
+}
+
+async function preflightInstall(addonDir: string, git: () => ReturnType<typeof excludeNeeded>): Promise<Preflight> {
+  const handlerDir = join(addonDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
+  const bundled = readdirSync(BUNDLED_HANDLERS).filter((f) => f.endsWith(".c"));
+  const found: HandlerFiles = { bundledDir: BUNDLED_HANDLERS, handlerDir, missing: [], stale: [], current: [], extra: [] };
+  const old = new Map<string, string>();
+  const { dir, held } = await holdDeepest(handlerDir).catch((e) => {
+    throw refusedWrite(reasonOf(e));
+  });
+  try {
+    if (dir !== handlerDir) found.missing = bundled;
+    else {
+      const installed = readdirSync(handlerDir).filter((n) => /^emcp_/i.test(n));
+      found.extra = installed.filter((f) => f.startsWith("EMCP_") && !bundled.includes(f));
+      for (const name of new Set([...bundled, ...installed])) {
+        const ours = bundled.includes(name);
+        const entry = await held.look(name, ours);
+        if (entry.kind === "other") throw refusedWrite(`${join(handlerDir, name)} is a link or not a regular file`);
+        if (!ours) continue;
+        if (entry.kind === "missing") found.missing.push(name);
+        else if (entry.data.equals(readFileSync(join(BUNDLED_HANDLERS, name)))) found.current.push(name);
+        else {
+          found.stale.push(name);
+          old.set(name, entry.id);
+        }
+      }
+    }
+  } finally {
+    await held.release();
+  }
+  const need = existsSync(addonDir) ? git() : undefined;
+  if (need?.place || found.missing.length || found.stale.length) {
+    try {
+      assertHeldWrites();
+    } catch (e) {
+      throw refusedWrite(reasonOf(e));
+    }
+  }
+  return { found, old, chain: held.id, exclude: need?.place ? await planExclude(addonDir, need) : undefined };
+}
+
 function inGitRepo(dir: string): boolean {
   for (let d = resolve(dir); ; d = dirname(d)) {
     if (existsSync(join(d, ".git"))) return true;
@@ -130,7 +327,118 @@ function inGitRepo(dir: string): boolean {
   }
 }
 
-/** Read-only git view of the handler folder; null when addonDir is not in a git work tree. Throws when git is not on PATH. */
+function linked(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+const sameFile = (a: string, b: string) => {
+  const id = fileId(a);
+  return id !== undefined && id === fileId(b);
+};
+
+function gitdirOf(top: string, dotGit: string): string | undefined {
+  const target = /^gitdir: (.+?)\s*$/m.exec(readFileSync(dotGit, "utf-8"))?.[1];
+  return target ? resolve(top, target) : undefined;
+}
+
+function commonProblem(gitDir: string, common: string): string | undefined {
+  if (sameFile(common, gitDir)) return undefined;
+  const registered = join(common, "worktrees", basename(gitDir));
+  if (!linked(join(common, "worktrees")) && !linked(registered) && sameFile(registered, gitDir)) return undefined;
+  return `${gitDir} names ${common} as its repo, but that repo does not hold it as one of its worktrees, so the repo's exclude is not proven to be this addon's own`;
+}
+
+function pointerProblem(top: string, dotGit: string, gitDir: string | undefined): string | undefined {
+  if (gitDir) {
+    const back = existsSync(join(gitDir, "gitdir")) ? readFileSync(join(gitDir, "gitdir"), "utf-8").trim() : "";
+    if (back && sameFile(resolve(gitDir, back), dotGit)) return undefined;
+    const tree = existsSync(join(gitDir, "config")) ? gitOrNull(gitDir, ["config", "--file", join(gitDir, "config"), "--get", "core.worktree"]) : null;
+    if (tree && sameFile(resolve(gitDir, tree), top)) return undefined;
+  }
+  return `${dotGit} points to a git folder that does not point back to it, so the repo it would write to is not proven to be this addon's own`;
+}
+
+interface GitPlace {
+  top: string;
+  common: string;
+  exclude: string;
+  prefix: string;
+}
+
+function gitPlace(addonDir: string): GitPlace | undefined {
+  if (!inGitRepo(addonDir)) return undefined;
+  let found: string | null;
+  try {
+    found = gitOrNull(addonDir, ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-path", "info/exclude", "--show-prefix"]);
+  } catch {
+    return undefined;
+  }
+  if (found === null) return undefined;
+  const lines = found.split(/\r?\n/);
+  const [top, common, exclude] = lines.slice(0, 3).map((p) => resolve(addonDir, p));
+  return { top, common, exclude, prefix: lines[3] ?? "" };
+}
+
+function excludeProblem(addonDir: string, place = gitPlace(addonDir)): string | undefined {
+  if (!place) return undefined;
+  const { top, common, exclude } = place;
+  const dotGit = join(top, ".git");
+  if (linked(dotGit)) return `${dotGit} is a junction or link`;
+  const isDir = statSync(dotGit).isDirectory();
+  const gitDir = isDir ? undefined : gitdirOf(top, dotGit);
+  const pointer = isDir ? undefined : (pointerProblem(top, dotGit, gitDir) ?? commonProblem(gitDir!, common));
+  if (pointer) return pointer;
+  const entry = existsSync(exclude) ? lstatSync(exclude) : undefined;
+  if (entry?.isFile() && entry.nlink > 1) return `the git exclude ${exclude} has a second hard link`;
+  const own = isDir ? dotGit : common;
+  for (let p = exclude; ; p = dirname(p)) {
+    if (linked(p)) return `${p} (the git exclude or a folder above it) is a junction or link`;
+    if (p !== exclude && sameFile(p, own)) return undefined;
+    if (dirname(p) === p) return `the git exclude ${exclude} is not inside this addon's own repo (${own})`;
+  }
+}
+
+function unsafeDestination(addonDir: string): string | undefined {
+  let dir = addonDir;
+  for (const part of ["Scripts", "WorkbenchGame", HANDLER_FOLDER]) {
+    dir = join(dir, part);
+    if (linked(dir)) return `${dir} is a junction or link`;
+  }
+  const bundled = existsSync(BUNDLED_HANDLERS) ? readdirSync(BUNDLED_HANDLERS) : [];
+  const present = existsSync(dir) ? readdirSync(dir).filter((n) => /^emcp_/i.test(n)) : [];
+  for (const f of new Set([...bundled, ...present])) {
+    const file = join(dir, f);
+    if (linked(file) || (existsSync(file) && lstatSync(file).nlink > 1)) return `${file} is a link or has a second hard link`;
+  }
+  return excludeProblem(addonDir);
+}
+
+function addonConflict(runs: WorkbenchRun[], dir: string): string | undefined {
+  const id = fileId(dir);
+  for (const r of runs) {
+    const other = r.gproj ? fileId(dirname(r.gproj)) : undefined;
+    if (other === undefined) return `the project of Workbench PID ${r.pid} cannot be read, so it cannot be ruled out that it has ${dir} open`;
+    if (other === id) return `Workbench PID ${r.pid} has a project open in this addon folder (${dir})`;
+  }
+  return undefined;
+}
+
+function sharedExclude(runs: WorkbenchRun[], dir: string): string | undefined {
+  const mine = gitPlace(dir);
+  if (!mine || !runs.length || gitOrNull(dir, ["check-ignore", "-q", `${HANDLER_PATH}EMCP_WB_Ping.c`]) !== null) return undefined;
+  for (const r of runs) {
+    const other = r.gproj ? gitPlace(dirname(r.gproj)) : undefined;
+    if (other && sameFile(other.common, mine.common)) {
+      return `the git exclude of ${dir} needs a line, and it is also the exclude of the addon Workbench PID ${r.pid} has open (${mine.exclude}); add the line by hand`;
+    }
+  }
+  return undefined;
+}
+
 export function handlerGitState(addonDir: string): { ignored: boolean; tracked: string[] } | null {
   if (gitOrNull(addonDir, ["rev-parse", "--is-inside-work-tree"]) !== "true") return null;
   return {
@@ -150,11 +458,12 @@ export interface DiagnosticReport {
   bundledScripts: { path: string; exists: boolean };
   standaloneAddon: { path: string; exists: boolean; fileCount: number };
   installedMods: Array<{ modDir: string; handlerDir: string; fileCount: number }>;
-  /** Result of the NET API probe. */
-  netApi: "up_with_handlers" | "up_no_handlers" | "refused" | "timeout" | "error";
+  handlerScanError?: string;
+  netApi: "up_with_handlers" | "up_no_handlers" | "absent_on_disk" | "refused" | "timeout" | "error";
   netApiError?: string;
-  /** Dialogs found in each Workbench process when the NET API timed out. */
   dialogs?: DialogProbe[];
+  trouble?: string;
+  timeoutRun?: { pid: number; created: number; cmd: string };
 }
 
 export interface WorkbenchState {
@@ -164,20 +473,110 @@ export interface WorkbenchState {
 }
 
 export interface WorkbenchCallOptions {
-  /** Timeout in milliseconds (default 10 000). */
   timeout?: number;
-  /**
-   * Return a `status: "error"` response instead of throwing.
-   *
-   * Only for calls whose failure is genuinely optional: a secondary lookup the
-   * caller degrades gracefully around (e.g. reading a position to enrich a result
-   * that is still useful without it). Never use it for the primary action of a
-   * tool: that is exactly how a failed mutation gets reported as success.
-   */
+  noWatch?: boolean;
+  noDiagnose?: boolean;
   tolerateErrorStatus?: boolean;
+  onSend?: () => void;
+  diagnose?: boolean;
+  onHandlerEvidence?: (e: HandlerEvidence) => void;
+  abort?: { aborted: boolean; written: boolean };
+  to?: BoundPeer;
+}
+
+export interface BoundPeer {
+  pid: number;
+  created: number;
+  refuse: (proc: ProcInfo) => string | undefined;
+  owned?: boolean;
+  deps?: Pick<OwnershipDeps, "connection" | "proc">;
+}
+
+export type Pinned<T = Record<string, unknown>> =
+  | { kind: "answered"; result: T }
+  | { kind: "error-reply"; why: string; result?: T }
+  | { kind: "refused" | "write-failed"; why: string }
+  | { kind: "malformed"; why: string; bareOk?: true }
+  | { kind: "lost"; why: string; timeout?: true; dialog?: true };
+
+export type PinnedAuthority = Readonly<{ pid: number; created: number; desktop?: string }>;
+type PinKind = "profile-close" | "lane-close" | "stock-close" | "lane-runtime" | "stock-runtime" | "stock-coa" | "recovery" | "lane-invocation";
+type PinnedParams = Record<string, unknown>;
+const COA_API = "EMCP_WB_CoaPlace";
+function coaRequest(api: string, p: PinnedParams): boolean {
+  const n = Object.keys(p).length;
+  if (api === COA_API) {
+    return p.action === "capabilities" && n === 1 ||
+      p.action === "context" && n === 4 && typeof p.names === "boolean" &&
+      typeof p.lobbyGuid === "string" && /^[0-9A-F]{16}$/.test(p.lobbyGuid) &&
+      typeof p.layer === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(p.layer);
+  }
+  return api === "EMCP_WB_GetCameraPos" && n === 0 ||
+    api === "EMCP_WB_EditorControl" && n === 1 && p.action === "worldInfo";
+}
+const INVOCATION_ACTS: Readonly<Record<string, true | readonly string[]>> = {
+  EMCP_WB_CreateEntity: true, EMCP_WB_DeleteEntity: true, TextureValidator: true, OpenResource: true,
+  EMCP_WB_EditorControl: ["play", "stop", "undo", "redo", "openResource"],
+  EMCP_WB_ModifyEntity: ["move", "rotate", "rename", "reparent", "setProperty", "clearProperty", "setObjectClass", "makeVisible"],
+  EMCP_WB_SelectEntity: ["select", "deselect", "clear"],
+  EMCP_WB_Components: ["add", "remove"],
+  EMCP_WB_Layers: ["create", "setActive", "toggleLock"],
+  EMCP_WB_Localization: ["insert", "delete", "modify"],
+  EMCP_WB_ScriptEditor: ["setLine", "insertLine", "removeLine", "openFile"],
+  EMCP_WB_Clipboard: ["copy", "cut", "paste", "pasteAtCursor", "duplicate"],
+  EMCP_WB_Resources: ["open"],
+};
+function pinnedRequest(kind: PinKind, api: string, p: PinnedParams, config: Config | undefined): boolean {
+  if (kind === "stock-coa") return coaRequest(api, p);
+  if (api === COA_API) return kind === "lane-invocation" && isLiftedLane(config) && coaRequest(api, p);
+  if (kind === "lane-invocation") {
+    if (!isLiftedLane(config)) return false;
+    if (api === "ReloadScripts" || /^EMCP_Mark_[0-9a-f]{16}$/.test(api)) return Object.keys(p).length === 0;
+    if (api === "EMCP_WB_Reload") return p.target === "plugins";
+    const actions = Object.hasOwn(INVOCATION_ACTS, api) ? INVOCATION_ACTS[api] : undefined;
+    return actions === true || (typeof p.action === "string" && actions?.includes(p.action) === true) ||
+      ((p.action === undefined || typeof p.action === "string") && netRefusal(config, api, p) === undefined);
+  }
+  if (kind === "stock-runtime") return api === "EMCP_WB_DiagMenu" || api === "EMCP_WB_RuntimeCall" || api === "EMCP_WB_RuntimeInspect";
+  if (kind === "lane-runtime") return api === "EMCP_WB_RuntimeCall" || api === "EMCP_WB_RuntimeInspect";
+  if (api === "EMCP_WB_Exit") return p.save === false;
+  if (kind === "recovery") return false;
+  if (kind === "profile-close") return api === "EMCP_WB_EditorControl" && p.action === "worldInfo";
+  return api === "EMCP_WB_GetState" || (api === "EMCP_WB_EditorControl" && (p.action === "worldInfo" || (kind === "stock-close" && p.action === "save")));
+}
+
+type SendGate = (socket: Socket, observe?: (p: ProcInfo | undefined) => void) => Promise<() => string | undefined>;
+
+const servedBy = (socket: Socket, read?: OwnershipDeps["connection"]) =>
+  connectionPid(
+    { address: socket.remoteAddress!, port: socket.remotePort!, peerAddress: socket.localAddress!, peerPort: socket.localPort! },
+    read,
+  );
+
+async function checkPeer(socket: Socket, to: BoundPeer, observe?: (p: ProcInfo | undefined) => void): Promise<() => string | undefined> {
+  const served = await servedBy(socket, to.deps?.connection);
+  if (typeof served === "string") return () => served;
+  if (served !== to.pid) return () => `PID ${served} serves this connection, not PID ${to.pid}`;
+  const proc = await (to.deps?.proc ?? processInfoAsync)(to.pid);
+  const created = createdOf(proc, to.pid);
+  if (created === undefined) return () => `PID ${to.pid} could not be read`;
+  if (created !== to.created) return () => `PID ${to.pid} is not the same process as before`;
+  observe?.(proc);
+  return () => to.refuse(proc!);
+}
+
+export interface SilentPeer {
+  pid: number;
+  created?: number;
 }
 
 export class WorkbenchError extends Error {
+  peer?: SilentPeer;
+  bareOk?: boolean;
+  boundRefused?: boolean;
+  maybeSent?: boolean;
+  undefinedHandler?: boolean;
+
   constructor(
     message: string,
     public readonly code:
@@ -185,8 +584,10 @@ export class WorkbenchError extends Error {
       | "TIMEOUT"
       | "PROTOCOL_ERROR"
       | "API_ERROR"
-      | "LAUNCH_FAILED" = "API_ERROR",
-    /** Set when a dialog check ran for this failure. */
+      | "HANDLERS_ABSENT"
+      | "LAUNCH_FAILED"
+      | "DELIVERY_UNKNOWN"
+      | "REFUSED" = "API_ERROR",
     public readonly dialogs?: DialogProbe[]
   ) {
     super(message);
@@ -194,95 +595,190 @@ export class WorkbenchError extends Error {
   }
 }
 
-/** A world file path. Opening one while the open world has unsaved changes raises Workbench's blocking "Loading world" prompt. */
+function decodeFailure(apiFunc: string, err: unknown): WorkbenchError {
+  const errMsg = err instanceof Error ? err.message : String(err);
+  const isApiError = errMsg.startsWith("Workbench error:");
+  const failure = new WorkbenchError(
+    isApiError ? errMsg : `Failed to decode response for "${apiFunc}": ${errMsg}`,
+    isApiError ? "API_ERROR" : "PROTOCOL_ERROR"
+  );
+  if ((err as { bareOk?: unknown } | null)?.bareOk === true) failure.bareOk = true;
+  return failure;
+}
+
+function fileStamp(path: string): string | undefined {
+  try {
+    const s = statSync(path);
+    return s.isFile() ? `${s.mtimeMs}:${s.size}` : undefined;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined;
+  }
+}
+
 export const isWorldPath = (path: string) => /\.ent$/i.test(path);
 
-/** A project file path. Opening one while the open world has unsaved changes raises the same "Loading world" prompt (live check, 1.9.0.37). */
 export const isProjectPath = (path: string) => /\.gproj$/i.test(path);
 
-/** wb_projects open and wb_open_resource send a path to the World Editor, and a .gproj there loads no project in Workbench 1.9 (B-181, B-188). */
 export const gprojOpenRefusal = (path: string, tool: string) =>
   `Refused: ${path} is a project file. Opening a .gproj with ${tool} does not load a project in Workbench 1.9: Workbench refuses it and leaves the world unstable, ` +
   "or opens the modal Project Settings window, which blocks every MCP call. Nothing was sent to Workbench. " +
   "To work on that project, start Workbench on it with wb_launch (gprojPath).";
 
-/** A call that opens a world or project file: EditorControl openResource or Resources open on a .ent or .gproj. */
+interface WatchNote {
+  text: string;
+  run?: { pid: number; created: number };
+}
+
+function scopedWatchNote(note: WatchNote, own: { pid: number; created: number } | undefined): string {
+  const named = [...note.text.matchAll(/(?:Workbench PID|held by PID|lock for PID) (\d+)/g)].map((m) => Number(m[1]));
+  return !named.length || (named.every((n) => n === own?.pid) && note.run?.pid === own!.pid && note.run.created === own!.created) ? note.text : "";
+}
+
 const opensWorld = (params: Record<string, unknown>) =>
   (params.action === "openResource" || params.action === "open") && typeof params.path === "string" && (isWorldPath(params.path) || isProjectPath(params.path));
 
-/**
- * Handlers that read World Editor state through WorldEditorAPI. After a refused open, EMCP_WB_GetState crashed Workbench natively in 6 of 6 live runs (B-181).
- * Ping (the connection check) is left out: it ran after a refused open without a crash (repro life 4). Exit is left out too, but it was not run after a
- * refused open in either record, so wb_close sends save=false while the mark is set (it never reaches Save() on the stale world).
- */
 const WORLD_STATE_HANDLERS = new Set(
-  ["Clipboard", "Components", "CreateEntity", "DeleteEntity", "EditorControl", "GetCameraPos", "GetEntity", "GetState", "Layers", "ListEntities", "ModifyEntity", "Prefabs", "SelectEntity", "Terrain"].map((n) => `EMCP_WB_${n}`)
+  ["Clipboard", "Components", "CreateEntity", "DeleteEntity", "EditorControl", "GetCameraPos", "GetEntity", "GetState", "Layers", "ListEntities", "ModifyEntity", "Prefabs", "Screenshot", "SelectEntity", "Terrain"].map((n) => `EMCP_WB_${n}`)
+    .concat("IsWorldEditorRunning")
 );
 
-/** The reply while a refused open has left the world stale. */
 export const WORLD_STALE =
   "Refused: a refused open left the world in this Workbench in a state where this call can crash Workbench. " +
   "Open a world with wb_open_resource (a .ent) or restart Workbench first. Nothing was sent.";
 
-/** What wb_diagnose and wb_launch say in place of "all tools are available" while the world is stale. */
 export const WORLD_STALE_TOOLS =
   "Tools that read World Editor state are refused: a refused open left the world unstable. Open a world with wb_open_resource (a .ent) or restart Workbench.";
 
-/** What play and close say about a layer this MCP created: a warning, since only a .ent or .gproj open raises a prompt for it (live check, 1.9.0.37). */
 const LAYER_NOTE = "A layer this MCP created is not saved yet and is dropped unless wb_save runs first.";
 
-/** Workbench answered, but the requested NET API handler is not registered. */
-function isUndefinedHandler(err: unknown): boolean {
+export function isUndefinedHandler(err: unknown): boolean {
   return (
     err instanceof WorkbenchError &&
     err.code === "API_ERROR" &&
-    (err.message.includes("Undefined API func") || err.message.includes("not existing Net API function"))
+    (err.undefinedHandler === true || err.message.includes("Undefined API func") || err.message.includes("not existing Net API function"))
   );
 }
 
+export const namesDialog = (e: unknown): e is WorkbenchError =>
+  e instanceof WorkbenchError && !!e.dialogs?.some((p) => "dialogs" in p && p.dialogs.length);
+
+export const handlersNotLoaded = (port: number, why: string) =>
+  `handlers not loaded in the Workbench on port ${port}: ${why}. Nothing was sent. Built-in calls still work: wb_state, wb_connect, script_check, wb_reload, ` +
+  `and wb_open_resource for a resource that is not a world. After a reload or restart, wb_state checks again; handler calls resume when it shows compiled scripts.`;
+
+export type LaunchResult =
+  | { outcome: "launched"; note?: string; gproj?: string; addonsDirs?: string[]; run?: { pid: number; created: number }; protected?: boolean }
+  | { outcome: "already-running"; line: string; note?: string }
+  | { outcome: "identity-unproven"; note: string }
+  | { outcome: "not-ready" | "exited-before-answering"; note: string }
+  | { outcome: "spawn-unknown"; note?: string };
+
+const refusal = (message: string) => new WorkbenchError(message, "LAUNCH_FAILED");
+const notReady = (message: string) => Object.assign(refusal(message), { notReady: true });
+const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export type { RunHolder, RunState, KillReport } from "../utils/lane-process.js";
+
 export class WorkbenchClient {
-  private launchPromise: Promise<string | undefined> | null = null;
+  private lastRecorded?: { pid: number; created: number };
+  private dialogSeen = new Map<string, number>();
+  get separateLogs(): boolean { return !!this.config?.laneLogs; }
+  private runFolder(run?: { pid: number; created: number }, checkAttributes = true, typedRead = false) {
+    return run && this.config?.laneLogs ? recordedLogs(this.config.laneLogs, { ...run, port: this.port, lane: this.lane, exe: this.config.workbenchLaneExe, ownerProfile: this.config.profile }, this.ownerProbe.root, checkAttributes, typedRead) : undefined;
+  }
+  private launchLog(pid: number, created: number | undefined, launchedAt: number, own?: string) {
+    const folder = created !== undefined ? this.runFolder({ pid, created }, true, true) : undefined;
+    const logsRoot = this.separateLogs ? folder : laneWorkbenchLogs(this.config!);
+    return { logsRoot, ...(logsRoot ? runLog(logsRoot, launchedAt, folder ?? (own && dirname(own))) : { lines: [], tail: "Log evidence unavailable." }) };
+  }
+  reloadCandidates(run?: { pid: number; created: number }) {
+    if (!this.separateLogs) return logCandidates(this.reloadProbe.logsRoot());
+    const dir = this.runFolder(run);
+    if (dir) {
+      const path = join(dir, "console.log");
+      try {
+        const s = lstatSync(path, { bigint: true });
+        return [{ path, size: Number(s.size), valid: () => {
+          if (this.runFolder(run, false) !== dir) return false;
+          const now = lstatSync(path, { bigint: true });
+          return now.isFile() && now.nlink === 1n && now.ino === s.ino && now.dev === s.dev && now.birthtimeNs === s.birthtimeNs;
+        } }];
+      } catch {}
+    }
+    return [];
+  }
+  private launching: { key: string; promise: Promise<LaunchResult> } | null = null;
+  closePids = (config: Config) => findWorkbenchPids(config, true);
+  closeCandidates: (config: Config, pids: number[]) => Promise<Map<number, number>> = (config, pids) => closeCandidates(config, this.port, pids);
+  laneState: () => Promise<LaneProcess> = () => laneProcess(this.config!);
+  holdRun: (run: { pid: number; created: number }) => ReturnType<typeof holdRun> = (run) => holdRun(run);
+  holdCloseRun = holdCloseRun;
+  closeSocket = closeSocket;
+  ownExe: () => ReturnType<typeof launchExe> = () => launchExe(this.config!);
+  runs: () => Promise<WorkbenchRun[]> = () => workbenchRuns(this.config ?? {});
+  startLock: () => Promise<StartHolder | "busy"> = () => holdStart();
+  launchEvidence: typeof holdLaunchEvidence = holdLaunchEvidence;
+  launchClock = { now: (): number => Date.now(), mono: (): number => performance.now(), sleep: (ms: number): Promise<unknown> => sleep(ms) };
   private _state: WorkbenchState = { connected: false, mode: "unknown", lastUpdated: 0 };
-  /** Public so tests can stub it: the real one starts PowerShell. */
   dialogProbe: (pids: number[]) => Promise<DialogProbe[]> = (pids) => probeDialogs(pids);
-  /** What checkWorldOpen reads. Public so tests can stub it: the real ones run netstat and PowerShell, and only on Windows. */
   worldProbe = {
     netstat: (): Promise<string> => (process.platform === "win32" ? netstat() : Promise.reject(new Error("only Windows can be checked"))),
     titles: (pid: number): Promise<TitleProbe> => probeTitles(pid),
   };
-  /** What portOwnerInfo reads besides worldProbe.netstat. Public so tests can stub it: the real ones run PowerShell, and only on Windows. */
-  ownerProbe = {
-    platform: process.platform as NodeJS.Platform,
-    proc: (pid: number): Promise<ProcInfo | undefined> => processInfoAsync(pid),
-    owned: (pid: number, proc: ProcInfo): boolean => isOwned(pid, WORKBENCH_INSTANCES, proc),
+  closeTitles = probeMainTitles;
+  ownerProbe: Required<Pick<OwnershipDeps, "platform" | "proc" | "listeners">> & Pick<OwnershipDeps, "root" | "connection" | "owner"> = {
+    platform: process.platform,
+    proc: (pid) => processInfoAsync(pid, true),
+    listeners: () => readListeners(),
   };
-  /** Free memory in bytes before a GUI launch. Public so tests can set it. */
+  handlerConnection?: OwnershipDeps["connection"];
+  private readonly gates = new WeakMap<WorkbenchCallOptions, { to?: BoundPeer; gate?: SendGate; served?: { pid: number; created: number } }>();
+  private readonly strictPins = new WeakMap<object, { kind: PinKind; refuse: () => string | undefined; bindingCheck?: () => string | undefined; peer?: BoundPeer; holder?: RunHolder; proc?: OwnershipDeps["proc"]; platform?: NodeJS.Platform }>();
+  private launchBinding?: Readonly<Instance>;
+  private replacedBinding?: Readonly<Instance>;
+  private readonly diagnosed = new WeakSet<WorkbenchCallOptions>();
+  private silent?: SilentPeer;
+  ownership = (): OwnershipDeps => ({ ...this.ownerProbe, profile: this.config?.profile });
   freeMemory: () => number = () => freemem();
-  /** What crashNote reads besides worldProbe.netstat and findPids. Public so tests can stub it: the real ones run PowerShell and read the logs folder. */
-  crashProbe: { reporters: () => Promise<number[]>; logs: () => string | undefined; alive?: (pid: number) => boolean } = {
-    reporters: async (): Promise<number[]> => crashReporters().map((p) => p.pid),
-    logs: (): string | undefined => {
-      if (!this.config) return undefined;
-      const root = join(workbenchProfileDir(this.config), "logs");
-      return existsSync(root) ? (newestDir(root) ?? root) : undefined;
-    },
+  steamRunning: () => Promise<boolean> = () => steamInSession();
+  preflightProbe: PreflightInput["probe"] = { ...preflightDefaults };
+  launchIdentity = readProcessIdentity;
+  laneLogsProbe = checkLaneLogs;
+  reloadProbe = {
+    logsRoot: (): string | undefined => (this.config ? laneWorkbenchLogs(this.config) : undefined),
+    processes: () => listProcesses(workbenchImages(this.config)),
+    proc: (pid: number) => probeProcess(pid),
+    now: (): number => performance.now(),
+    sleep: (ms: number): Promise<unknown> => sleep(ms),
   };
-  /** The automatic watch check (B-093). Public so tests can stub it: the real one runs netstat and PowerShell. */
-  watchCheck: () => Promise<AttachResult> = () => ensureWatched(this.port, this.host, attachDeps(this.config!));
-  /** How long a timeout reply waits for the watch check. Public so tests can shorten it. */
+  private reloadHeld = false;
+  watchCheck: () => Promise<AttachResult> = async () => {
+    const held = laneActingRefusal(this.config);
+    return held ? { ok: true, text: `Workbench not watched: ${held}` } : ensureWatched(this.port, this.host, attachDeps(this.config!));
+  };
   watchWaitMs = 5_000;
   private watchRun: Promise<AttachResult> | null = null;
   private watchQuietUntil = 0;
-  /** Bumped when a refusal ends the pause: a check that started before it must not set a new pause for the old Workbench. */
   private watchGen = 0;
-  /** The line of the result that set the pause, repeated in timeout replies during it. */
   private watchLast = "";
-  /** PID of the Workbench where this MCP created a layer since the last wb_save whose save call succeeded. A new layer does not put * in the World Editor title. */
-  private layerMark?: number;
-  /** PID of the Workbench whose last open EMCP_WB_EditorControl refused ("Workbench could not open"); the world there is stale until a .ent opens. */
+  private watchLastRun?: { pid: number; created: number };
+  layerGeneration = 0;
+  private layerMark?: { pid: number; layers: { file?: string; before?: string }[] };
   private worldStale?: number;
+  playEndedAt?: number;
+  private seenMode?: WorkbenchMode;
 
-  /** Current cached connection state. Updated after every successful call. */
+  readonly events: EventCursor = newEventCursor();
+
+  get watchScope(): { host: string; port: number; profile?: string; stockOnly?: boolean; recordRoot?: string; configuredPort?: number } {
+    const { lane, profile, workbenchPort } = this.config ?? {};
+    return { host: this.host, port: this.port, profile, stockOnly: profile === undefined && (!lane || lane === "W1"), recordRoot: this.ownerProbe.root, configuredPort: workbenchPort };
+  }
+
+  get lane(): string | undefined {
+    return this.config?.lane;
+  }
+
   get state(): Readonly<WorkbenchState> {
     return this._state;
   }
@@ -294,23 +790,159 @@ export class WorkbenchClient {
     private readonly clientId: string = DEFAULT_CLIENT_ID
   ) {}
 
-  /**
-   * Call a Workbench NET API function.
-   * Never starts Workbench; a refused connection says to run wb_launch.
-   */
+  inInvocation<T>(run: () => T): T {
+    return invocations.run(new Map([[this, { binding: this.launchBinding }]]), run);
+  }
+
+  private bindingRefusal(slot: PinSlot | undefined): string | undefined {
+    if (slot && slot.binding !== this.launchBinding) return "PIN_STALE: this invocation started before the current launch. Start a fresh invocation.";
+    if (!slot?.binding) return `PIN_UNBOUND: this session did not launch the run. ${LANE_BIND_RECOVERY}`;
+    if (this.replacedBinding === slot.binding) return `PIN_REPLACED: another process was observed listening in place of this session's run. ${LANE_BIND_RECOVERY}`;
+    return undefined;
+  }
+
+  private bindingRecordRefusal(binding: Readonly<Instance>): string | undefined {
+    const fresh = readLaunchRecord(pidInstanceFile(WORKBENCH_INSTANCES, binding.pid), binding.pid);
+    if (fresh.kind !== "record") return `the launch record is ${fresh.kind}`;
+    const r = fresh.record;
+    if (r.created === binding.created && r.port === binding.port && r.lane === binding.lane && r.profile === binding.profile &&
+        (r.ownerPid !== binding.ownerPid || r.ownerCreated !== binding.ownerCreated)) {
+      return `the launch record names another owner. ${LANE_BIND_RECOVERY}`;
+    }
+    if (!isDeepStrictEqual(r, binding)) return "the launch record no longer matches this session's launch";
+    return undefined;
+  }
+
+  private async observeBinding(slot: PinSlot): Promise<{ pin: LanePin; why?: undefined } | { pin?: undefined; why: string }> {
+    const result = await lanePin(this.config!).catch(() => undefined);
+    const stale = this.bindingRefusal(slot);
+    if (stale) return { why: stale };
+    if (!result) return { why: "this lane's Workbench could not be checked" };
+    const binding = slot.binding!;
+    const { pid, created, noListener, foreignOwner } = result.observation;
+    if (pid !== undefined && (pid !== binding.pid || (created !== undefined && created !== binding.created))) {
+      this.replacedBinding = binding;
+      return { why: this.bindingRefusal(slot)! };
+    }
+    if (noListener) {
+      const probe = await this.launchIdentity(binding.pid).catch(() => undefined);
+      const changed = this.bindingRefusal(slot);
+      if (changed) return { why: changed };
+      if (probe?.state === "absent" || (probe?.state === "present" && probe.identity.pid === binding.pid && validCreation(probe.identity.created) &&
+          probe.identity.created !== binding.created)) {
+        return { why: "PIN_ENDED: this session's Workbench run ended. Use wb_launch." };
+      }
+      return { why: "PIN_NO_LISTENER: no process listens on this lane's port; the bound run was not shown to have ended." };
+    }
+    if (foreignOwner) return { why: `the launch record names another owner. ${LANE_BIND_RECOVERY}` };
+    const pin = result.pin;
+    if (!pin) return { why: result.refusal };
+    if (pin.port !== this.port || pin.port !== binding.port || pin.profile !== binding.profile || pin.lane !== binding.lane ||
+        pin.ownerPid !== binding.ownerPid || pin.ownerCreated !== binding.ownerCreated || pin.ownerStartedAt !== binding.ownerStartedAt) {
+      return { why: "the observed lane pin does not match this session's launch" };
+    }
+    const record = this.bindingRecordRefusal(binding);
+    return record ? { why: record } : { pin };
+  }
+
+  private pinRefusalText(why: string, slot?: PinSlot): string {
+    return `Refused: lane ${this.lane}: ${why.replace(/\.$/, "")}. ${slot?.acted || slot?.deliveryUnknown ? "This request was not sent" : "Nothing was sent"}.`;
+  }
+
+  async takePin(): Promise<string | undefined> {
+    const slot = invocations.getStore()?.get(this);
+    const denied = this.bindingRefusal(slot);
+    if (denied) return this.pinRefusalText(denied, slot);
+    const s = slot!;
+    s.taken ??= this.observeBinding(s).then(({ pin, why }) => {
+      if (!pin) return why;
+      const changed = this.bindingRefusal(s);
+      if (changed) return changed;
+      s.pin = pin;
+      s.peer = laneBoundPeer(pin);
+      return undefined;
+    });
+    const why = await s.taken;
+    const refused = this.bindingRefusal(s) ?? why;
+    return refused && this.pinRefusalText(refused, s);
+  }
+
+  async recheckLanePin(): Promise<string | undefined> {
+    const slot = invocations.getStore()?.get(this);
+    const denied = this.bindingRefusal(slot);
+    if (denied || !slot?.pin) return denied ?? "the invocation has no lane pin";
+    const checked = await this.observeBinding(slot);
+    return this.bindingRefusal(slot) ?? checked.why;
+  }
+
+  private sendGate(to: BoundPeer, say: (why: string | undefined) => void): SendGate {
+    return async (socket, observe) => {
+      say("the connection closed or timed out before it was checked");
+      const failed = (e: unknown) => `the connection could not be checked: ${reason(e)}`;
+      const last = await checkPeer(socket, to, observe).catch((e: unknown) => () => failed(e));
+      return () => {
+        let why: string | undefined;
+        try {
+          why = last();
+        } catch (e) {
+          why = failed(e);
+        }
+        say(why);
+        return why;
+      };
+    };
+  }
+
+  private handlerCache?: { key: string; evidence: HandlerEvidence };
+  private readonly shared: { gate?: { why: string; pid?: number; away?: boolean } } = {};
+  private get handlerGate() { return this.shared.gate; }
+  private set handlerGate(gate) { this.shared.gate = gate; }
+  private pending: { what: string; at: number; pid?: number; answered?: boolean }[] = [];
+  private lastDialog?: { text: string; at: number };
+  private answers = 0;
+
+  private handlerEvidence(proc?: ProcInfo): HandlerEvidence {
+    const created = proc && createdOf(proc, proc.pid);
+    if (!proc || created === undefined || !isWorkbenchCmd(proc.cmd, this.config)) return UNKNOWN_HANDLERS;
+    const project = handlerProject(profileProjectOfCmd(proc.cmd));
+    const key = JSON.stringify([proc.pid, created, proc.cmd, project]);
+    if (this.handlerCache?.key === key) return this.handlerCache.evidence;
+    this.handlerCache = undefined;
+    if (!project) return UNKNOWN_HANDLERS;
+    const disk = inspectHandlerDisk(project, proc.cmd, HANDLER_FOLDER);
+    const evidence = { project, disk };
+    if (disk !== "unknown") this.handlerCache = { key, evidence };
+    return evidence;
+  }
+
+  private checksHandlers(api: string, platform = this.ownerProbe.platform): boolean {
+    return api.startsWith("EMCP_WB_") && this.config?.profile === undefined &&
+      platform === "win32" && LOCAL_HOSTS.includes(this.host.toLowerCase());
+  }
+
   async call<T = Record<string, unknown>>(
     apiFunc: string,
     params: Record<string, unknown> = {},
     options: WorkbenchCallOptions = {}
   ): Promise<T> {
+    if (!this.gates.has(options) && isLiftedLane(this.config) && invocations.getStore() && netRefusal(this.config, apiFunc, params)) {
+      const held = await this.takePin();
+      if (held) throw new WorkbenchError(held, "REFUSED");
+    }
     try {
       const stale = await this.worldStaleLine(apiFunc, params);
       if (stale) throw new WorkbenchError(stale, "API_ERROR");
-      const result = this.finishCall(await this.rawCall<T>(apiFunc, params, options), options);
-      // A Resources open can answer ok with "SetOpenedResource returned false": nothing opened, the marked world is still there.
+      this.diagnosed.add(options);
+      const raw = await this.rawCall<T>(apiFunc, params, options);
+      let result: T;
+      try {
+        result = this.finishCall(raw, options);
+      } catch (e) {
+        if (e instanceof WorkbenchError && isLiftedLane(this.config) && netRefusal(this.config, apiFunc, params)) e.message += SENT_UNCONFIRMED;
+        throw e;
+      }
       if (opensWorld(params) && !/^SetOpenedResource returned false/.test(String((result as Record<string, unknown>)?.message ?? ""))) {
-        this.layerMark = undefined; // the newly opened world has no layer of ours
-        // The footer reads this cache and nothing else sets it after an open; a project open loads no world.
+        this.layerMark = undefined;
         if (isWorldPath(String(params.path))) {
           this._state.mode = "edit";
           this.worldStale = undefined;
@@ -319,37 +951,36 @@ export class WorkbenchClient {
       return result;
     } catch (err) {
       if (err instanceof WorkbenchError) {
+        const peer = err.peer;
         if (apiFunc === "EMCP_WB_EditorControl" && params.action === "openResource" && err.message.includes("Workbench could not open")) await this.markWorldStale();
         if (err.code === "CONNECTION_REFUSED" || err.code === "TIMEOUT" || err.code === "PROTOCOL_ERROR") {
           this._state = { connected: false, mode: "unknown", lastUpdated: Date.now() };
         }
-        // Handlers register only at Workbench start, so copying files into a running one cannot help.
+        if (err.code === "HANDLERS_ABSENT") this._state = { connected: true, mode: "unknown", lastUpdated: Date.now() };
         if (isUndefinedHandler(err)) {
-          throw new WorkbenchError(
+          const advice =
             `Workbench is running but does not expose "${apiFunc}": the MCP handlers are not loaded. ` +
-              `Workbench registers NET API handlers only when it starts, so nothing is installed into a ` +
-              `running Workbench. Restart Workbench (ask whoever uses it first); wb_launch installs the ` +
-              `handlers before it starts Workbench.`,
-            "API_ERROR"
-          );
+            `Workbench registers NET API handlers only when it starts, so nothing is installed into a ` +
+            `running Workbench. Restart Workbench (ask whoever uses it first); wb_launch installs the ` +
+            `handlers before it starts Workbench.`;
+          throw Object.assign(new WorkbenchError(err.message.endsWith(SENT_UNCONFIRMED) ? `${err.message}.\n${advice}` : advice, "API_ERROR"), { undefinedHandler: true });
         }
-        // A modal in any Workbench copy makes every call time out; name it so the caller does not blame the network.
-        if (err.code === "TIMEOUT") {
-          const running = findPids(WORKBENCH_EXE);
-          const [r, w, c] = await Promise.all([this.dialogReport(running), this.watchNote(), this.crashNote(running)]);
-          throw new WorkbenchError([err.message, c, r.text, w].filter(Boolean).join("\n"), "TIMEOUT", r.dialogs);
+        if (err.code === "TIMEOUT" && !options.noDiagnose && !err.dialogs) {
+          const gated = this.localGate() !== undefined;
+          const [d, w] = await Promise.all([this.diagnoseOwn(true, peer), gated ? undefined : this.anyWatchNote()]);
+          throw new WorkbenchError([err.message, d.text, w && scopedWatchNote(w, d.run)].filter(Boolean).join("\n"), "TIMEOUT", d.dialogs);
         }
-        // A crashed Workbench can reset the connection instead of timing out.
-        if (err.code === "PROTOCOL_ERROR" && err.message.includes("ECONNRESET")) {
-          const c = await this.crashNote(findPids(WORKBENCH_EXE));
-          if (c) throw new WorkbenchError(`${err.message}\n${c}`, "PROTOCOL_ERROR");
+        if (err.code === "PROTOCOL_ERROR" && err.message.includes("ECONNRESET") && !options.noDiagnose) {
+          const d = await this.diagnoseOwn(false, peer);
+          if (d.text) throw new WorkbenchError(`${err.message}\n${d.text}`, "PROTOCOL_ERROR");
         }
-        // Only wb_launch starts Workbench (D-025): a shared PC may have someone else's session waiting on it.
         if (err.code === "CONNECTION_REFUSED") {
+          const d = options.noDiagnose ? undefined : await this.blockingDialog(true);
           throw new WorkbenchError(
-            `Workbench is not running on ${this.endpoint}. Tools do not start Workbench; start it with ` +
+            d ? `Nothing listens on ${this.endpoint}: ${d.text}` : `Workbench is not running on ${this.endpoint}. Tools do not start Workbench; start it with ` +
               `wb_launch after checking that nobody else is using Workbench.`,
-            "CONNECTION_REFUSED"
+            "CONNECTION_REFUSED",
+            d?.dialogs
           );
         }
       }
@@ -357,32 +988,322 @@ export class WorkbenchClient {
     }
   }
 
-  /**
-   * Who answers this client's NET API port: the listening PID, its -gproj and whether this MCP started it.
-   * A field is missing when it is unknown: a non-local host or a non-Windows PC (no netstat runs), a failed netstat or process
-   * read, an owner without -gproj. Never throws.
-   */
-  async portOwnerInfo(): Promise<{ pid?: number; gproj?: string; owned?: boolean }> {
-    if (!LOCAL_HOSTS.includes(this.host.toLowerCase()) || this.ownerProbe.platform !== "win32") return {};
+  async callBound<T = Record<string, unknown>>(
+    apiFunc: string,
+    params: Record<string, unknown>,
+    to: BoundPeer,
+    options: WorkbenchCallOptions = {}
+  ): Promise<{ refused: string } | { result: T }> {
+    const lanePeer = pinOfPeer(to);
+    if (lanePeer && isLiftedLane(this.config)) {
+      const why = await this.takePin();
+      if (why) return { refused: why };
+    }
+    let refused: string | undefined;
+    const bound = { ...options };
+    this.gates.set(bound, { to, gate: lanePeer ? undefined : this.sendGate(to, (why) => (refused = why)) });
     try {
-      const pid = portOwner(await this.worldProbe.netstat(), this.port);
-      if (!pid) return {};
-      const proc = await this.ownerProbe.proc(pid);
-      return proc ? { pid, gproj: argValue(proc.cmd, "-gproj"), owned: this.ownerProbe.owned(pid, proc) } : { pid };
-    } catch {
-      return {};
+      const result = await this.call<T>(apiFunc, params, bound);
+      return refused === undefined ? { result } : { refused };
+    } catch (e) {
+      if (namesDialog(e)) throw e;
+      if (refused !== undefined) return { refused };
+      if (lanePeer && e instanceof WorkbenchError && e.code === "REFUSED") return { refused: e.message };
+      throw e;
     }
   }
 
-  /**
-   * A Workbench already answers the port: its identity line, and `refuse` when gprojPath names a different project (real paths,
-   * so a junction to the same file is the same). An owner whose project cannot be told is shared, never refused. Starts and kills nothing.
-   */
+  async pingRun(run: { pid: number; created: number }, timeout = 15_000): Promise<void> {
+    const unbound = (why: string) => Object.assign(new WorkbenchError(`the ping was not shown to come from PID ${run.pid}: ${why}`, "API_ERROR"), { notBound: true });
+    const held = await this.holdRun(run);
+    if (!held) throw unbound("that process could not be held");
+    let why: string | undefined = "the connection closed or timed out before it was checked";
+    try {
+      const options: WorkbenchCallOptions = this.config?.profile === undefined ? { timeout } : { timeout, noWatch: true };
+      this.gates.set(options, {
+        served: run,
+        gate: async (socket, observe) => {
+          const found = await held.check(socket).catch((e: unknown) => `the connection could not be checked: ${reason(e)}`);
+          if (!found && observe) {
+            const p = await this.ownerProbe.proc(run.pid).catch(() => undefined);
+            if (createdOf(p, run.pid) === run.created) observe(p);
+          }
+          return () => (why = found ?? (socket.bytesRead ? "bytes arrived before the request was written" : undefined));
+        },
+      });
+      try {
+        if (await this.heldGate()) {
+          const status = await this.rawCall<{ ScriptsCompiled?: unknown }>("IsWorkbenchRunning", {}, options);
+          if (why === undefined && status?.ScriptsCompiled === true) this.handlerGate = undefined;
+        }
+        const pong = await this.rawCall<{ mode?: unknown }>("EMCP_WB_Ping", {}, options);
+        if (why === undefined) {
+          this._state.mode = "unknown";
+          this.extractMode(pong?.mode === "no_world_editor" ? { mode: "no_world" } : pong);
+        }
+      } catch (e) {
+        if (why === undefined) throw e;
+      }
+      if (why !== undefined) throw unbound(why);
+    } finally {
+      held.release();
+    }
+  }
+
+  async pinnedEndpoint(): Promise<{ address: string; refused?: undefined } | { refused: string; address?: undefined }> {
+    if (this.host === "127.0.0.1") return { address: this.host };
+    if (this.host.toLowerCase() === "localhost") {
+      const found = await lookup("localhost", { family: 4 }).catch(() => undefined);
+      if (found?.address === "127.0.0.1") return { address: found.address };
+    }
+    return { refused: `the NET API host ${this.host} is not 127.0.0.1 (or localhost resolving to it)` };
+  }
+
+  async takeCloseAuthority(): Promise<{ authority: PinnedAuthority; why?: undefined } | { authority?: undefined; why: string }> {
+    const why = await this.takePin();
+    const slot = invocations.getStore()?.get(this);
+    if (why || !slot?.pin) return { why: why ?? "the invocation has no lane pin" };
+    return this.issuePinned("lane-close", slot.pin);
+  }
+
+  private takeInvocationAuthority(slot: PinSlot | undefined): { authority: PinnedAuthority; why?: undefined } | { authority?: undefined; why: string } {
+    const binding = this.bindingRefusal(slot);
+    if (binding || !slot?.pin) return { why: binding ?? "the invocation has no lane pin" };
+    return slot.invocationAuthority ??= this.issuePinned("lane-invocation", slot.pin);
+  }
+
+  async coalitionPreviewReader() {
+    const issued: ReturnType<WorkbenchClient["issuePinned"]> = await (async () => {
+      if (isLiftedLane(this.config)) {
+        const why = await this.takePin();
+        return why ? { why } : this.takeInvocationAuthority(invocations.getStore()?.get(this));
+      }
+      const { owned, pid, created } = await this.portOwnerInfo();
+      if (!owned || pid === undefined || created === undefined) return { why: "the Workbench was not identified as owned by this MCP" };
+      return this.issuePinned("stock-coa", { pid, created });
+    })();
+    if (!issued.authority) throw new WorkbenchError(issued.why, "REFUSED");
+    const authority = issued.authority;
+    const check = () => {
+      const why = this.pinnedRefusal(authority);
+      if (why) throw new WorkbenchError(why, "REFUSED");
+    };
+    return {
+      check,
+      read: async (api: string, params: PinnedParams) => {
+        if (!coaRequest(api, params)) throw new WorkbenchError("Not a Coalition preview read.", "REFUSED");
+        const reply = await this.callPinned<unknown>(api, params, authority);
+        if (reply.kind !== "answered") throw new WorkbenchError(`Coalition preview read failed: ${reply.why}`, "REFUSED");
+        check();
+        return reply.result;
+      },
+    };
+  }
+
+  issueProfileClose(run: PinnedAuthority, holder: RunHolder, refuse: () => string | undefined): PinnedAuthority {
+    const authority = Object.freeze({ pid: run.pid, created: run.created });
+    this.strictPins.set(authority, { kind: "profile-close", refuse, holder });
+    return authority;
+  }
+
+  issuePinned(kind: Exclude<PinKind, "profile-close">, run: PinnedAuthority, opts: {
+    deps?: OwnershipDeps; record?: Instance; last?: () => string | undefined;
+  } = {}): { authority: PinnedAuthority; why?: undefined } | { authority?: undefined; why: string } {
+    const lane = this.config?.lane;
+    const profile = this.config?.profile;
+    const invocationKind = kind === "lane-close" || kind === "lane-invocation";
+    const laneKind = invocationKind || kind === "lane-runtime";
+    if (laneKind ? !isLiftedLane(this.config) : laneActingRefusal(this.config) !== undefined) return { why: "the authority is not for this session's lane" };
+    const slot = laneKind ? invocations.getStore()?.get(this) : undefined;
+    const bindingCheck = laneKind ? () => {
+      const why = this.bindingRefusal(slot);
+      if (why) return why;
+      if (invocations.getStore()?.get(this) !== slot) return "PIN_STALE: the authority belongs to a different invocation";
+      const binding = slot!.binding!;
+      const p = slot!.pin;
+      if (!p || p !== run || !slot!.peer || p.pid !== binding.pid || p.created !== binding.created ||
+          p.lane !== lane || p.profile !== profile || p.port !== this.port) return "the invocation did not issue this lane pin";
+      return undefined;
+    } : undefined;
+    const boundRecord = () => bindingCheck?.() ?? (slot?.binding && this.bindingRecordRefusal(slot.binding));
+    const denied = boundRecord();
+    if (denied) return { why: denied };
+    const deps = { ...this.ownership(), ...(kind === "recovery" ? opts.deps : undefined), profile, lane, strictRecord: kind === "lane-runtime" };
+    const initial = authorizingRecord(run, deps);
+    const record = initial.record;
+    if (!record) return { why: initial.why };
+    if (slot?.binding && !isDeepStrictEqual(record, slot.binding)) return { why: "the launch record no longer matches this session's launch" };
+    const authority = Object.freeze({ pid: run.pid, created: run.created, ...(kind === "lane-close" && { desktop: record.desktop }) });
+    if (record.port !== this.port) return { why: `the launch record is not for port ${this.port}` };
+    if (slot?.pin) {
+      const p = slot.pin;
+      if (p.port !== this.port || p.lane !== lane || p.profile !== profile || p.ownerPid !== process.pid || p.ownerCreated !== ownCreated() ||
+          p.ownerPid !== record.ownerPid || p.ownerCreated !== record.ownerCreated || p.ownerStartedAt !== record.ownerStartedAt) {
+        return { why: "the launch record does not name this MCP and its lane pin as the owner" };
+      }
+    }
+    if (kind === "lane-runtime" && (!opts.last || !isDeepStrictEqual(record, opts.record))) return { why: "the runtime launch record changed" };
+    const fields = ["pid", "created", "port", "profile", "ownerPid", "ownerCreated", "ownerStartedAt"] as const;
+    const refuse = () => {
+      const denied = boundRecord();
+      if (denied) return denied;
+      const now = authorizingRecord(authority, deps);
+      const recovery = kind === "recovery" ? opts.last?.() : undefined;
+      if (recovery) return recovery;
+      const fresh = now.record;
+      if (!fresh) return now.why;
+      if (fields.some((k) => fresh[k] !== record[k]) || (laneKind && fresh.lane !== lane) ||
+          (kind === "lane-close" && fresh.desktop !== record.desktop) ||
+          (slot?.binding && !isDeepStrictEqual(fresh, slot.binding)) ||
+          (kind === "lane-runtime" && !isDeepStrictEqual(record, fresh))) return "the launch record no longer matches the authority";
+      return kind !== "recovery" ? opts.last?.() : undefined;
+    };
+    this.strictPins.set(authority, { kind, refuse, bindingCheck, peer: slot?.peer, proc: deps.proc, platform: deps.platform });
+    return { authority };
+  }
+
+  pinnedRefusal(authority: PinnedAuthority): string | undefined {
+    const pin = this.strictPins.get(authority);
+    return pin ? pin.refuse() : "the request has no issued authority";
+  }
+
+  async holdPinnedClose(authority: PinnedAuthority): ReturnType<typeof holdCloseRun> {
+    const pin = this.strictPins.get(authority);
+    if (!pin || (pin.kind !== "lane-close" && pin.kind !== "stock-close")) return { kind: "failed", why: "the close has no authority" };
+    const why = pin.refuse();
+    if (why) return { kind: "failed", why };
+    const held = await this.holdCloseRun(authority);
+    const changed = pin.bindingCheck && pin.refuse();
+    if (changed) {
+      if (held.kind === "held") held.holder.close();
+      return { kind: "failed", why: changed };
+    }
+    if (held.kind === "held") pin.holder = held.holder;
+    return held;
+  }
+
+  async callPinned<T = Record<string, unknown>>(apiFunc: string, params: Record<string, unknown>,
+    authority: object | undefined, options: { timeout?: number; onSent?: () => void; to?: BoundPeer; onHandlerEvidence?: WorkbenchCallOptions["onHandlerEvidence"];
+      abort?: { aborted: boolean; written: boolean } } = {}): Promise<Pinned<T>> {
+    const gated = apiFunc.startsWith("EMCP_WB_") ? await this.heldGate() : undefined;
+    if (gated) return { kind: "refused", why: gated };
+    const passed = this.handlerGate;
+    const pin = authority && this.strictPins.get(authority);
+    const snapshot = pin?.kind === "lane-invocation" || pin?.kind === "stock-coa";
+    const request = snapshot ? { ...params } : params;
+    if (!pin || (snapshot && Object.hasOwn(request, "toJSON")) || !pinnedRequest(pin.kind, apiFunc, request, this.config)) {
+      return { kind: "refused", why: "the request has no issued authority for this operation" };
+    }
+    const checkUntil = pin.kind === "lane-invocation" ? Date.now() + PIN_CHECK_MS : undefined;
+    const held = pin.kind === "lane-runtime" ? undefined : netRefusal(this.config, apiFunc, request, pin.peer);
+    const denied = pin.bindingCheck?.();
+    if (held || denied) return { kind: "refused", why: held || denied! };
+    const endpoint = await this.pinnedEndpoint();
+    const changed = pin.bindingCheck?.();
+    if (changed || endpoint.refused) return { kind: "refused", why: changed || endpoint.refused! };
+    const target = authority as PinnedAuthority;
+    const to = options.to;
+    const wrongTarget = () => to && (to.pid !== target.pid || to.created !== target.created) ? "the extra bound process is not the authorized run" : undefined;
+    const wrong = wrongTarget();
+    if (wrong) return { kind: "refused", why: wrong };
+    const run = pin.holder ?? await this.holdRun(target);
+    if (!run) return { kind: "refused", why: pin.bindingCheck?.() ?? "the authorized process could not be held" };
+    let evidence = UNKNOWN_HANDLERS;
+    let authorized = false;
+    const abort = options.abort ?? { aborted: false, written: false };
+    const direct = !options.abort;
+    let wire;
+    try {
+      const changed = pin.bindingCheck?.();
+      if (changed) return { kind: "refused", why: changed };
+      if (checkUntil !== undefined && Date.now() >= checkUntil) return { kind: "refused", why: "the socket check timed out" };
+      const authorize = to ? () => pin.bindingCheck?.() ?? wrongTarget() ?? to.refuse(proc!) ?? pin.refuse() : pin.refuse;
+      let proc: ProcInfo | null | undefined;
+      const sending = this.closeSocket(this.port, encodeRequest(this.clientId, apiFunc, request), options.timeout ?? DEFAULT_TIMEOUT_MS, MAX_RESPONSE_SIZE,
+        async (socket) => {
+          if (socket.remotePort !== this.port) return "the socket is not for the authority's port";
+          const refused = await run.check(socket);
+          if (refused) return pin.bindingCheck?.() ?? refused;
+          if (to) {
+            proc = await (to.deps?.proc ?? this.ownerProbe.proc)(target.pid);
+            if (createdOf(proc ?? undefined, target.pid) !== target.created) {
+              return pin.bindingCheck?.() ?? "the extra bound process could not be verified";
+            }
+          }
+          if (this.checksHandlers(apiFunc, pin.platform)) {
+            const p = proc ?? await (pin.proc ?? this.ownerProbe.proc)(target.pid).catch(() => undefined);
+            if (createdOf(p, target.pid) === target.created) evidence = this.handlerEvidence(p);
+          }
+          return undefined;
+        }, () => {
+          const shut = apiFunc.startsWith("EMCP_WB_") && this.handlerGate !== passed ? this.handlerGate?.why : undefined;
+          if (shut) return shut;
+          if (abort.aborted) return "a dialog blocks Workbench, so the call already failed";
+          const refused = authorize();
+          if (refused !== undefined) return refused;
+          authorized = true;
+          if (evidence.disk === "absent") return absentHandlers(evidence);
+          abort.written = true;
+          return undefined;
+        }, undefined, { checkUntil, onSent: () => {
+          abort.written = true;
+          options.onSent?.();
+        } });
+      wire = !direct ? await sending : await this.raceDialog(sending, apiFunc, abort, { ...target, owned: true }).catch((e: unknown) => {
+        if (!(e instanceof WorkbenchError)) throw e;
+        void sending.then((late) => {
+          if (late.kind !== "reply") return;
+          if (late.bytes.length) this.forgetDialog();
+          decodeResponse(late.bytes);
+        }).catch((why: unknown) => {
+          if (apiFunc.startsWith("EMCP_WB_") && isUndefinedHandler(decodeFailure(apiFunc, why))) void this.shutGate(`it answered "Undefined API func" for ${apiFunc}`, target.pid);
+        });
+        return abort.written ? { kind: "lost" as const, why: e.message, timeout: true as const, dialog: true as const } : { kind: "refused" as const, why: e.message };
+      });
+    } finally {
+      if ("release" in run) run.release();
+    }
+    if (authorized) options.onHandlerEvidence?.(evidence);
+    if (direct && wire.kind === "lost" && abort.written) this.notePending(apiFunc, request, target.pid, "timeout" in wire);
+    if (direct && wire.kind === "reply" && wire.bytes.length) this.noteAnswered(target.pid);
+    if (wire.kind !== "reply") {
+      return wire.kind === "lost" && evidence.project ? { ...wire, why: `${wire.why}\n${handlerEvidenceLine(evidence)}` } : wire;
+    }
+    if (!wire.bytes.length && pin.kind !== "profile-close") return { kind: "lost", why: "no usable reply came back" };
+    try {
+      const result = decodeResponse<T>(wire.bytes);
+      const reply = result as { status?: unknown; message?: unknown } | null;
+      if (reply?.status === "error") return { kind: "error-reply", why: String(reply.message || "the handler reported an error"), result };
+      return { kind: "answered", result };
+    } catch (e) {
+      const fail = decodeFailure(apiFunc, e);
+      if (apiFunc.startsWith("EMCP_WB_") && isUndefinedHandler(fail)) await this.shutGate(`it answered "Undefined API func" for ${apiFunc}`, target.pid);
+      if (pin.kind === "lane-invocation" && fail.bareOk) return { kind: "malformed", why: fail.message, bareOk: true };
+      return { kind: fail.code === "API_ERROR" && !fail.bareOk ? "error-reply" : pin.kind === "profile-close" ? "lost" : "malformed", why: fail.message };
+    }
+  }
+
+  async portOwnerInfo(): Promise<{ pid?: number; created?: number; gproj?: string; addonsDir?: string; owned?: boolean; why?: string; unknown?: "several" | "unread"; none?: true }> {
+    if (!LOCAL_HOSTS.includes(this.host.toLowerCase()) || this.ownerProbe.platform !== "win32") return {};
+    try {
+      const o = await workbenchOwnership(this.port, this.ownership());
+      if (!o.pid) return o.state === "none" ? { none: true } : { unknown: o.listeners };
+      if (o.proc?.pid !== o.pid) return { pid: o.pid, owned: false, why: o.why };
+      const owned = o.state === "owned";
+      return { pid: o.pid, created: createdOf(o.proc, o.pid), gproj: argValue(o.proc.cmd, "-gproj"), addonsDir: argValue(o.proc.cmd, "-addonsDir"), owned, ...(owned ? {} : { why: o.why }) };
+    } catch {
+      return { unknown: "unread" };
+    }
+  }
+
   async answeringWorkbench(gprojPath?: string): Promise<{ line: string; refuse?: string }> {
     const o = await this.portOwnerInfo();
-    const by = o.owned === undefined ? "" : o.owned ? ", started by this MCP" : ", not started by this MCP";
-    const line = `${o.pid ? `Workbench PID ${o.pid}` : "A Workbench"} answers NET API port ${this.port}: project ${o.gproj ?? "unknown"}${by}.`;
-    // shortcut: a relative -gproj cannot be resolved from here, so it counts as unknown; upgrade if Workbench is ever started that way.
+    const by = o.owned === undefined ? "" : o.owned ? ", started by wb_launch" : `, not owned: ${o.why}`;
+    const unknown =
+      o.unknown === "several" ? ` Several processes listen on NET API port ${this.port}.`
+      : o.unknown === "unread" ? ` Who listens on NET API port ${this.port} could not be read.`
+      : "";
+    const line = `${o.pid ? `Workbench PID ${o.pid}` : "A Workbench"} answers NET API port ${this.port}: project ${o.gproj ?? "unknown"}${by}.${unknown}`;
     if (!gprojPath || !o.gproj || !isAbsolute(o.gproj) || sameRealPath(gprojPath, o.gproj, true)) return { line };
     return {
       line,
@@ -392,31 +1313,130 @@ export class WorkbenchClient {
     };
   }
 
-  /** Called by wb_layers after a layer create succeeded: remember the Workbench it happened in. Never throws; with no PID to read, nothing is marked. */
-  async markLayerCreated(): Promise<void> {
+  noteConnection(connected: boolean): void {
+    this._state.connected = connected;
+    this._state.lastUpdated = Date.now();
+  }
+
+  lockReload(): (() => void) | undefined {
+    if (this.reloadHeld) return undefined;
+    this.reloadHeld = true;
+    return () => {
+      this.reloadHeld = false;
+    };
+  }
+
+  async troubleNote(peer: SilentPeer | undefined = this.silent): Promise<string> {
+    return (await this.diagnoseOwn(true, peer)).text;
+  }
+
+  localGate(): string | undefined {
+    if (this.config?.profile !== undefined) return "this session has a profile";
+    if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return "the NET API host is not this PC";
+    return this.ownerProbe.platform !== "win32" ? "only Windows can be checked" : undefined;
+  }
+
+  async ownRun(): Promise<{ run?: { pid: number; created: number; cmd: string }; listed?: number; unread?: true }> {
+    if (this.localGate() !== undefined) return { unread: true };
     try {
-      if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return;
-      this.layerMark = portOwner(await this.worldProbe.netstat(), this.port) ?? this.layerMark;
+      if (isLiftedLane(this.config)) {
+        const r = await this.laneState();
+        const pin = pinnedBy(this);
+        if (r.answer === "owned") {
+          return !pin || (pin.pid === r.pid && pin.created === r.created) ? { run: { pid: r.pid, created: r.created, cmd: r.cmd } } : { listed: r.pid };
+        }
+        if (r.answer === "foreign") return { listed: r.pid };
+        return r.answer === "none" && r.noneReason === "no-listener" ? {} : { unread: true };
+      }
+      if (this.config?.lane && this.config.lane !== "W1") return { unread: true };
+      if (this.config?.workbenchPort !== undefined && this.config.workbenchPort !== this.port) return { unread: true };
+      const { listeners = readListeners, proc = processInfoAsync, root } = this.ownerProbe;
+      const pids = pidsOn(await listeners(), this.port);
+      if (typeof pids === "string" || pids.length > 1) return { unread: true };
+      const [pid] = pids;
+      if (pid === undefined) return {};
+      const row = await proc(pid);
+      if (!row || (row.exe && !isStockImage(row.exe))) return { listed: pid };
+      const created = createdOf(row, pid);
+      if (!isStockImage(row.exe) || created === undefined || created <= 0 ||
+          !diagnosticRecordAllows(pid, created, this.port, root, () => this.ownerProbe.owner?.created ?? ownCreated())) return { unread: true };
+      return { run: { pid, created, cmd: row.cmd } };
     } catch {
-      // shortcut: a failed netstat leaves the mark unset, so the title check alone guards; upgrade if a layer-only save prompt shows up there.
+      return { unread: true };
     }
   }
 
-  /** Called when an open was refused: remember the Workbench it happened in. Never throws; with no PID to read, nothing is marked. */
+  private async diagnoseOwn(dialogs: boolean, peer: SilentPeer | undefined = pinnedBy(this)): Promise<{ text: string; dialogs?: DialogProbe[]; run?: DiagnosticReport["timeoutRun"] }> {
+    const gate = this.localGate();
+    if (gate !== undefined) return { text: `Workbench dialogs and processes not checked: ${gate}.` };
+    const untold = `Could not tell which Workbench serves NET API port ${this.port}, so no dialog or process is named.`;
+    const { run, listed, unread } = await this.ownRun();
+    if (unread) return { text: untold };
+    if (!run) return { text: (await this.crashNote(listed, peer)) || untold };
+    if (!dialogs) return { text: "" };
+    if (!peer || peer.pid !== run.pid || peer.created !== run.created) return { text: untold };
+    const [r, reporters] = await Promise.all([
+      this.dialogReport([run.pid]),
+      this.preflightProbe.processes([]).then(
+        (rows) => rows.filter((x) => x.name.toLowerCase() === "crashreporter.exe" && x.ppid === run.pid && x.created !== undefined && x.created >= run.created &&
+          this.preflightProbe.witnessed({ pid: x.pid, created: x.created, parentPid: run.pid, parentCreated: run.created })).map((x) => x.pid),
+        (): number[] => []
+      ),
+    ]);
+    const own = reporters.length ? `CrashReporter PID ${reporters.join(", ")} is running under Workbench PID ${run.pid}.` : "";
+    return { text: [own, r.text].filter(Boolean).join("\n"), dialogs: r.dialogs, run };
+  }
+
+  profileRefusal(gproj: string | undefined): string | undefined {
+    const config = this.config;
+    if (config?.profile === undefined) return undefined;
+    const roots = config.writeRoots ?? [];
+    if (!gproj) return "Pass gprojPath for a project inside the profile's writeRoots, or launch it from stdio.";
+    try {
+      if (fullyQualified(gproj) && /\.gproj$/i.test(gproj) && !/[:\p{Cc}]/u.test(gproj.slice(2))) {
+        const real = realpathSync.native(gproj);
+        if (real === resolve(gproj) && statSync(real).isFile() && roots.some((r) => holds(r, dirname(real)))) return undefined;
+      }
+    } catch {
+    }
+    return `Refused: ${gproj} is not a .gproj inside the writeRoots of profile "${config.profile}" by its real on-disk spelling. Use that spelling, or launch from stdio.`;
+  }
+
+  async markLayerCreated(file?: string): Promise<void> {
+    if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return;
+    let owner: number | undefined;
+    try {
+      owner = portOwner(await this.worldProbe.netstat(), this.port);
+    } catch {
+    }
+    const pid = owner ?? this.layerMark?.pid;
+    if (!pid) return;
+    const layers = this.layerMark?.pid === pid ? this.layerMark.layers : [];
+    this.layerGeneration++;
+    this.layerMark = { pid, layers: [...layers, { file, before: file ? fileStamp(file) : undefined }] };
+  }
+
+  async layerPersisted(title: () => ReturnType<WorkbenchClient["worldTitle"]>, pid?: number): Promise<boolean> {
+    const mark = this.layerMark;
+    if (pid !== undefined && mark?.pid !== pid) return false;
+    const written = (l: { file?: string; before?: string }) => {
+      const now = l.file ? fileStamp(l.file) : undefined;
+      return l.before !== undefined && now !== undefined && now !== "absent" && now !== l.before;
+    };
+    if (!mark?.layers.every(written) || (await title()).state !== "clean") return false;
+    if (this.layerMark !== mark) return false;
+    this.layerMark = undefined;
+    return true;
+  }
+
   private async markWorldStale(): Promise<void> {
     try {
       if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return;
       this.worldStale = portOwner(await this.worldProbe.netstat(), this.port) ?? this.worldStale;
     } catch {
-      // shortcut: a failed netstat leaves the mark unset, so a stale world is not guarded; upgrade if netstat fails in practice.
     }
   }
 
-  /**
-   * The refusal line when apiFunc reads World Editor state and the Workbench that answers the port has a stale world, else undefined.
-   * An open is never refused here (a .ent open is the way out). A new PID on the port, or none, clears the mark. When netstat fails the
-   * mark cannot be shown stale, so the call is refused. Never throws.
-   */
   async worldStaleLine(apiFunc: string, params: Record<string, unknown>): Promise<string | undefined> {
     if (this.worldStale === undefined || !WORLD_STATE_HANDLERS.has(apiFunc) || params.action === "openResource") return undefined;
     try {
@@ -426,42 +1446,30 @@ export class WorkbenchClient {
         return undefined;
       }
     } catch {
-      // the mark stays: refusing is safe, a call into a stale world can crash Workbench
     }
     return WORLD_STALE;
   }
 
-  /** Called by wb_save after its save call returned without error, whether or not files changed (Save()'s boolean is never read: it is false even when it writes). */
-  clearLayerMark(): void {
-    this.layerMark = undefined;
+  clearLayerMark(generation: number, pid?: number): void {
+    if (this.layerGeneration === generation && (pid === undefined || this.layerMark?.pid === pid)) this.layerMark = undefined;
   }
 
-  /**
-   * One line when this MCP created a layer in the Workbench that answers the port and no wb_save has run since, else "".
-   * A layer does not put * in the title and raises no prompt on play or exit, but it is dropped unsaved. Never throws.
-   */
-  async layerWarning(): Promise<string> {
+  async layerWarning(pinnedPid?: number): Promise<string> {
+    if (pinnedPid !== undefined) {
+      if (this.layerMark?.pid !== pinnedPid) return "";
+      return await this.layerPersisted(() => this.worldTitle(pinnedPid)) ? "" : LAYER_NOTE;
+    }
     if (this.layerMark === undefined) return "";
     try {
       const out = await this.worldProbe.netstat();
-      if (out && portOwner(out, this.port) !== this.layerMark) this.layerMark = undefined; // a new Workbench (or none): the mark is stale
+      if (out && portOwner(out, this.port) !== this.layerMark.pid) this.layerMark = undefined;
     } catch {
-      // shortcut: a failed netstat cannot show the mark is stale, so it is still said; upgrade if that ever misleads.
     }
+    const pid = this.layerMark?.pid;
+    if (pid !== undefined) await this.layerPersisted(() => this.worldTitle(pid));
     return this.layerMark === undefined ? "" : LAYER_NOTE;
   }
 
-  /**
-   * Before an action that raises a save prompt or would lose edits: is the world open in the local Workbench that owns this client's port unsaved
-   * (its World Editor title ends in *)?
-   * `only`: PIDs the caller may speak for; a port owner outside them (another Workbench) is "cannot tell".
-   * `tail` ends the refusal and `warnTail` the warning: what the action would do, and the way out.
-   * `markRefusal`: refuse with this text when this MCP created a layer there since the last successful wb_save (a layer does not put * in the title).
-   * Without it the mark is not checked here (layerWarning says it).
-   * refuse: unsaved, so the action would lose the edits or raise the blocking prompt; send nothing.
-   * warn: the check could not run, act and add the line. undefined: clean, or nothing listens (the action then reports the connection error).
-   * Never throws.
-   */
   async checkUnsaved(tail: string, warnTail: string, only?: number[], markRefusal?: string): Promise<{ refuse: string } | { warn: string } | undefined> {
     const cannot = (why: string) => ({ warn: `Could not check for unsaved changes (${why}); ${warnTail}` });
     if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return cannot(`the NET API host ${this.host} is not this PC`);
@@ -469,10 +1477,14 @@ export class WorkbenchClient {
       const out = await this.worldProbe.netstat();
       if (!out) return cannot("the netstat query failed");
       const pid = portOwner(out, this.port);
-      if (this.layerMark !== pid) this.layerMark = undefined; // a new Workbench (or none) on the port: the old mark is stale
+      const pin = pinnedBy(this);
+      if (pin && pid !== pin.pid) {
+        return { refuse: `Refused: lane ${this.config?.lane}: ${pid ? `PID ${pid}` : "nothing"} listens on port ${this.port}, not this call's Workbench PID ${pin.pid}. Nothing was sent.` };
+      }
+      if (this.layerMark?.pid !== pid) this.layerMark = undefined;
       if (only && !(pid && only.includes(pid))) return cannot("another Workbench runs and may own the NET API port");
       if (!pid) return undefined;
-      if (markRefusal && this.layerMark === pid) return { refuse: markRefusal };
+      if (markRefusal && this.layerMark && !(await this.layerPersisted(() => this.worldTitle(pid)))) return { refuse: markRefusal };
       const probe = await this.worldProbe.titles(pid);
       if ("unavailable" in probe) return cannot(probe.unavailable);
       const w = unsavedWorld(probe.wins);
@@ -484,28 +1496,50 @@ export class WorkbenchClient {
     }
   }
 
-  /** checkUnsaved for a world (.ent) or project (.gproj) open, which raises Workbench's "Loading world" prompt. */
+  async worldTitle(pid?: number, run?: { created: number; desktop?: string }): Promise<{ state: "clean" | "dirty" } | { state: "unknown"; why: string }> {
+    const unknown = (why: string) => ({ state: "unknown" as const, why });
+    if (!LOCAL_HOSTS.includes(this.host.toLowerCase())) return unknown(`the NET API host ${this.host} is not this PC`);
+    try {
+      const owner = pid ?? portOwner(await this.worldProbe.netstat(), this.port);
+      if (!owner) return unknown(`no process was found on port ${this.port}`);
+      const probe = run
+        ? run.desktop && await this.closeTitles(owner, run.created, run.desktop)
+        : await this.worldProbe.titles(owner);
+      if (!probe) return unknown("the launch record does not name a desktop");
+      if ("unavailable" in probe) return unknown(probe.unavailable);
+      const editors = probe.wins.filter((w) => /^World Editor - \S.*\.ent\*?$/i.test(w.text));
+      const w = unsavedWorld(editors);
+      if (w.state === "unknown") return unknown(`no window of Workbench PID ${owner} is visible to this MCP`);
+      return { state: w.state === "clean" ? "clean" : "dirty" };
+    } catch (e) {
+      return unknown(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  get layerPending(): boolean {
+    return this.layerMark !== undefined;
+  }
+
   checkWorldOpen(path: string) {
     const now = `Opening ${path} now would show Workbench's "Loading world" save prompt, which blocks every MCP call until a person answers it.`;
     return this.checkUnsaved(
       `${now} Run wb_save first, or save or discard the changes in Workbench, then try again.`,
       'if the current world has unsaved edits, Workbench will show a blocking "Loading world" prompt.',
       undefined,
-      "Refused: this MCP created a layer in the world open in Workbench since the last wb_save, so the world may have unsaved changes. " +
-        `${now} Run wb_save, even if you already saved the world in Workbench, then try again.`
+      "Refused: this MCP created a layer in the world open in Workbench that is not shown to be saved, so the world may have unsaved changes. " +
+        `${now} Get a confirmed save with wb_save, or save the world in Workbench so that the new layer's .layer file is on disk and the World Editor title shows no *, then try again.`
     );
   }
 
-  /** The running watch check, or a new one. Never rejects: a failure is logged at debug level and becomes the result line. */
   private runWatchCheck(): Promise<AttachResult> {
     const gen = this.watchGen;
     return (this.watchRun ??= Promise.resolve()
       .then(() => this.watchCheck())
       .then((r) => {
-        // ok (attached, already watched, or a result that will not change): no new check for 60 s; no listener or a failed check is checked again on the next request.
         if (r.ok && gen === this.watchGen) {
           this.watchQuietUntil = Date.now() + 60_000;
           this.watchLast = r.text;
+          this.watchLastRun = r.run;
         }
         return r;
       })
@@ -518,56 +1552,59 @@ export class WorkbenchClient {
       }));
   }
 
-  /**
-   * The watch line for a timeout reply, or "" when the automatic watch is off. During the 60 s pause it repeats the line that set it
-   * (no new check); otherwise it waits at most watchWaitMs for the check. Never throws.
-   */
   async watchNote(): Promise<string> {
-    if (this.config?.autoWatch !== true) return "";
-    if (!this.watchRun && Date.now() < this.watchQuietUntil) return `Watchdog: ${this.watchLast}`;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<string>((done) => {
-      timer = setTimeout(() => done(`the watch check did not finish in ${this.watchWaitMs / 1000} s`), this.watchWaitMs);
-    });
-    const line = await Promise.race([this.runWatchCheck().then((r) => r.text), late]);
-    clearTimeout(timer);
-    return `Watchdog: ${line}`;
+    const note = await this.anyWatchNote();
+    return scopedWatchNote(note, undefined) || scopedWatchNote(note, (await this.ownRun()).run);
   }
 
-  /**
-   * After a failed call with no live Workbench: the line saying it appears to have crashed, or "" when nothing points to a crash.
-   * A CrashReporter running, or the port still listed for a dead PID, counts: CrashReporter inherits the dead Workbench's socket, so
-   * the connect succeeds and the call times out instead of being refused. A live PID on the port with no CrashReporter is another
-   * program, which the line says instead. Only reads; never throws, so the original error stays.
-   */
-  private async crashNote(running: number[]): Promise<string> {
-    if (running.length || !LOCAL_HOSTS.includes(this.host.toLowerCase())) return "";
+  private async anyWatchNote(): Promise<WatchNote> {
+    if (this.config?.autoWatch !== true || this.config.profile !== undefined) return { text: "" };
+    if (!this.watchRun && Date.now() < this.watchQuietUntil) return { text: `Watchdog: ${this.watchLast}`, run: this.watchLastRun };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<AttachResult>((done) => {
+      timer = setTimeout(() => done({ ok: false, text: `the watch check did not finish in ${this.watchWaitMs / 1000} s` }), this.watchWaitMs);
+    });
+    const r = await Promise.race([this.runWatchCheck(), late]);
+    clearTimeout(timer);
+    return { text: `Watchdog: ${r.text}`, run: r.run };
+  }
+
+  private async crashNote(listed: number | undefined, peer: SilentPeer | undefined): Promise<string> {
+    const config = this.config;
+    if (!config) return "";
     try {
-      const [reporters, owner] = await Promise.all([
-        this.crashProbe.reporters().catch((): number[] => []),
-        this.worldProbe.netstat().then((out) => portOwner(out, this.port), () => undefined),
-      ]);
-      if (!reporters.length) {
-        if (!owner) return "";
-        if ((this.crashProbe.alive ?? isAlive)(owner)) return `Port ${this.port} is held by PID ${owner}, a running process that is not a Workbench.`;
-      }
-      const listed = owner ? `port ${this.port} is still listed for PID ${owner}` : "";
+      const probe = this.preflightProbe;
+      const admits = (r: Instance) =>
+        (!peer || (r.pid === peer.pid && (peer.created === undefined || r.created === peer.created))) &&
+        r.lane === config.lane && r.profile === config.profile &&
+        r.ownerPid === (this.ownerProbe.owner?.pid ?? OWNER.pid) && Number.isFinite(r.ownerCreated) &&
+        r.ownerCreated! > 0 && r.ownerCreated === (this.ownerProbe.owner?.created ?? ownCreated());
+      const seen = await probe.processes([]).then((rows) => witnessedReporters({ config, port: this.port, probe }, rows, admits), () => []);
+      const record = listed === undefined ? undefined : probe.record(listed);
+      const dead =
+        listed !== undefined && record?.kind === "workbench" && record.pid === listed && record.port === this.port &&
+        admits(record) && !probe.alive(listed)
+          ? record
+          : undefined;
+      const since = peer?.created ?? Math.max(...seen.map((x) => x.since), dead?.created ?? -Infinity);
+      const left = seen.filter((x) => (!peer || x.reporter.ppid === peer.pid) && (peer && peer.created === undefined ? true : x.since === since));
+      const gone = dead && (!peer || dead.pid === peer.pid) && (peer && peer.created === undefined ? true : dead.created === since) ? dead : undefined;
+      if (!left.length && !gone) return "";
+      const reporters = left.map((x) => x.reporter.pid);
+      const held = listed !== undefined && (gone !== undefined || left.some((x) => x.reporter.pid === listed || x.reporter.ppid === listed));
+      if (listed !== undefined && !held) return "";
+      const still = held ? `port ${this.port} is still listed for PID ${listed}` : "";
       const who = reporters.length
-        ? [`CrashReporter PID ${reporters.join(", ")} is running`, listed].filter(Boolean).join("; ")
-        : `${listed}, which is no longer running`;
-      let logs: string | undefined;
-      try {
-        logs = this.crashProbe.logs();
-      } catch {
-        // only the logs part is left out
-      }
-      return `Workbench appears to have crashed: ${who}${logs ? `; crash logs are in ${logs}` : ""}. Tell the user before starting Workbench again.`;
+        ? [`CrashReporter PID ${reporters.join(", ")} is running`, still].filter(Boolean).join("; ")
+        : `${still}, which is no longer running`;
+      const last = this.lastRecorded;
+      const logs = last && left.some((x) => x.reporter.ppid === last.pid && x.since === last.created) ? this.runFolder(last) : undefined;
+      return `Workbench appears to have crashed: ${who}${logs ? `; crash logs are in ${logs}` : this.separateLogs ? "; log evidence unavailable" : ""}. Tell the user before starting Workbench again.`;
     } catch {
       return "";
     }
   }
 
-  /** Dialog text for these Workbench PIDs, or the reason the check could not run. Never throws. */
   private async dialogReport(pids: number[]): Promise<{ text: string; dialogs?: DialogProbe[] }> {
     try {
       const dialogs = await this.dialogProbe(pids);
@@ -577,23 +1614,10 @@ export class WorkbenchClient {
     }
   }
 
-  /**
-   * Record connection state from a successful transport round-trip, then surface an
-   * in-band handler failure as a thrown error.
-   *
-   * The NET API returns transport-level "Ok" even when the handler itself failed:
-   * 18 of the Enforce handlers report failure in-band by setting `status: "error"`
-   * and a human-readable `message`. Without this check that response was returned
-   * as if it had succeeded, so a tool would render "**Entity Modified**" over the
-   * top of "Entity not found". Throwing here routes it into each tool's existing
-   * catch block, which already reports it properly with `isError`.
-   *
-   * Every return path in call() goes through here so a retry path cannot skip it.
-   */
   private finishCall<T>(result: T, options: WorkbenchCallOptions): T {
     this._state.connected = true;
     this._state.lastUpdated = Date.now();
-    this.extractMode(result);
+    if ((result as { status?: unknown } | null)?.status !== "error") this.extractMode(result);
 
     if (!options.tolerateErrorStatus) {
       const record = result as unknown as Record<string, unknown> | null;
@@ -609,9 +1633,6 @@ export class WorkbenchClient {
     return result;
   }
 
-  /**
-   * Explicitly refresh cached state by calling EMCP_WB_GetState.
-   */
   async refreshState(): Promise<WorkbenchState> {
     try {
       await this.call<Record<string, unknown>>("EMCP_WB_GetState");
@@ -622,23 +1643,23 @@ export class WorkbenchClient {
     }
   }
 
-  /**
-   * Read the live mode for a mode gate. Never launches Workbench.
-   * Reads EMCP_WB_GetState, not Ping: every installed Ping still answers "edit" during Play.
-   */
-  async probeMode(): Promise<WorkbenchMode | "not_running" | "no_handlers" | "timeout" | "stale"> {
+  async probeMode(to?: BoundPeer, handler: "EMCP_WB_GetState" | "EMCP_WB_Ping" = "EMCP_WB_GetState"): Promise<WorkbenchMode | "not_running" | "no_handlers" | "timeout" | "stale"> {
     try {
-      const stale = await this.worldStaleLine("EMCP_WB_GetState", {});
+      const stale = await this.worldStaleLine(handler, {});
       if (stale) throw new WorkbenchError(stale, "API_ERROR");
-      const result = await this.rawCall<Record<string, unknown>>("EMCP_WB_GetState", {}, { timeout: 3000 });
-      // Reset first: extractMode keeps the old value on a reply it does not recognise.
+      const options: WorkbenchCallOptions = { timeout: to ? 3000 + BOUND_CHECK_MS : 3000, ...(to && { to }) };
+      this.diagnosed.add(options);
+      const result = await this.rawCall<Record<string, unknown>>(handler, {}, options);
+      if (result?.status === "error") return "unknown";
       this._state = { connected: true, mode: "unknown", lastUpdated: Date.now() };
       this.extractMode(result?.mode === "no_world_editor" ? { mode: "no_world" } : result);
+      if (result?.status === "ok" && this._state.mode !== "unknown") this.notePlayEnd(this._state.mode);
       return this._state.mode;
     } catch (err) {
+      if (err instanceof WorkbenchError && err.boundRefused) throw err;
       const code = err instanceof WorkbenchError ? err.code : undefined;
-      this._state = { connected: code === "API_ERROR", mode: "unknown", lastUpdated: Date.now() };
-      if (isUndefinedHandler(err)) return "no_handlers";
+      this._state = { connected: code === "API_ERROR" || code === "HANDLERS_ABSENT", mode: "unknown", lastUpdated: Date.now() };
+      if (code === "HANDLERS_ABSENT" || isUndefinedHandler(err)) return "no_handlers";
       if (code === "API_ERROR" && err instanceof Error && err.message === WORLD_STALE) return "stale";
       if (code === "CONNECTION_REFUSED") return "not_running";
       if (code === "TIMEOUT") return "timeout";
@@ -646,110 +1667,216 @@ export class WorkbenchClient {
     }
   }
 
-  /** Record a mode change this server just made (wb_play, wb_stop). */
-  setMode(mode: WorkbenchMode): void {
-    this._state.mode = mode;
+  noteMode(reply: unknown): WorkbenchMode {
+    const r = reply as { status?: unknown; mode?: unknown } | null;
+    this._state = { connected: true, mode: "unknown", lastUpdated: Date.now() };
+    if (r?.status !== "ok") return "unknown";
+    this.extractMode(r.mode === "no_world_editor" ? { mode: "no_world" } : r);
+    if (this._state.mode !== "unknown") this.notePlayEnd(this._state.mode);
+    return this._state.mode;
   }
 
-  /**
-   * Ensure Workbench is running. Installs handler scripts, launches exe,
-   * and waits for NET API. Safe to call concurrently: deduplicates launches.
-   * @param gprojPath Optional .gproj file path to open directly (skips launcher).
-   * @param unattended Launch with -noThrow (no error dialogs).
-   * @param worldPath Optional .ent to open in the World Editor at start.
-   * @param addonsDirs Optional folders for -addonsDir in place of ENFUSION_ADDONS_DIR (the caller has validated them with addonsDirsError).
-   * @returns Notes for the reply (the repo's git exclude changed, handler scripts refreshed, crash folders saved before the start), else undefined.
-   */
-  async ensureRunning(gprojPath?: string, unattended = false, worldPath?: string, addonsDirs?: string[]): Promise<string | undefined> {
+  setMode(mode: WorkbenchMode): void {
+    this._state.mode = mode;
+    if (mode === "edit") this.playEndedAt = performance.now();
+    this.seenMode = mode;
+  }
+
+  async ensureRunning(gprojPath?: string, unattended = false, worldPath?: string, addonsDirs?: string[], waitSeconds?: number, booking?: LaunchGrant): Promise<LaunchResult> {
     if (!this.config) {
       throw new WorkbenchError("No config provided: cannot auto-launch Workbench.", "LAUNCH_FAILED");
     }
-
-    // Deduplicate concurrent calls: all callers await the same promise, which keeps the folders it started with
-    if (this.launchPromise) {
-      const note = addonsDirs?.length ? ADDONS_DIRS_NOT_APPLIED("this call joined a launch already in flight") : undefined;
-      return this.launchPromise.then((r) => [r, note].filter(Boolean).join("\n\n") || undefined);
+    const outside = this.profileRefusal(gprojPath);
+    if (outside) throw refusal(outside);
+    if (this.config.profile !== undefined && worldPath && /[\p{Cc}]|^(?:\{[0-9a-f]{16}\})?-/iu.test(worldPath)) {
+      throw refusal("worldPath must name a world resource, not a Workbench option.");
     }
 
-    const promise = this.launchWorkbench(gprojPath, unattended, worldPath, addonsDirs).finally(() => {
-      // Only clear if this is still the active promise (guards against re-entrant calls)
-      if (this.launchPromise === promise) {
-        this.launchPromise = null;
+    const key = gprojPath ? resolve(gprojPath).toLowerCase() : "";
+    const inFlight = this.launching;
+    if (inFlight) {
+      if (this.config.profile !== undefined) throw refusal("A launch is already in progress in this session. Call wb_launch again once it finishes.");
+      if (inFlight.key !== key) {
+        const again = () => this.ensureRunning(gprojPath, unattended, worldPath, addonsDirs, waitSeconds, booking);
+        return inFlight.promise.then(again, again);
+      }
+      const note = addonsDirs?.length ? ADDONS_DIRS_NOT_APPLIED("this call joined a launch already in flight") : undefined;
+      return inFlight.promise.then((r) => note ? { ...r, note: [r.note, note].filter(Boolean).join("\n\n") } : r);
+    }
+
+    const promise: Promise<LaunchResult> = this.launchWorkbench(gprojPath, unattended, worldPath, addonsDirs, waitSeconds, booking).finally(() => {
+      if (this.launching?.promise === promise) {
+        this.launching = null;
       }
     });
 
-    this.launchPromise = promise;
+    this.launching = { key, promise };
     return promise;
   }
 
-  /**
-   * Quick health check. Returns true if Workbench responds, false otherwise.
-   * Does NOT auto-launch.
-   *
-   * Uses our custom EMCP_WB_Ping handler (not the built-in GetLoadedProjects)
-   * so the launch poller only succeeds once the mod's handler scripts have
-   * finished compiling: avoiding a race where the NET API socket is up but
-   * custom handlers aren't loaded yet.
-   */
-  async ping(): Promise<boolean> {
+  async ping(reportAbsence = false): Promise<boolean> {
     try {
-      await this.rawCall("EMCP_WB_Ping", {}, { timeout: 3000 });
+      await this.rawCall("EMCP_WB_Ping", {}, { timeout: 3000, noWatch: this.config?.profile !== undefined });
       return true;
-    } catch {
-      return false;
+    } catch (e) {
+      const absent = e instanceof WorkbenchError && e.code === "HANDLERS_ABSENT";
+      if (reportAbsence && (absent || namesDialog(e) || (this.config?.profile !== undefined && isUndefinedHandler(e)))) throw e;
+      return this.config?.profile !== undefined && (absent || isUndefinedHandler(e));
     }
   }
 
-  /**
-   * Remove injected handler scripts from a mod's directory.
-   * Call this after Workbench work is done, before publishing the mod.
-   * Deletes Scripts/WorkbenchGame/EnfusionMCP/ from the mod.
-   * Safe to call even if scripts were never injected.
-   */
-  /**
-   * Every addon under the project path that currently has handler scripts installed.
-   *
-   * Handlers get injected into whichever mod is open at the time, so over many
-   * sessions they accumulate across unrelated addons, and each copy ships with the
-   * user's mod if they publish it. Enumerating them is what makes a bulk cleanup
-   * possible; `diagnose()` reports the same list.
-   *
-   * Pure filesystem scan: no NET API call, safe to run with Workbench closed.
-   */
-  listInstalledHandlerMods(): Array<{ modDir: string; handlerDir: string; fileCount: number; protected: boolean }> {
-    const installed: Array<{ modDir: string; handlerDir: string; fileCount: number; protected: boolean }> = [];
-    if (!this.config?.projectPath || !existsSync(this.config.projectPath)) return installed;
-
-    try {
-      for (const entry of readdirSync(this.config.projectPath, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        if (entry.name === HANDLER_FOLDER) continue; // standalone addon, reported separately
-        const modDir = join(this.config.projectPath, entry.name);
-        const handlerDir = join(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
-        if (existsSync(handlerDir)) {
-          const fileCount = readdirSync(handlerDir).filter((f) => f.startsWith("EMCP_") && f.endsWith(".c")).length;
-          if (fileCount) installed.push({ modDir, handlerDir, fileCount, protected: this.isProtectedMod(modDir) });
+  async listInstalledHandlerMods(): Promise<Array<{ modDir: string; handlerDir: string; fileCount: number; protected: boolean; problem?: string }>> {
+    const installed: Array<{ modDir: string; handlerDir: string; fileCount: number; protected: boolean; problem?: string }> = [];
+    for (const modDir of await this.projectAddons()) {
+      const prot = this.isProtectedMod(modDir);
+      try {
+        const folder = await inspectHandlers(modDir, this.config?.profile !== undefined);
+        if (folder?.files.length) {
+          const fileCount = folder.files.filter((f) => /\.c$/i.test(f.name)).length || folder.files.length;
+          installed.push({ modDir, handlerDir: folder.handlerDir, fileCount, protected: prot });
         }
+      } catch (e) {
+        if (!prot) throw e;
+        installed.push({ modDir, handlerDir: join(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER), fileCount: 0, protected: true, problem: reasonOf(e) });
       }
-    } catch {
-      /* unreadable project dir: report what we have */
     }
     return installed;
   }
 
-  /** True when modDir's .gproj is in ENFUSION_PROTECTED_ADDONS. */
-  isProtectedMod(modDir: string): boolean {
-    const gproj = this.config ? findGproj(modDir) : null;
-    return !!gproj && isProtectedAddon(this.config!, gproj);
+  async projectAddons(withGproj = false): Promise<string[]> {
+    const configured = this.config?.projectPath;
+    if (!configured) return [];
+    const root = resolve(configured);
+    const held = this.config?.profile !== undefined ? holdByLooks(root, {}) : await hold(root);
+    if (!held) return [];
+    try {
+      return readdirSync(root, { withFileTypes: true })
+        .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && e.name !== HANDLER_FOLDER)
+        .map((e) => join(configured, e.name))
+        .filter((d) => {
+          if (!withGproj) return true;
+          try {
+            return readdirSync(d, { withFileTypes: true }).some((n) => n.isFile() && /\.gproj$/i.test(n.name));
+          } catch {
+            return false;
+          }
+        });
+    } finally {
+      await held.release();
+    }
   }
 
-  /** Bundled handler files that are missing or differ (bytes) in modDir. Reads only. */
+  isProtectedMod(modDir: string): boolean {
+    const prot = this.protectingAddon(modDir);
+    return prot !== null && !prot.endsWith(UNLISTED);
+  }
+
+  private protectingAddon(modDir: string): string | null {
+    return this.config ? protectedAddonOf(this.config, join(modDir, "addon.gproj")) : null;
+  }
+
+  async pingUnverified(): Promise<string | undefined> {
+    try {
+      const o = await this.portOwnerInfo();
+      if (o.created === undefined || !o.gproj || !isAbsolute(o.gproj)) return "the project of the Workbench on the port could not be read";
+      const pin = pinnedBy(this);
+      if (pin && (pin.pid !== o.pid || pin.created !== o.created)) return "the Workbench on the port is not this call's";
+      const f = this.handlerFiles(dirname(o.gproj));
+      if (!f.current.includes("EMCP_WB_Ping.c")) return "the Ping handler in its project is not shown to be this MCP version's";
+      const file = statSync(join(f.handlerDir, "EMCP_WB_Ping.c"));
+      return Math.max(file.mtimeMs, file.ctimeMs) > o.created ? "the Ping handler in its project changed after that Workbench started" : undefined;
+    } catch (e) {
+      return `its Ping handler could not be read (${reason(e)})`;
+    }
+  }
+
+  defaultAddonsDir = (): string => join(myGamesDir(), "ArmaReforgerWorkbench", "addons");
+
+  async globalHandlerLines(own?: { run?: { cmd: string } }): Promise<string[]> {
+    const skip = (why: string) => `Handler copies in other addons: not checked (${why}).`;
+    const gate = this.localGate();
+    if (gate !== undefined) return [skip(gate)];
+    const lines: string[] = [];
+    try {
+      const { run } = own ?? (await this.ownRun());
+      if (!run) return [skip(`could not tell which Workbench serves NET API port ${this.port}`)];
+      const gproj = argValue(run.cmd, "-gproj");
+      if (!gproj || !isAbsolute(gproj)) return [skip("the Workbench command line names no full -gproj path")];
+      const dirs = addonsDirsOfCmd(run.cmd);
+      if (!dirs) return [skip("an -addonsDir on the Workbench command line is not a full path")];
+      const project = dirname(gproj);
+      const handlers = (addon: string) => join(addon, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
+      const projectId = fileId(project);
+      const projectName = readInfo(gproj).id.toLowerCase();
+      if (!projectId || !projectName) return [skip("the project of the Workbench cannot be read")];
+      const projectHandlers = fileId(handlers(project));
+
+      const fallback = this.defaultAddonsDir();
+      const caches = [this.config?.workshopPath, this.config?.projectPath ? join(workbenchProfileDir(this.config), "addons") : undefined]
+        .filter((c): c is string => !!c && fileId(c) !== fileId(fallback));
+      const differing: { dir: string; name: string; counts: string }[] = [];
+      const seen = new Set<string>([projectId]);
+      for (const search of [fallback, ...dirs]) {
+        if (caches.some((c) => holds(c, search))) continue;
+        let entries;
+        try {
+          entries = readdirSync(search, { withFileTypes: true });
+        } catch (e) {
+          if (search !== fallback || (e as NodeJS.ErrnoException).code !== "ENOENT") lines.push(skip(`${search} cannot be read`));
+          continue;
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          const dir = join(search, entry.name);
+          try {
+            const id = fileId(dir);
+            if (!id) throw new Error("no identity");
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const found = findGproj(dir);
+            const name = found ? readInfo(found).id.toLowerCase() : "";
+            if (!statSync(handlers(dir), { throwIfNoEntry: false })) continue;
+            if (projectHandlers !== undefined && fileId(handlers(dir)) === projectHandlers) continue;
+            const f = this.handlerFiles(dir);
+            const extra = f.extra.filter((n) => /\.c$/i.test(n));
+            if (!(f.current.length + f.stale.length + extra.length) || !(f.stale.length + f.missing.length + extra.length)) continue;
+            differing.push({ dir, name, counts: `${f.stale.length} stale, ${f.missing.length} missing, ${extra.length} extra` });
+          } catch {
+            lines.push(skip(`${dir} cannot be read`));
+          }
+        }
+      }
+      if (!differing.length) return lines;
+
+      const reply = await this.call<Record<string, unknown>>("GetLoadedProjects", {}, { timeout: 3000 });
+      const list = reply["Loaded Projects"];
+      const loaded = new Set(Array.isArray(list) && list.every((n) => typeof n === "string") ? list.map((n: string) => n.toLowerCase()) : []);
+      if (!loaded.has(projectName)) return [...lines, skip("the loaded projects of the Workbench could not be read")];
+      for (const d of differing) {
+        if (!d.name) lines.push(skip(`${d.dir} has no readable project ID`));
+        else if (d.name === projectName || !loaded.has(d.name)) continue;
+        else {
+          const at = await this.call<Record<string, unknown>>("LocateProject", { path: `${d.dir.replace(/\\/g, "/")}/` }, { timeout: 3000 });
+          const root = at.projectPath;
+          const located = typeof root === "string" && isAbsolute(root) ? fileId(root) : undefined;
+          const candidate = fileId(d.dir);
+          const here =
+            at.status === "OK" && String(at.projectName).toLowerCase() === d.name && located !== undefined && located === candidate;
+          if (!here) lines.push(skip(`${d.dir} has the ID of a loaded addon, but Workbench does not show that it loaded that folder`));
+          else lines.push(`MCP handler scripts in ${d.dir}, an addon this Workbench loaded, differ from this MCP version (${d.counts}) and can shadow the project's own: remove or update that copy.`);
+        }
+      }
+      return lines;
+    } catch (e) {
+      return [...lines, skip(reason(e))];
+    }
+  }
+
   staleHandlers(modDir: string): string[] {
     const { missing, stale } = this.handlerFiles(modDir);
     return [...missing, ...stale];
   }
 
-  /** Installed handlers against the bundled ones: missing, stale (bytes differ), current, and extra EMCP_* files not in the bundle. Reads only. */
   handlerFiles(modDir: string): { bundledDir: string; handlerDir: string; missing: string[]; stale: string[]; current: string[]; extra: string[] } {
     const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
     const bundledDir = join(packageRoot, "mod", "Scripts", "WorkbenchGame", HANDLER_FOLDER);
@@ -764,103 +1891,149 @@ export class WorkbenchClient {
     return r;
   }
 
-  /**
-   * wb_handlers install (D-040): the one path that may write handlers into a protected addon. Refuses a forbidden
-   * root, then runs the git exclude step (refuses tracked handlers), then copies missing and stale bundled files.
-   * Only EMCP_* files are written; other files in the folder are left alone.
-   */
-  writeHandlers(modDir: string): { written: string[]; replaced: string[]; current: string[]; extra: string[]; gitNote?: string } {
-    this.refuseForbidden(modDir);
-    const files = this.handlerFiles(modDir);
-    if (!existsSync(files.bundledDir)) throw new WorkbenchError("Bundled handler scripts not found in the MCP package.", "LAUNCH_FAILED");
-    // D-040 allows writing into a protected repo only with the exclude line and the tracked-file check, which need git.
-    if (this.isProtectedMod(modDir) && inGitRepo(modDir)) {
+  async writeHandlers(modDir: string): Promise<{ written: string[]; replaced: string[]; current: string[]; extra: string[]; gitNote?: string }> {
+    this.refuseForbidden(modDir, ".", true);
+    if (!existsSync(BUNDLED_HANDLERS)) throw new WorkbenchError("Bundled handler scripts not found in the MCP package.", "LAUNCH_FAILED");
+    const prot = this.protectingAddon(modDir);
+    if (prot !== null && inGitRepo(modDir)) {
       try {
         handlerGitState(modDir);
       } catch {
         throw new WorkbenchError(
-          `Refused: ${modDir} is a protected git repo, but git was not found on PATH, so the MCP cannot keep the handlers out of its commits. ` +
+          `Refused: ${modDir} ${prot.endsWith(UNLISTED) ? `may be a protected git repo (${prot})` : "is a protected git repo"}, but git was not found on PATH, so the MCP cannot keep the handlers out of its commits. ` +
             `Install git or put it on PATH, then try again; or add ${HANDLER_PATH} to the repo's .git/info/exclude by hand first. Nothing was copied.`,
           "LAUNCH_FAILED"
         );
       }
     }
-    const gitNote = excludeHandlersFromGit(modDir);
-    mkdirSync(files.handlerDir, { recursive: true });
+    let need: ReturnType<typeof excludeNeeded>;
+    const pre = await preflightInstall(modDir, () => (need = excludeNeeded(modDir)));
+    this.refuseForbiddenExclude(pre.exclude?.exclude);
+    const gitNote = pre.exclude ? await writeExclude(modDir, pre.exclude) : need?.note;
+    await this.putHandlers(modDir, pre, { undo: false }).catch((e) => {
+      throw new WorkbenchError([reasonOf(e), gitNote].filter(Boolean).join("\n\n"), "LAUNCH_FAILED");
+    });
+    const { missing, stale, current, extra } = pre.found;
+    return { written: [...missing, ...stale], replaced: stale, current, extra, gitNote };
+  }
+
+  private async putHandlers(addonDir: string, { found: files, old, chain }: Preflight, o: { undo: boolean; gproj?: { name: string; content: string } }): Promise<void> {
+    const names = [...files.missing, ...files.stale];
+    if (!names.length) return;
+    const held: Held[] = [];
     const written: string[] = [];
     try {
-      for (const f of [...files.missing, ...files.stale]) {
-        copyFileSync(join(files.bundledDir, f), join(files.handlerDir, f));
+      const folder = (await hold(files.handlerDir, { create: true, pin: true, expect: chain }))!;
+      held.push(folder);
+      for (const f of names) {
+        await folder.put(f, readFileSync(join(files.bundledDir, f)), old.get(f));
         written.push(f);
       }
-    } catch (e) {
-      throw new WorkbenchError(`Handler install stopped after ${written.length} file(s) (${written.join(", ") || "none"}): ${e instanceof Error ? e.message : e}`, "LAUNCH_FAILED");
-    }
-    return { written, replaced: files.stale, current: files.current, extra: files.extra, gitNote };
-  }
-
-  /** No handler write or delete in a forbidden root, checked for the addon and, by real path, its handler folder (a junction). */
-  private refuseForbidden(modDir: string, why = "."): void {
-    const handlerDir = join(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
-    for (const p of existsSync(handlerDir) ? [modDir, handlerDir] : [modDir]) {
-      const root = this.config && forbiddenRoot(this.config, p);
-      if (root) throw new WorkbenchError(`Refused: ${p} is inside ${root} (game or Tools install, Workshop cache, or ENFUSION_FORBIDDEN_DIRS)${why}`, "LAUNCH_FAILED");
-    }
-  }
-
-  /** allowProtected: only wb_handlers remove (D-040); wb_cleanup keeps protected handlers (D-036). */
-  cleanupHandlerScripts(modDir: string, allowProtected = false): boolean {
-    this.refuseForbidden(modDir);
-    // A protected addon (CRF) keeps its handlers: putting them back needs the owner's OK (D-024, D-036).
-    if (!allowProtected && this.isProtectedMod(modDir)) {
-      throw new WorkbenchError(`Refused: ${modDir} is a protected addon (ENFUSION_PROTECTED_ADDONS); its handler scripts are kept.`);
-    }
-    const handlerDir = resolve(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
-    logger.info(`Checking for handler scripts at: ${handlerDir}`);
-    if (!existsSync(handlerDir)) {
-      logger.info(`Handler scripts not found at ${handlerDir}`);
-      return false;
-    }
-    try {
-      // Only the server's own EMCP_* files: the folder can also hold the user's scripts.
-      const ours = readdirSync(handlerDir).filter((f) => f.startsWith("EMCP_"));
-      for (const f of ours) rmSync(join(handlerDir, f), { force: true });
-      if (readdirSync(handlerDir).length === 0) rmSync(handlerDir, { recursive: true });
-      if (!ours.length) return false;
-      logger.info(`Removed ${ours.length} handler scripts from ${handlerDir}`);
-      // Clean up empty parent dirs
-      const wbGameDir = join(modDir, "Scripts", "WorkbenchGame");
-      if (existsSync(wbGameDir) && readdirSync(wbGameDir).length === 0) {
-        rmSync(wbGameDir, { recursive: true });
+      if (o.gproj) {
+        const root = (await hold(addonDir, { pin: true }))!;
+        held.push(root);
+        await root.put(o.gproj.name, Buffer.from(o.gproj.content, "utf-8"));
       }
-      return true;
+      for (const h of held) await this.tidy(h);
     } catch (e) {
-      logger.warn(`Failed to clean up handler scripts: ${e}`);
-      return false;
+      const unknown = e instanceof HeldError && e.unsure;
+      const done = `${written.length} file(s) (${written.join(", ") || "none"})`;
+      let after = `Handler install stopped after ${done}: ${reasonOf(e)}`;
+      if (unknown) after += `\nWhether the last write happened is not known; look in ${files.handlerDir}.`;
+      if (o.undo) {
+        const left: string[] = [];
+        for (const h of [...held].reverse()) left.push(...(await h.rollback().catch((x) => [`${files.handlerDir}: not undone (${reasonOf(x)})`])));
+        after += left.length ? `\nNot undone: ${left.join("; ")}` : unknown ? "" : "\nWhat this call wrote was taken back.";
+      } else {
+        for (const h of held) await this.tidy(h).catch((x) => (after += `\n${reasonOf(x)}`));
+      }
+      throw new WorkbenchError(after, "LAUNCH_FAILED");
+    } finally {
+      for (const h of held.reverse()) await h.release();
     }
   }
 
-  /**
-   * Collect a diagnostic snapshot: config, file system, and NET API state.
-   * Does NOT auto-launch Workbench or throw: always returns a report.
-   */
+  private async tidy(h: Held): Promise<void> {
+    for (const left of await h.commit()) logger.warn(left);
+  }
+
+  private refuseForbidden(modDir: string, why = ".", target = false): void {
+    const handlerDir = join(modDir, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
+    for (const p of target || existsSync(handlerDir) ? [modDir, handlerDir] : [modDir]) {
+      const root = this.config && forbiddenRoot(this.config, p);
+      if (root) throw new WorkbenchError(`Refused: ${p} ${forbiddenReason(p, root, FORBIDDEN_HINT)}${why}`, "LAUNCH_FAILED");
+    }
+  }
+
+  private refuseForbiddenExclude(exclude: string | undefined): void {
+    const root = exclude && this.config && forbiddenRoot(this.config, exclude);
+    if (root) throw new WorkbenchError(`Refused: the git exclude file ${exclude} ${forbiddenReason(exclude!, root, FORBIDDEN_HINT)}. Nothing was copied.`, "LAUNCH_FAILED");
+  }
+
+  async cleanupHandlers(modDirs: string[], o: { allowProtected?: boolean; named?: boolean } = {}): Promise<CleanupOutcome> {
+    const out: CleanupOutcome = { deleted: [], kept: [], skipped: [] };
+    const folders: HandlerFolder[] = [];
+    for (const modDir of modDirs) {
+      if (o.named) this.refuseForbidden(modDir);
+      const prot = o.allowProtected ? null : this.protectingAddon(modDir);
+      if (prot?.endsWith(UNLISTED)) throw new WorkbenchError(`Refused: ${prot}, so whether ${modDir} is protected is unknown.`);
+      if (prot) {
+        if (o.named) throw new WorkbenchError(`Refused: ${modDir} is a protected addon (ENFUSION_PROTECTED_ADDONS); its handler scripts are kept.`);
+        out.skipped.push(modDir);
+        continue;
+      }
+      const folder = await inspectHandlers(modDir).catch((e) => {
+        this.refuseForbidden(modDir);
+        throw e;
+      });
+      if (!folder) continue;
+      if (folder.files.length) this.refuseForbidden(modDir);
+      folders.push(folder);
+    }
+
+    out.kept = folders.flatMap((f) => f.kept.map((n) => join(f.handlerDir, n)));
+    const todo = folders.flatMap((f) => f.files.map((file) => join(f.handlerDir, file.name)));
+    if (todo.length) assertHeldWrites();
+    for (const folder of folders) {
+      if (!folder.files.length) continue;
+      let held: Held | undefined;
+      let at = folder.handlerDir;
+      try {
+        held = await hold(folder.handlerDir, { expect: folder.id });
+        if (!held) throw new HeldError("the handler folder is no longer there");
+        for (const file of folder.files) {
+          at = join(folder.handlerDir, file.name);
+          await held.del(file.name, file.id);
+          out.deleted.push({ modDir: folder.modDir, name: file.name });
+          todo.shift();
+        }
+      } catch (e) {
+        const unknown = !!held && e instanceof HeldError && e.unsure;
+        if (at !== folder.handlerDir) todo.shift();
+        out.failed = { path: at, why: reasonOf(e), unknown, notTried: todo };
+        break;
+      } finally {
+        await held?.release();
+      }
+    }
+    if (out.deleted.length) logger.info(`Removed ${out.deleted.length} handler files`);
+    return out;
+  }
+
   async diagnose(): Promise<DiagnosticReport> {
-    // --- Config info ---
     const host = this.host;
     const port = this.port;
     const defaultMod = this.config?.defaultMod ?? null;
 
-    // Workbench exe
     let workbenchExe: DiagnosticReport["workbenchExe"] = null;
     if (this.config) {
       const exePath = findWorkbenchExe(this.config!.workbenchPath);
       const candidate =
         exePath ??
-        join(this.config.workbenchPath, WORKBENCH_SUBDIR, WORKBENCH_EXE);
+        join(this.config.workbenchPath, WORKBENCH_SUBDIR, STOCK_WORKBENCH_EXE);
       workbenchExe = { path: candidate, exists: existsSync(candidate) };
     }
 
-    // Project path
     let projectPathInfo: DiagnosticReport["projectPath"] = null;
     if (this.config?.projectPath) {
       projectPathInfo = {
@@ -869,12 +2042,10 @@ export class WorkbenchClient {
       };
     }
 
-    // Bundled handler scripts (inside this package)
     const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
     const bundledDir = join(packageRoot, "mod", "Scripts", "WorkbenchGame", HANDLER_FOLDER);
     const bundledScripts = { path: bundledDir, exists: existsSync(bundledDir) };
 
-    // Standalone addon
     const standaloneBase = this.config?.projectPath
       ? join(this.config.projectPath, HANDLER_FOLDER)
       : join("<unknown>", HANDLER_FOLDER);
@@ -888,23 +2059,33 @@ export class WorkbenchClient {
       fileCount: standaloneFileCount,
     };
 
-    // Scan project path for mods that have handler scripts installed
-    const installedMods: DiagnosticReport["installedMods"] = this.listInstalledHandlerMods();
+    let handlerScanError: string | undefined;
+    const installedMods: DiagnosticReport["installedMods"] = await this.listInstalledHandlerMods().catch((e) => {
+      handlerScanError = reasonOf(e);
+      return [];
+    });
 
-    // --- NET API probe ---
     let netApi: DiagnosticReport["netApi"] = "refused";
     let netApiError: string | undefined;
+    let named: DialogProbe[] | undefined;
+    let peer: SilentPeer | undefined;
     try {
-      await this.rawCall("EMCP_WB_Ping", {}, { timeout: 3000 });
+      const options: WorkbenchCallOptions = { timeout: 3000, noWatch: this.config?.profile !== undefined };
+      this.diagnosed.add(options);
+      await this.rawCall("EMCP_WB_Ping", {}, options);
       netApi = "up_with_handlers";
     } catch (err) {
+      peer = (err as WorkbenchError | undefined)?.peer;
       if (err instanceof WorkbenchError) {
         netApiError = err.message;
+        if (namesDialog(err)) named = err.dialogs;
         if (err.code === "CONNECTION_REFUSED") {
           netApi = "refused";
         } else if (err.code === "TIMEOUT") {
           netApi = "timeout";
-        } else if (err.code === "API_ERROR" && err.message.includes("not existing Net API function")) {
+        } else if (err.code === "HANDLERS_ABSENT") {
+          netApi = "absent_on_disk";
+        } else if (isUndefinedHandler(err)) {
           netApi = "up_no_handlers";
         } else {
           netApi = "error";
@@ -915,7 +2096,7 @@ export class WorkbenchClient {
       }
     }
 
-    const dialogs = netApi === "timeout" ? (await this.dialogReport(findPids(WORKBENCH_EXE))).dialogs : undefined;
+    const trouble = netApi === "timeout" ? await this.diagnoseOwn(true, peer) : undefined;
 
     return {
       host,
@@ -926,28 +2107,23 @@ export class WorkbenchClient {
       bundledScripts,
       standaloneAddon,
       installedMods,
+      handlerScanError,
       netApi,
       netApiError,
-      dialogs,
+      dialogs: named ?? trouble?.dialogs,
+      trouble: named ? undefined : trouble?.text,
+      timeoutRun: trouble?.run,
     };
   }
 
-  /**
-   * Remove the standalone EnfusionMCP addon directory if it exists.
-   * This prevents duplicate class name errors when handler scripts are injected
-   * into a user's mod and the standalone folder is also present in the addons dir.
-   */
-  private cleanupStandaloneAddon(): void {
-    const fallbackBase = this.config?.projectPath;
-    if (!fallbackBase) return;
-    const standaloneDir = join(fallbackBase, HANDLER_FOLDER);
-    if (!existsSync(standaloneDir)) return;
-    try {
-      rmSync(standaloneDir, { recursive: true, force: true });
-      logger.info(`Removed leftover standalone addon: ${standaloneDir}`);
-    } catch (e) {
-      logger.warn(`Failed to remove standalone addon: ${e}`);
-    }
+  private standaloneNote(target: string): string | undefined {
+    const base = this.config?.projectPath;
+    if (!base) return undefined;
+    const dir = join(base, HANDLER_FOLDER);
+    if (!existsSync(dir)) return undefined;
+    const id = fileId(dir);
+    if (id !== undefined && id === fileId(target)) return undefined;
+    return `A leftover standalone addon is at ${dir}; it was not deleted. If Workbench reports duplicate EMCP class errors, remove that folder by hand.`;
   }
 
   toString(): string {
@@ -958,74 +2134,259 @@ export class WorkbenchClient {
     return `${this.host}:${this.port}`;
   }
 
-  // ---------------------------------------------------------------------------
-  // Private
-  // ---------------------------------------------------------------------------
+  private notePlayEnd(mode: WorkbenchMode): void {
+    if (this.seenMode === "play" && mode === "edit") this.playEndedAt = performance.now();
+    this.seenMode = mode;
+  }
 
-  /** Extract mode from a response object if it contains a `mode` field. */
   private extractMode(result: unknown): void {
     if (result && typeof result === "object" && "mode" in result) {
       const mode = (result as Record<string, unknown>).mode;
       if (mode === "edit") {
         this._state.mode = "edit";
       } else if (mode === "play" || mode === "game") {
-        // Scripts return "game" when in play mode (WorldEditorAPI unavailable)
         this._state.mode = "play";
       } else if (mode === "no_world") {
         this._state.mode = "no_world";
       }
-      // "no_world_editor" and unrecognised values leave mode as-is (stays "unknown")
     }
   }
 
-  private async launchWorkbench(gprojPath?: string, unattended = false, worldPath?: string, addonsDirs?: string[]): Promise<string | undefined> {
-    // 1. Check if already running (maybe it came up between the failed call and now)
-    if (await this.ping()) {
+  private async readRuns(): Promise<WorkbenchRun[]> {
+    try {
+      return await this.runs();
+    } catch (e) {
+      throw refusal(`Not starting Workbench: the process list could not be read, so a running one cannot be ruled out (${reason(e)}).`);
+    }
+  }
+
+  private preflightInput(): PreflightInput {
+    return {
+      config: this.config!, host: this.host, port: this.port, probe: this.preflightProbe,
+      owner: (inTime) => {
+        const read = this.ownerProbe.proc ?? processInfoAsync;
+        return workbenchOwnership(this.port, { ...this.ownership(), proc: async (pid) => {
+          const row = inTime() ? await read(pid) : undefined;
+          return inTime() ? row : undefined;
+        } });
+      },
+    };
+  }
+
+  private async requireFreePort(): Promise<void> {
+    const lane = await this.laneState();
+    if (!(lane.answer === "none" && lane.noneReason === "no-listener")) {
+      if (this.config?.profile !== undefined) throw refusal("The lane's NET API port could not be verified free. Check the lane in stdio before trying again.");
+      throw refusal(`Not starting Workbench: this lane's Workbench is ${answerText(lane)}.`);
+    }
+  }
+
+  private async startDecision(): Promise<{ exe: string; id: string; image?: string; cwd: string; runs: WorkbenchRun[] }> {
+    const own = this.ownExe();
+    if (own.why !== undefined) {
+      throw refusal(
+        `Not starting Workbench: this lane's Workbench exe cannot be told: ${own.why}. Nothing was written or started.` +
+          (this.config!.workbenchLaneExe || (this.config!.lane ?? "W1") !== "W1"
+            ? ""
+            : ` Install Arma Reforger Tools from Steam, or set ENFUSION_WORKBENCH_PATH (searched for ${STOCK_WORKBENCH_EXE}).`)
+      );
+    }
+    const cwd = this.findGameDir();
+    if (!cwd) throw refusal("Not starting Workbench: the Arma Reforger game folder was not found (set ENFUSION_GAME_PATH). Nothing was written or started.");
+    const lane = await this.laneState();
+    if (lane.answer !== "owned" && !(lane.answer === "none" && lane.noneReason === "no-listener")) {
+      if (this.config?.profile !== undefined) throw refusal("The lane's NET API port could not be verified free. Check the lane in stdio before trying again.");
+      if (lane.answer === "none" || !(await leftoverHoldsPort(this.preflightInput()))) {
+        throw refusal(`Not starting Workbench: this lane's Workbench is ${answerText(lane)}. Nothing was written or started.`);
+      }
+    }
+    const runs = await this.readRuns();
+    const mine = runs.filter((r) => r.own !== false);
+    if (mine.length) {
+      if (this.config?.profile !== undefined) throw refusal("A Workbench may already be running on this lane. Check the lane in stdio before trying again.");
+      const pids = mine.map((r) => r.pid);
+      const unknown = mine.filter((r) => r.own === undefined).map((r) => r.pid);
+      const d = await this.dialogReport(pids);
+      throw new WorkbenchError(
+        `Workbench is already running (PID ${pids.join(", ")}) but its NET API does not answer. ` +
+          `It may still be loading, showing a dialog, or hung. Not starting another copy; ` +
+          (isLiftedLane(this.config) ? "check the Workbench window and close it there if needed." : "check the Workbench window (wb_close closes it only if wb_launch started it and its ownership record matches).") +
+          (unknown.length ? ` The image of PID ${unknown.join(", ")} could not be read, so it counts as possibly this lane's.` : "") +
+          (d.text ? `\n${d.text}` : ""),
+        "LAUNCH_FAILED",
+        d.dialogs
+      );
+    }
+    return { exe: own.exe, id: own.id, image: own.image, cwd, runs };
+  }
+
+  private addonRefusal(runs: WorkbenchRun[], gproj: string | null, writes: boolean): string | undefined {
+    const no = (why: string) => `Not starting Workbench: ${why}. Nothing was copied into any addon by this check.`;
+    if (!gproj && runs.length) {
+      return no(`no project was found, and the standalone handler addon is not used while another Workbench runs (PID ${runs.map((r) => r.pid).join(", ")}); pass gprojPath`);
+    }
+    const dir = gproj ? dirname(gproj) : this.config?.projectPath ? join(this.config.projectPath, HANDLER_FOLDER) : undefined;
+    const open = dir ? addonConflict(runs, dir) : undefined;
+    if (open) return no(this.config?.profile !== undefined ? "another Workbench has the project open or could not be checked; check it in stdio" : open);
+    if (!writes) return this.handlerRefusal(gproj);
+    if (!dir) return undefined;
+    this.refuseForbidden(dir, "; wb_launch would copy handler scripts into it. Pass the .gproj of an addon of your own.", true);
+    const unsafe = unsafeDestination(dir) ?? sharedExclude(runs, dir);
+    if (unsafe) return no(unsafe);
+    let exclude: string | undefined;
+    try {
+      exclude = runs.length && existsSync(dir) ? excludeNeeded(dir)?.place?.exclude : undefined;
+    } catch {
+    }
+    const loaded = runs.length ? this.loadedRefusal(runs, dir, exclude) : undefined;
+    return loaded ? no(loaded) : undefined;
+  }
+
+  private loadedRefusal(runs: WorkbenchRun[], dir: string, exclude?: string): string | undefined {
+    const why = loadedConflict(
+      { projectPath: this.config?.projectPath ?? "" },
+      runs,
+      [dir, join(dir, "Scripts", "WorkbenchGame", HANDLER_FOLDER), ...(exclude ? [exclude] : [])]
+    );
+    return why?.replace(/\.$/, "");
+  }
+
+  private handlerRefusal(gproj: string | null): string | undefined {
+    if (this.config?.profile === undefined && !isLiftedLane(this.config)) return undefined;
+    let found = "no project was found";
+    if (gproj) {
+      const f = this.handlerFiles(dirname(gproj));
+      const off = [...f.missing, ...f.stale];
+      if (f.current.length && !off.length) return undefined;
+      found = `${off.length ? `${off.length} handler file(s) are missing or differ (${off.slice(0, 3).join(", ")}${off.length > 3 ? ", ..." : ""})` : "the bundled handler scripts were not found"} in ${f.handlerDir}`;
+    }
+    return (
+      `Not starting Workbench: on this lane wb_launch writes nothing, and ${found}. Install or update the handlers with wb_handlers install ` +
+      `from a ${this.config?.profile !== undefined ? "stdio " : ""}W1 session while no other Workbench has that addon open, then call wb_launch again. Nothing was written or started.`
+    );
+  }
+
+  private async stagger(acquired: number, runs: WorkbenchRun[]): Promise<string> {
+    const unread = runs.filter((r) => !Number.isFinite(r.created)).map((r) => r.pid);
+    if (unread.length) throw refusal(`Not starting Workbench: the start time of Workbench PID ${unread.join(", ")} could not be read.`);
+    const clock = this.launchClock;
+    const newest = [...runs].sort((a, b) => b.created - a.created)[0];
+    const fixed = acquired + START_GAP_MS;
+    const seen = newest ? clock.mono() + Math.min(newest.created + START_GAP_MS - clock.now(), MAX_START_WAIT_MS) : fixed;
+    const until = Math.max(fixed, seen);
+    while (clock.mono() < until) await clock.sleep(Math.ceil(until - clock.mono()));
+    const why = seen > fixed ? `, because Workbench PID ${newest.pid} had started less than ${START_GAP_MS / 1000} s earlier` : "";
+    return `Waited ${((until - acquired) / 1000).toFixed(1)} s with the start lock before starting Workbench${why}.`;
+  }
+
+  private async launchWorkbench(gprojPath?: string, unattended = false, worldPath?: string, addonsDirs?: string[], waitSeconds?: number, booking?: LaunchGrant): Promise<LaunchResult> {
+    let watch: PopupWatch | undefined;
+    let guard: ReturnType<typeof untilPopup> | undefined;
+    try {
+      const result = await this.launchWorkbenchInner(gprojPath, unattended, worldPath, addonsDirs, waitSeconds, booking, (run) => {
+        this.handlerGate = undefined;
+        this.forgetPending();
+        const folder = () => this.runFolder(run, false, true);
+        const shared = this.config && !this.config.laneLogs ? sharedLaunchLog(laneWorkbenchLogs(this.config), run.created, run.args) : undefined;
+        guard ??= untilPopup(this.config ?? {}, (p) => p.pid === run.pid && p.created === run.created);
+        return watch ??= Object.assign(watchLaunch(run, {
+          headless: run.headless, workbench: true, desktop: run.desktop,
+          log: shared ?? (() => {
+            const dir = folder();
+            return dir && pinLog(dir, "console", () => folder() === dir);
+          }),
+        }), { popup: guard.popup });
+      });
+      await watch?.finish();
+      const warning = watch?.warning();
+      return warning ? { ...result, note: [result.note, warning].filter(Boolean).join("\n") } : result;
+    } catch (e) {
+      try { await watch?.finish(); } catch (failure) { e = failure; }
+      if (e instanceof LaunchWatchdogError) throw new WorkbenchError(e.message, "LAUNCH_FAILED");
+      if (e instanceof WorkbenchError && watch?.warning()) e.message += `\n${watch.warning()}`;
+      throw e;
+    } finally {
+      guard?.stop();
+      watch?.stop();
+    }
+  }
+
+  private async launchWorkbenchInner(gprojPath: string | undefined, unattended: boolean, worldPath: string | undefined, addonsDirs: string[] | undefined, waitSeconds: number | undefined, booking: LaunchGrant | undefined,
+    startWatch: (run: { pid: number; created: number; exe: string; args: string[]; desktop?: string; headless: boolean }) => PopupWatch): Promise<LaunchResult> {
+    const desktop = process.env.ENFUSION_WORKBENCH_DESKTOP?.trim() || "normal";
+    if (desktop !== "normal" && desktop !== "hidden") throw new WorkbenchError("Set ENFUSION_WORKBENCH_DESKTOP to normal or hidden.", "LAUNCH_FAILED");
+    const profile = this.config?.profile !== undefined;
+    if (profile) {
+      const lane = await this.laneState();
+      if (lane.answer !== "none" || lane.noneReason !== "no-listener") {
+        const cannotShare = () => refusal("This lane does not have a verified answering Workbench for this profile and exact project. Use its owning session or close it by hand before launching.");
+        if (lane.answer !== "owned") throw cannotShare();
+        const file = pidInstanceFile(WORKBENCH_INSTANCES, lane.pid);
+        const record = readInstance(file);
+        const project = profileProjectOfCmd(lane.cmd);
+        if (record?.profile !== this.config!.profile || record?.created !== lane.created ||
+            record?.pid !== lane.pid || record?.port !== this.port || record?.gproj !== resolve(gprojPath!) ||
+            !project || resolve(project) !== resolve(gprojPath!) || this.profileRefusal(project)) throw cannotShare();
+        const stale = this.handlerRefusal(project);
+        if (stale) throw refusal(stale);
+        await this.pingRun(lane).catch(() => { throw cannotShare(); });
+        const after = await this.laneState();
+        if (after.answer !== "owned" || after.pid !== lane.pid || after.created !== lane.created ||
+            after.cmd !== lane.cmd || this.profileRefusal(project) || !isDeepStrictEqual(record, readInstance(file))) throw cannotShare();
+        return { outcome: "already-running", line: `PID ${lane.pid}, creation time ${lane.created}. No ownership was granted and no launch record was written.`,
+          note: addonsDirs?.length ? ADDONS_DIRS_NOT_APPLIED("Workbench is already running") : undefined };
+      }
+    }
+    const answers = async () => {
+      if (!isLiftedLane(this.config)) return this.ping();
+      const lane = await this.laneState();
+      return lane.answer === "owned" && this.pingRun(lane).then(() => true, () => false);
+    };
+    if (!profile && await answers()) {
       const who = await this.answeringWorkbench(gprojPath);
       if (who.refuse) throw new WorkbenchError(who.refuse, "LAUNCH_FAILED");
       logger.info(`Workbench is already running. ${who.line}`);
-      return addonsDirs?.length ? ADDONS_DIRS_NOT_APPLIED("Workbench is already running") : undefined;
-    }
-    // A running Workbench whose NET API does not answer is loading, showing a dialog or hung.
-    // Starting another copy would not help and piles up instances.
-    const running = findPids(WORKBENCH_EXE);
-    if (running.length) {
-      const r = await this.dialogReport(running);
-      throw new WorkbenchError(
-        `Workbench is already running (PID ${running.join(", ")}) but its NET API does not answer. ` +
-          `It may still be loading, showing a dialog, or hung. Not starting another copy; ` +
-          `check the Workbench window (wb_close closes it only if this MCP session started it).` +
-          (r.text ? `\n${r.text}` : ""),
-        "LAUNCH_FAILED",
-        r.dialogs
-      );
+      return { outcome: "already-running", line: who.line, note: addonsDirs?.length ? ADDONS_DIRS_NOT_APPLIED("Workbench is already running") : undefined };
     }
 
-    // 2. Resolve the target .gproj and inject handler scripts into that mod.
-    //    Handler scripts must compile as part of the opened project: Workbench
-    //    only compiles the active project and its declared dependencies, NOT every
-    //    addon folder in the project directory.  A standalone sibling addon will
-    //    never be compiled unless the user's project explicitly depends on it.
+    gprojPath = gprojPath ? resolve(gprojPath) : undefined;
+
+    const first = await this.startDecision();
+
     if (gprojPath && !existsSync(gprojPath)) {
       throw new WorkbenchError(`Not found: ${gprojPath}. Pass the path of an addon's .gproj file.`, "LAUNCH_FAILED");
     }
-    // A protected addon is opened only when it already holds the handlers: nothing is ever written into it.
     const isProtected = !!gprojPath && isProtectedAddon(this.config!, gprojPath);
-    if (isProtected && !existsSync(join(dirname(gprojPath!), "Scripts", "WorkbenchGame", HANDLER_FOLDER, "EMCP_WB_Ping.c"))) {
+    if (isProtected && !profile && !isLiftedLane(this.config) && !existsSync(join(dirname(gprojPath!), "Scripts", "WorkbenchGame", HANDLER_FOLDER, "EMCP_WB_Ping.c"))) {
       throw new WorkbenchError(
         `Refused: ${gprojPath} is a protected addon (ENFUSION_PROTECTED_ADDONS) without the MCP handler scripts, and wb_launch never writes into it. ` +
           `Copy the handlers into its Scripts/WorkbenchGame/EnfusionMCP/ by hand with the owner's OK, or pass a test addon's .gproj.`,
         "LAUNCH_FAILED"
       );
     }
-    let resolvedGproj = gprojPath || this.findFallbackGproj();
-    // Before any handler copy: a second copy of the addon or a dependency in -addonsDir makes Workbench load both.
+    const found = gprojPath || this.findFallbackGproj();
+    let resolvedGproj = found ? resolve(found) : null;
     const addonsDir = addonsDirs?.length ? addonsDirs.join(",") : this.config?.addonsDir;
+    const effects: string[] = [];
+    const invalidLogs = "Not starting Workbench: this lane's separate log folder could not be validated. Check it from a stdio session.";
+    const checkLogs = (beforePreflight = false) => {
+      if (!this.config?.laneLogs) return;
+      const failed = (e: unknown): never => {
+        if (!profile) throw refusal(`Not starting Workbench: ${reason(e)}${beforePreflight ? ". Nothing was written or started." : ""}`);
+        logger.debug(`Could not validate lane logs: ${reason(e)}`);
+        throw refusal(`${invalidLogs}${beforePreflight && !effects.length ? " Nothing was written or started." : ""}`);
+      };
+      const extra = [...(resolvedGproj ? [dirname(resolvedGproj)] : []), ...(addonsDir ?? "").split(",")];
+      try {
+        if (profile) return this.laneLogsProbe(this.config, extra, { profile: true }).catch(failed);
+        this.laneLogsProbe(this.config, extra);
+      } catch (e) { failed(e); }
+    };
+    if (profile) await checkLogs(true); else checkLogs(true);
     const dup = resolvedGproj ? duplicateAddonError([resolvedGproj], (addonsDir ?? "").split(","), { via: "addonsDirs" }) : null;
     if (dup) throw new WorkbenchError(dup, "LAUNCH_FAILED");
-    // Built before any handler copy, so a bad worldPath is refused with nothing written.
     let args = buildLaunchArgs({ gproj: resolvedGproj, addonsDir, unattended, worldPath });
-    // Also before any handler copy or crash sweep. Written as !(x >= limit) so an unreadable value refuses too.
+    if (args.some((arg) => /^-emcpRun(?:=|$)/i.test(arg))) throw refusal("Not starting Workbench: -emcpRun is reserved for wb_launch.");
     const freeGb = this.freeMemory() / 2 ** 30;
     if (!(freeGb >= MIN_FREE_GB)) {
       throw new WorkbenchError(
@@ -1034,174 +2395,401 @@ export class WorkbenchClient {
         "LAUNCH_FAILED"
       );
     }
-    const lowMemory = freeGb < WARN_FREE_GB
-      ? `**Warning:** ${freeGb.toFixed(1)} GB of memory free; a GUI Workbench used up to about 9 GB on the PC this was measured on. It may run slowly, hang or crash.`
-      : undefined;
-    let gitNote: string | undefined;
-    if (resolvedGproj && !isProtected) {
-      gitNote = this.installHandlerScripts(dirname(resolvedGproj));
-      // Remove any leftover standalone addon to prevent duplicate class errors.
-      // If a previous session created {projectPath}/EnfusionMCP/ it would be
-      // picked up as a sibling addon and cause compile-time class name conflicts.
-      this.cleanupStandaloneAddon();
-    } else if (!resolvedGproj) {
-      // No project found: fall back to standalone addon as last resort and open it
-      // directly so its handlers at least compile (user's project won't be open).
-      gitNote = this.installHandlerScripts();
-      const fallbackBase = this.config?.projectPath;
-      if (fallbackBase) {
-        const standaloneGproj = join(fallbackBase, HANDLER_FOLDER, `${HANDLER_FOLDER}.gproj`);
-        if (existsSync(standaloneGproj)) {
-          resolvedGproj = standaloneGproj;
-          args = buildLaunchArgs({ gproj: resolvedGproj, addonsDir, unattended });
-        }
-      }
-    }
-
-    // 3. Find executable
-    const exePath = findWorkbenchExe(this.config!.workbenchPath);
-    if (!exePath) {
-      const wbPath = this.config?.workbenchPath ?? "(not configured)";
+    if (checkable(this.preflightProbe, this.host) && (await this.steamRunning().catch(() => true)) === false) {
       throw new WorkbenchError(
-        `Cannot find ${WORKBENCH_EXE}. Install Arma Reforger Tools from Steam, ` +
-          `or set ENFUSION_WORKBENCH_PATH. Searched:\n` +
-          `  - ${join(wbPath, WORKBENCH_SUBDIR, WORKBENCH_EXE)}\n` +
-          `  - ${join(wbPath, WORKBENCH_EXE)}`,
+        "Refused: Steam is not running in this Windows session. Without it Workbench stops at the dialog \"Could not initialize Steam platform.\" and never opens its NET API. " +
+          "Nothing was written or started.",
         "LAUNCH_FAILED"
       );
     }
+    const lowMemory = freeGb < WARN_FREE_GB
+      ? `**Warning:** ${freeGb.toFixed(1)} GB of memory free; a GUI Workbench used up to about 9 GB on the PC this was measured on. It may run slowly, hang or crash.`
+      : undefined;
+    const lifted = isLiftedLane(this.config);
+    const writes = !isProtected && !profile && !lifted;
+    const beside = this.addonRefusal(first.runs, resolvedGproj, writes);
+    if (beside) throw refusal(beside);
 
-    // 4. Spawn with -gproj to skip the launcher
-    // Use the game install directory as CWD so Workbench finds base game addons
-    // (data/ArmaReforger.gproj with GUID 58D0FB3206B6F859) via ./addons resolution.
-    const cwd = this.findGameDir() || dirname(exePath);
-
-    // Last step before the start, so a refused launch saves nothing: the start prunes older log folders (B-044).
-    const swept = sweepForStart(this.config!);
-    const failed = (msg: string) => (swept ? `${msg}\n\n${swept}` : msg); // a start that fails still saved the folders: say so
-
-    logger.info(`Launching Workbench: ${exePath}${args.length ? ` ${args.join(" ")}` : ""} (cwd: ${cwd})`);
-    const launchedAt = Date.now();
-    const proc = spawn(exePath, args, {
-      detached: true,
-      stdio: "ignore",
-      cwd,
-      env: workbenchEnv(),
-    });
-    // Without a listener a failed start is an uncaught 'error' that ends the MCP; the NET API wait below reports it.
-    proc.on("error", (e) => logger.warn(`Workbench did not start: ${e.message}`));
-    proc.unref();
-    // wb_close acts only on Workbench processes recorded here.
-    if (proc.pid) {
-      try {
-        writeInstance(pidInstanceFile(WORKBENCH_INSTANCES, proc.pid), {
-          kind: "workbench", name: resolvedGproj ?? "workbench", pid: proc.pid,
-          ownerPid: OWNER.pid, ownerStartedAt: OWNER.startedAt, startedAt: launchedAt, exe: exePath,
-        });
-      } catch (e) {
-        logger.warn(`Could not record Workbench PID ${proc.pid}; wb_close will not close it: ${e}`);
-      }
-      try {
-        startWatcher({
-          pid: proc.pid, startTime: launchedAt, owned: true, ...watcherBase(this.config!), host: this.host, port: this.port,
-        });
-      } catch (e) {
-        logger.warn(`Could not start the watchdog for Workbench PID ${proc.pid}: ${e}`);
-      }
+    let lock: StartHolder | "busy";
+    try {
+      lock = await this.startLock();
+    } catch (e) {
+      throw refusal(`Not starting Workbench: the start lock could not be taken (${reason(e)}). Nothing was written or started.`);
+    }
+    if (lock === "busy") {
+      throw refusal("Not starting Workbench: another wb_launch is starting a Workbench. Nothing was written or started. Call wb_launch again once it is up.");
     }
 
-    // 5. Wait for NET API: track the last error type so the timeout message is actionable
-    const timeoutMs = worldPath ? WORLD_LAUNCH_TIMEOUT_MS : LAUNCH_TIMEOUT_MS;
-    const deadline = Date.now() + timeoutMs;
-    let lastErrorCode: WorkbenchError["code"] | undefined;
-    let lastDialogCheck = 0;
-    let lastDialogs = new Set<number>();
-    while (Date.now() < deadline) {
+    let standalone: string | undefined;
+    let preNotes: string[] = [];
+    let gitNote: string | undefined;
+    let swept: string | undefined;
+    let waited: string;
+    let report: SpawnReport;
+    let watch: PopupWatch | undefined;
+    const guarded = <T>(wait: Promise<T>) => watch ? watch.race(wait) : wait;
+    let selected: ProcessIdentity | undefined;
+    let launchedAt: number;
+    let logsDir: string | undefined;
+    let exe = first.exe;
+    let recorded = false;
+    let expectedRecord: Instance | undefined;
+    const recordStillMatches = (pid: number) => {
+      const launch = readLaunchRecord(pidInstanceFile(WORKBENCH_INSTANCES, pid), pid);
+      return launch.kind === "record" && isDeepStrictEqual(expectedRecord, launch.record);
+    };
+    let notOwned: string | undefined;
+    let outside: string | undefined;
+    let noWatch: string | undefined;
+    let evidence: EvidenceHold | undefined;
+    try {
+      const acquired = this.launchClock.mono();
+      waited = await this.stagger(acquired, await this.readRuns());
+
+      const again = await this.startDecision();
+      const besideNow = this.addonRefusal(again.runs, resolvedGproj, writes);
+      if (besideNow) throw refusal(besideNow);
+      if (profile) await checkLogs(true); else checkLogs(true);
+
+      let cwd = again.cwd;
+      exe = again.exe;
       try {
-        await this.rawCall("EMCP_WB_Ping", {}, { timeout: 3000 });
-        this._state.connected = true;
-        this._state.lastUpdated = Date.now();
-        logger.info("Workbench NET API is responding.");
-        return [gitNote, swept, lowMemory].filter(Boolean).join("\n\n") || undefined;
-      } catch (err) {
-        if (err instanceof WorkbenchError) {
-          lastErrorCode = err.code;
-          logger.debug(`Workbench poll (${err.code}): ${err.message}`);
+        const pre = await preflight(this.preflightInput());
+        preNotes = pre.notes;
+        effects.push(...(pre.effects ?? []));
+        if (pre.refuse) throw Object.assign(new WorkbenchError(pre.refuse, "LAUNCH_FAILED"), { verbatim: true });
+
+        await this.requireFreePort();
+        const others = await this.readRuns().catch((e: unknown) => {
+          if (!profile || !effects.length) throw e;
+          throw refusal("Not starting Workbench: the Workbench process list could not be rechecked. Check the lane from a stdio session.");
+        });
+        if (profile) await checkLogs(); else checkLogs();
+        const besideWrite = this.addonRefusal(others, resolvedGproj, writes);
+        if (besideWrite) throw refusal(profile && effects.length
+          ? "Not starting Workbench: the addon could not be rechecked. Check it from a stdio session."
+          : besideWrite);
+        if (profile) {
+          try { this.refuseForbidden(dirname(resolvedGproj!), "; wb_launch does not open it."); }
+          catch (e) {
+            if (!effects.length) throw e;
+            throw refusal("Not starting Workbench: the addon could not be rechecked. Check it from a stdio session.");
+          }
+        } else if (lifted) {
+        } else if (resolvedGproj && !isProtected) {
+          standalone = this.standaloneNote(dirname(resolvedGproj));
+          gitNote = await this.installHandlerScripts(dirname(resolvedGproj), effects);
+        } else if (!resolvedGproj) {
+          gitNote = await this.installHandlerScripts(undefined, effects);
+          const fallbackBase = this.config?.projectPath;
+          if (fallbackBase) {
+            const standaloneGproj = join(fallbackBase, HANDLER_FOLDER, `${HANDLER_FOLDER}.gproj`);
+            if (existsSync(standaloneGproj)) {
+              resolvedGproj = standaloneGproj;
+              args = buildLaunchArgs({ gproj: resolvedGproj, addonsDir, unattended });
+            }
+          }
         }
-      }
-      // The spawned PID is the Workbench itself (workbenchEnv() sets the Steam app id, so Steam does not relaunch it under another PID).
-      if (proc.pid && !isAlive(proc.pid)) {
-        throw new WorkbenchError(
-          failed(
-            `Workbench (PID ${proc.pid}) exited ${Math.round((Date.now() - launchedAt) / 1000)}s after launch, before its NET API answered. ` +
-            `Check its log folder (${join(workbenchProfileDir(this.config!), "logs")}) and, if it crashed, CrashReporter.`
+        if (!lifted && !profile) {
+          swept = await sweepForStart(this.config!);
+          effects.push("the crash log sweep ran");
+        }
+
+        evidence = await this.launchEvidence(exe);
+
+        for (let round = 0; ; round++) {
+          const now = await this.startDecision().catch((e: unknown) => {
+            if (!profile || !effects.length) throw e;
+            if (reason(e) === "The lane's NET API port could not be verified free. Check the lane in stdio before trying again.") throw e;
+            throw refusal("Not starting Workbench: this lane's readiness could not be rechecked. Check it from a stdio session.");
+          });
+          if (now.exe !== exe || now.id !== first.id) throw refusal("Not starting Workbench: this lane's Workbench exe changed during the launch.");
+          cwd = now.cwd;
+          await this.requireFreePort();
+          if (!lock.alive()) throw refusal("Not starting Workbench: the start lock was lost during the launch.");
+          if (!now.runs.some((r) => !(r.created + START_GAP_MS <= this.launchClock.now()))) break;
+          if (round >= 3) throw refusal("Not starting Workbench: other Workbench starts keep landing. Call wb_launch again.");
+          waited = await this.stagger(acquired, now.runs);
+        }
+        const staleNow = this.handlerRefusal(resolvedGproj);
+        if (staleNow) throw refusal(profile && effects.length ? "Not starting Workbench: the addon's MCP handlers could not be rechecked. Check them from a stdio session." : staleNow);
+        if (profile) await checkLogs(); else checkLogs();
+        launchedAt = Date.now();
+        if (this.config?.laneLogs) {
+          logsDir = join(this.config.laneLogs.root, `logs_${stamp(launchedAt)}`);
+          if (profile) {
+            let collision: boolean;
+            try { collision = !!lstatSync(logsDir, { throwIfNoEntry: false }); }
+            catch (e) {
+              logger.debug(`Could not check the lane log folder: ${reason(e)}`);
+              throw refusal(invalidLogs);
+            }
+            if (collision) throw refusal("Not starting Workbench: a log folder for this second already exists; launch again.");
+          } else {
+            try {
+              lstatSync(logsDir);
+              throw refusal(`${logsDir}: a log folder for this second already exists; launch again`);
+            } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+          }
+          args = buildLaunchArgs({ gproj: resolvedGproj, addonsDir, unattended, worldPath, logsDir });
+        }
+      } catch (e) {
+        if ((e as { verbatim?: boolean }).verbatim && !effects.length) throw e;
+        const done = effects.length ? effects.join("; ") : "nothing";
+        throw Object.assign(
+          new WorkbenchError(
+            [reason(e), `Done before this refusal: ${done}. No Workbench was started.`, standalone].filter(Boolean).join("\n\n"),
+            "LAUNCH_FAILED",
+            (e as WorkbenchError).dialogs
           ),
-          "LAUNCH_FAILED"
+          { verbatim: (e as { verbatim?: boolean }).verbatim }
         );
       }
-      // A modal while the world loads never closes by itself; stop waiting out the full timeout once one is open.
-      // It must stay open across two checks, and a leak assert never counts: the watchdog clicks Ignore on that one.
-      if (proc.pid && Date.now() - launchedAt >= DIALOG_CHECK_AFTER_MS && Date.now() - lastDialogCheck >= DIALOG_CHECK_EVERY_MS) {
-        lastDialogCheck = Date.now();
-        const r = await this.dialogReport([proc.pid]);
-        const open = (r.dialogs ?? []).flatMap((p) => ("dialogs" in p ? p.dialogs : [])).filter((w) => dialogKind(w) !== "leak_assert");
-        const persisted = open.some((w) => lastDialogs.has(w.hwnd));
-        lastDialogs = new Set(open.map((w) => w.hwnd));
-        if (persisted) {
-          throw new WorkbenchError(
+
+      const moved = profile && this.profileRefusal(resolvedGproj ?? undefined);
+      if (moved) throw refusal(effects.length
+        ? `Not starting Workbench: the project no longer passes this profile's launch checks.\n\nDone before this refusal: ${effects.join("; ")}. No Workbench was started.`
+        : moved);
+      logger.info(`Launching Workbench: ${exe}${args.length ? ` ${args.join(" ")}` : ""} (cwd: ${cwd})`);
+      const runNonce = lifted ? randomBytes(16).toString("hex") : undefined;
+      if (runNonce) args.push("-emcpRun", runNonce);
+      this.lastRecorded = undefined;
+      const headless = args.some(a => /^-(?:wbSilent|exitAfterInit|validate|buildData|packAddon)(?:=|$)/i.test(a));
+      report = await lock.spawn({ exe, id: first.id, args, cwd, ...(desktop === "hidden" && { hidden: true as const }) }, (run) => {
+        watch = startWatch({ ...run, exe: first.image ?? exe, args, headless });
+        return watch.failed;
+      });
+      if (report.kind === "desktop-error") {
+        if (!watch && validCreation(report.created)) watch = startWatch({ pid: report.pid, created: report.created, exe: first.image ?? exe, args, headless });
+        const ended = await watch?.desktopError();
+        throw new WorkbenchError([`Workbench ${ended ? "started, then ended" : "started; cleanup unresolved"}: could not verify its private desktop (PID ${report.pid}, creation time ${report.created ?? "unknown"}).`, ...(profile ? preNotes : [])].join("\n\n"), "LAUNCH_FAILED");
+      }
+      if (report.kind === "spawned") {
+        const { pid } = report;
+        const image = report.image ?? first.image ?? first.exe;
+        const created = createdOf({ pid, ppid: 0, cmd: "", created: report.created ?? NaN }, pid);
+        const verified = validCreation(created) && created >= launchedAt - 1000;
+        if (verified && !watch) watch = startWatch({ pid, created, exe: image, args, desktop: report.desktop, headless });
+        if (verified && fullImage(image)) selected = { pid, created, exe: image };
+        if (verified) {
+          try {
+            const proof = await evidence?.confirm(pid, created);
+            const ownerCreated = ownCreated();
+            const record: Instance = {
+              kind: "workbench", name: resolvedGproj ?? "workbench", pid,
+              ownerPid: OWNER.pid, ownerStartedAt: OWNER.startedAt, startedAt: launchedAt, exe: image,
+              port: this.port, gproj: resolvedGproj ?? undefined, created, ownerCreated, profile: this.config?.profile, lane: this.config?.lane,
+              ...(runNonce && { runNonce }),
+              ...proof,
+              ...(logsDir && { logsDir }),
+              ...(profile && (booking ?? { grantHash: "none" })),
+              ...(desktop === "normal" ? { desktop: "Default" } : report.desktop && { desktop: report.desktop }),
+            };
+            const file = pidInstanceFile(WORKBENCH_INSTANCES, pid);
+            await writeInstance(file, record);
+            recorded = ownerCreated !== undefined;
+            if (profile || lifted) {
+              expectedRecord = JSON.parse(JSON.stringify(record)) as Instance;
+              recorded = recorded && recordStillMatches(pid);
+            }
+            if (recorded) this.lastRecorded = { pid, created };
+          } catch (e) {
+            logger.warn(`Could not record Workbench PID ${pid}: ${e}`);
+          }
+        }
+        if (!recorded) {
+          notOwned =
+            `Ownership of Workbench PID ${pid} could not be recorded${report.created === undefined ? " (its creation time could not be read)" : ""}, ` +
+            "so wb_close and the other tools that act on a Workbench will refuse it.";
+          logger.warn(notOwned);
+        }
+        await watch?.check();
+        if (laneActingRefusal(this.config)) {
+          noWatch = "No watcher is started on this lane.";
+        } else if (!profile && !verified) {
+          noWatch = `No watcher is started: the creation time of Workbench PID ${pid} could not be verified.`;
+        } else if (!profile && !selected) {
+          noWatch = `No watcher is started: the full image of Workbench PID ${pid} could not be verified.`;
+        } else if (!profile && selected) {
+          try {
+            await startWatcher({ pid: selected.pid, startTime: selected.created, exe: selected.exe, owned: recorded, ...watcherBase(this.config!), host: this.host, port: this.port });
+          } catch (e) {
+            logger.warn(`Could not start the watchdog for Workbench PID ${pid}: ${e}`);
+          }
+        }
+        const runs = () => this.runs().catch((): WorkbenchRun[] => []);
+        const near = profile ? [] : (await (watch ? watch.race(runs()) : runs())).filter(
+          (r) => r.pid !== pid && Math.abs(r.created - (report as { created?: number }).created!) < START_GAP_MS
+        );
+        if (near.length) {
+          outside = `**Warning:** Workbench PID ${near.map((r) => r.pid).join(", ")} was created within ${START_GAP_MS / 1000} s of this one, by a start outside the start lock; the two may share a log folder.`;
+        }
+      }
+    } finally {
+      evidence?.close();
+      lock.close();
+    }
+
+    const notes = [waited, gitNote, swept, standalone, lowMemory, noWatch, outside];
+    if (report.kind === "failed") {
+      throw refusal([`Workbench did not start: ${report.why}.`, `Done before this: ${effects.join("; ") || "nothing"}.`, gitNote, standalone, ...preNotes].filter(Boolean).join("\n\n"));
+    }
+    if (report.kind === "unknown") {
+      return {
+        outcome: "spawn-unknown",
+        note: [
+          "The start lock holder took the start request and ended without saying what it did, so a Workbench may have started. Nothing was recorded and it is not retried. " +
+            (profile ? "Check what is running from a stdio session before calling wb_launch again."
+              : "Check the process list (or wb_diagnose) before calling wb_launch again."),
+          ...notes, ...preNotes,
+        ].filter(Boolean).join("\n\n"),
+      };
+    }
+
+    const pid = report.pid;
+    const spawned = recorded ? report.created : undefined;
+    const profilePid = `PID ${pid}${report.created === undefined ? "" : `, creation time ${report.created}`}`;
+    const profileOutcome = (line: string) => [line, ...preNotes].join("\n\n");
+    const unproven = (why: string): LaunchResult => ({
+      outcome: "identity-unproven", note: profileOutcome(`${profilePid}. ${why} The run is not reported as owned. Nothing was closed.`),
+    });
+    if (profile && (spawned === undefined || !selected)) return unproven("The process creation time, image or launch record could not be verified.");
+    const failed = (msg: string, last?: string) => [msg, ...notes, notOwned, ...preNotes, last].filter(Boolean).join("\n\n");
+    const observe = async () => {
+      const row = await this.launchIdentity(pid);
+      return selected ? processVerdict(selected, row) : row.state === "absent" ? "absent" : "unknown";
+    };
+    let observed: Awaited<ReturnType<typeof observe>> = "unknown";
+
+    const timeoutMs = waitSeconds ? waitSeconds * 1000 : worldPath ? WORLD_LAUNCH_TIMEOUT_MS : LAUNCH_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    let lastErrorCode: WorkbenchError["code"] | undefined;
+    let seenListening = false;
+    let heldAs: string | undefined;
+    let unread: string | undefined;
+    let recordUnreadable = false;
+    let stoppedEarly = false;
+    while (Date.now() < deadline) {
+      stoppedEarly = !!watch?.popup() || Date.now() - (watch?.scriptsFailedAt() ?? Infinity) > SCRIPTS_FAILED_WAIT_MS;
+      if (stoppedEarly) break;
+      observed = await guarded(observe());
+      if (observed === "absent" || observed === "replaced") break;
+      if (spawned !== undefined && selected) {
+        const launch = readLaunchRecord(pidInstanceFile(WORKBENCH_INSTANCES, pid), pid);
+        recordUnreadable = launch.kind === "unreadable";
+        if (recordUnreadable) {
+          await sleep(LAUNCH_POLL_INTERVAL_MS);
+          continue;
+        }
+        if (profile) {
+          if (launch.kind !== "record" || !isDeepStrictEqual(expectedRecord, launch.record)) {
+            return unproven("The launch record no longer matches the spawned run.");
+          }
+        } else if (launch.kind !== "record") {
+          throw notReady(failed(`The launch record for Workbench PID ${pid} is ${launch.kind}. It was not reported ready and nothing was closed.`));
+        } else if (launch.record.created !== spawned || !sameProcessImage(launch.record.exe, selected.exe) || launch.record.ownerPid !== OWNER.pid ||
+            launch.record.ownerCreated !== ownCreated() || launch.record.port !== this.port || launch.record.profile !== this.config?.profile || launch.record.lane !== this.lane) {
+          throw notReady(failed(`The launch record does not match Workbench PID ${pid}. It was not reported ready and nothing was closed.`));
+        }
+      }
+      const holder: LaneProcess | undefined = await guarded(this.laneState().then(
+        (r) => ((unread = undefined), r),
+        (e) => ((unread = reason(e)), undefined)
+      ));
+      seenListening ||= holder?.answer === "owned" || holder?.answer === "foreign" || (holder?.answer === "ambiguous" && !!holder.pids);
+      if (spawned !== undefined && selected && holder?.answer === "owned" && holder.pid === pid && holder.created === spawned && sameProcessImage(holder.exe, selected.exe)) {
+        heldAs = undefined;
+        if (observed === "live") try {
+          await guarded(this.pingRun({ pid, created: spawned }));
+          await watch?.finish();
+          if (profile) {
+            if (!lifted && !recordStillMatches(pid)) return unproven("The launch record no longer matches the spawned run.");
+            if (!laneActingRefusal(this.config)) {
+              try {
+                await startWatcher({ pid: selected.pid, startTime: selected.created, exe: selected.exe, owned: true, ...watcherBase(this.config!), host: this.host, port: this.port });
+              } catch (e) {
+                logger.warn(`Could not start the watchdog for Workbench PID ${pid}: ${e}`);
+              }
+            }
+          }
+          if (lifted) {
+            if (!expectedRecord || !recordStillMatches(pid)) return unproven("The launch record no longer matches the spawned run.");
+            this.launchBinding = Object.freeze(expectedRecord);
+            this.replacedBinding = undefined;
+          }
+          this._state.connected = true;
+          this._state.lastUpdated = Date.now();
+          logger.info("Workbench NET API is responding.");
+          return { outcome: "launched", ...(resolvedGproj && { gproj: resolvedGproj }), ...(addonsDirs?.length && { addonsDirs }), ...(profile && { run: { pid, created: spawned } }), ...(isProtected && { protected: true }), note: [...notes, ...preNotes].filter(Boolean).join("\n\n") || undefined };
+        } catch (err) {
+          if (err instanceof LaunchWatchdogError) throw err;
+          if (profile && (err as { notBound?: boolean }).notBound) return unproven("Readiness and ownership of the responding peer were not established.");
+          if ((err as { notBound?: boolean }).notBound) heldAs = reason(err);
+          else if (err instanceof WorkbenchError) lastErrorCode = err.code;
+          logger.debug(`Workbench poll: ${reason(err)}`);
+        }
+      } else if (holder?.answer === "none") {
+        if (holder.noneReason === "no-listener") lastErrorCode = "CONNECTION_REFUSED";
+      } else if (holder) {
+        if (profile) return unproven("Readiness and ownership of the responding peer were not established.");
+        heldAs = answerText(holder);
+        const another = (holder.answer === "owned" || holder.answer === "foreign") && holder.pid !== pid;
+        if (spawned === undefined || another) {
+          throw notReady(
             failed(
-              `Workbench (PID ${proc.pid}) has not connected ${Math.round((Date.now() - launchedAt) / 1000)}s after launch and is showing a dialog. ` +
-                `It is still running; nothing was answered.\n${r.text}`
-            ),
-            "LAUNCH_FAILED",
-            r.dialogs
+              `Port ${this.port} is held, but not by an owned Workbench of this launch (PID ${pid}): this lane's Workbench is ${heldAs}. ` +
+                `It is not reported ready and nothing was closed; PID ${pid} is left running.`
+            )
           );
         }
       }
-      await new Promise((r) => setTimeout(r, LAUNCH_POLL_INTERVAL_MS));
+      await guarded(sleep(LAUNCH_POLL_INTERVAL_MS));
+    }
+    if (observed !== "absent" && observed !== "replaced") observed = await guarded(observe());
+    await watch?.finish();
+    if (profile) {
+      if (!recordStillMatches(pid)) return unproven("The launch record no longer matches the spawned run.");
+      if (observed === "absent" || observed === "replaced") return { outcome: "exited-before-answering", note: profileOutcome(`${profilePid}. The spawned Workbench exited before a bound NET API answer.`) };
+      if (observed !== "live") return unproven("The final process identity could not be verified. Exit is not confirmed.");
+      return { outcome: "not-ready", note: profileOutcome(`${profilePid}. No bound NET API answer was received in time.`) };
     }
 
-    // Build a specific diagnostic based on what was failing at timeout.
-    // CONNECTION_REFUSED = NET API port never opened → NET API likely disabled.
-    // API_ERROR = NET API is up but EMCP_WB_Ping isn't registered → handler scripts
-    //             didn't compile (project has script errors, or wrong mod directory).
-    let hint: string;
-    if (lastErrorCode === "API_ERROR") {
-      hint =
-        `Workbench NET API responded but handler scripts did not load. ` +
-        `Check for script compilation errors in Workbench (Script Editor). ` +
-        `Fix any errors in the project's scripts so the EnfusionMCP handlers can compile, ` +
-        `then try again.`;
-    } else {
-      hint =
-        `NET API port never responded. Ensure NET API is enabled in Workbench: ` +
-        `File > Options > General > Net API (checkbox must be on).`;
+    if (observed === "unknown" || observed === "image-mismatch") {
+      throw notReady(failed(`The final identity of Workbench PID ${pid} could not be confirmed (${observed === "image-mismatch" ? "image mismatch" : "unreadable process evidence"}). Its exit is not confirmed; no close was requested by the launch poll.`));
     }
-    // A modal while the world loads (for example "world data structure is obsolete") blocks every ping.
-    if (worldPath) hint += ` A dialog may be open in Workbench while the world loads; check the Workbench window.`;
-
-    throw new WorkbenchError(
-      failed(`Workbench launched but did not connect within ${timeoutMs / 1000}s.\n\n${hint}`),
-      "LAUNCH_FAILED"
-    );
+    const alive = observed === "live";
+    if (alive && recordUnreadable) {
+      throw notReady(failed(`The launch record for Workbench PID ${pid} could not be read. It was not reported ready and nothing was closed.`));
+    }
+    if (alive && heldAs !== undefined) {
+      throw notReady(failed(`Port ${this.port} was held, but never confirmed as the Workbench this launch started (PID ${pid}): ${heldAs.startsWith("the ping") ? heldAs : `this lane's Workbench is ${heldAs}`}. It was left running.`));
+    }
+    if (alive && unread !== undefined) {
+      throw notReady(failed(`The final status of Workbench PID ${pid} could not be read (${unread}). It was left running.`));
+    }
+    const seconds = Math.round(alive && !stoppedEarly ? timeoutMs / 1000 : (Date.now() - launchedAt) / 1000);
+    const log = this.launchLog(pid, spawned, launchedAt, watch?.logFile());
+    const netApiProblem =
+      alive && !seenListening && checkable(this.preflightProbe, this.host) ? (await checkNetApi(this.config!, this.port, this.preflightProbe)).problem : undefined;
+    const why = classifyNoAnswer({ alive, lastCode: lastErrorCode, seenListening, netApiProblem, lines: log.lines });
+    const held = why.cause === "still loading" && spawned !== undefined ? await this.blockingDialog(false, { pid, created: spawned, owned: true }) : undefined;
+    const said = noAnswerText(why, { pid, seconds, logsRoot: log.logsRoot, netApiProblem, worldPath: !!worldPath, crash: "crash" in log ? log.crash : undefined });
+    const errors = why.error?.module ? parseScriptIssues(log.lines.join("\n"), null).slice(0, 15).map((e) => `- ${e.file}:${e.line}: ${e.message}`) : [];
+    const text = held ? `${said.replace("**No answer: still loading.**", "**No answer: a dialog is open.**")}\n${held.text}` : [said, ...(errors.length ? ["Script errors:", ...errors] : [])].join("\n");
+    if (alive && spawned === undefined) throw notReady(failed(text, log.tail));
+    throw Object.assign(new WorkbenchError(failed(text, log.tail), "LAUNCH_FAILED"), { verbatim: true });
   }
 
-  /**
-   * Find a .gproj to pass via -gproj so Workbench skips the launcher.
-   * Prefers config.defaultMod if set; otherwise picks first addon found. Protected addons are skipped.
-   * Scans for any .gproj in each addon folder (name need not match folder).
-   */
   private findFallbackGproj(): string | null {
     const findGprojInDir = (dir: string): string | null => {
       try {
         for (const f of readdirSync(dir, { withFileTypes: true })) {
           if (!f.isDirectory() && f.name.endsWith(".gproj")) {
-            // Never a protected addon or one in an install or Workshop cache: the handler scripts would be copied into it.
             const g = join(dir, f.name);
             return isProtectedAddon(this.config!, g) || forbiddenRoot(this.config!, dir) ? null : g;
           }
         }
-      } catch { /* ignore */ }
+      } catch {}
       return null;
     };
 
@@ -1209,7 +2797,6 @@ export class WorkbenchClient {
       const addonsDir = this.config?.projectPath;
       if (!addonsDir || !existsSync(addonsDir)) return null;
 
-      // Prefer the configured default mod over alphabetical first-pick
       const preferred = this.config?.defaultMod;
       if (preferred) {
         const gprojPath = findGprojInDir(join(addonsDir, preferred));
@@ -1227,18 +2814,11 @@ export class WorkbenchClient {
           return gprojPath;
         }
       }
-    } catch { /* ignore */ }
+    } catch {}
     return null;
   }
 
-  /**
-   * Derive the Arma Reforger game install directory.
-   * Checks ENFUSION_GAME_PATH env var first, then walks up from workbenchPath.
-   * workbenchPath may point to the Tools root OR the Workbench subdirectory,
-   * so we try both one and two levels up.
-   */
   private findGameDir(): string | null {
-    // Explicit env var takes priority
     const envGamePath = process.env.ENFUSION_GAME_PATH;
     if (envGamePath && existsSync(join(envGamePath, "addons"))) {
       logger.info(`Using game directory from ENFUSION_GAME_PATH: ${envGamePath}`);
@@ -1247,7 +2827,6 @@ export class WorkbenchClient {
 
     if (!this.config) return null;
     const toolsDir = this.config.workbenchPath;
-    // workbenchPath may be "Arma Reforger Tools" or "Arma Reforger Tools\Workbench"
     const candidates = [
       resolve(toolsDir, "..", "Arma Reforger"),
       resolve(toolsDir, "..", "ArmaReforger"),
@@ -1264,11 +2843,7 @@ export class WorkbenchClient {
     return null;
   }
 
-  /**
-   * Copy handler scripts into a mod directory so they compile as part of that mod.
-   * If no modDir given, installs to default project path (standalone, less useful).
-   */
-  private installHandlerScripts(modDir?: string): string | undefined {
+  private async installHandlerScripts(modDir?: string, effects: string[] = []): Promise<string | undefined> {
     const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
     const bundledDir = join(packageRoot, "mod", "Scripts", "WorkbenchGame", HANDLER_FOLDER);
     if (!existsSync(bundledDir)) {
@@ -1284,93 +2859,328 @@ export class WorkbenchClient {
     const isFallback = !modDir;
     const targetBase = modDir || join(fallbackBase!, HANDLER_FOLDER);
     const targetScriptsDir = join(targetBase, "Scripts", "WorkbenchGame", HANDLER_FOLDER);
-    this.refuseForbidden(targetBase, "; wb_launch would copy handler scripts into it. Pass the .gproj of an addon of your own.");
+    this.refuseForbidden(targetBase, "; wb_launch would copy handler scripts into it. Pass the .gproj of an addon of your own.", true);
+    const prot = isFallback ? this.protectingAddon(targetBase) : null;
+    if (prot) {
+      throw new WorkbenchError(`Refused: ${targetBase} is inside the protected addon ${prot} (ENFUSION_PROTECTED_ADDONS). Nothing was written.`, "LAUNCH_FAILED");
+    }
 
-    // Before the skip below: handlers already on disk need the exclude as much as new ones.
-    const gitNote = existsSync(targetBase) ? excludeHandlersFromGit(targetBase) : undefined;
+    const git = existsSync(targetBase) ? excludeNeeded(targetBase) : undefined;
+    const before = this.handlerFiles(targetBase);
+    if (!git?.place && !before.missing.length && !before.stale.length) return git?.note;
 
-    // Copy what is missing or differs from the bundle; current files, extra EMCP_* files and other scripts stay untouched.
-    const { missing, stale, current } = this.handlerFiles(targetBase);
+    const pre = await preflightInstall(targetBase, () => git);
+    const gprojPath = join(targetBase, `${HANDLER_FOLDER}.gproj`);
+    const gprojStat = isFallback ? lstatSync(gprojPath, { throwIfNoEntry: false }) : undefined;
+    if (gprojStat && !gprojStat.isFile()) throw new WorkbenchError(`Refused: ${gprojPath} is a link or not a regular file. Nothing was written.`, "LAUNCH_FAILED");
+
+    this.refuseForbiddenExclude(pre.exclude?.exclude);
+    const gitNote = pre.exclude ? await writeExclude(targetBase, pre.exclude, effects) : git?.note;
+
+    const { missing, stale, current } = pre.found;
     const files = [...missing, ...stale];
     if (!files.length) return gitNote;
 
     logger.info(`Installing handler scripts to ${targetScriptsDir}`);
-    mkdirSync(targetScriptsDir, { recursive: true });
-
-    const before = new Map(stale.map((f) => [f, readFileSync(join(targetScriptsDir, f))]));
-    const copied: string[] = [];
-    try {
-      for (const file of files) {
-        copied.push(file); // before the copy: a copy that fails halfway is undone too
-        copyFileSync(join(bundledDir, file), join(targetScriptsDir, file));
-      }
-    } catch (e) {
-      // Partial installation: undo only what this attempt touched (new files removed, replaced ones put back; the folder may hold user scripts)
-      logger.error(`Failed to install handler scripts, rolling back: ${e}`);
-      try {
-        for (const file of copied) {
-          const old = before.get(file);
-          if (old) writeFileSync(join(targetScriptsDir, file), old);
-          else rmSync(join(targetScriptsDir, file), { force: true });
-        }
-      } catch { /* best-effort cleanup */ }
-      throw e;
-    }
+    const gproj =
+      isFallback && !gprojStat ? { name: `${HANDLER_FOLDER}.gproj`, content: generateGproj({ name: HANDLER_FOLDER, title: "EnfusionMCP Handlers" }) } : undefined;
+    await this.putHandlers(targetBase, pre, { undo: true, gproj });
 
     logger.info(`Installed ${files.length} handler scripts.`);
-    // A fresh install needs no list; refreshing handlers that were already there is named, because their edits are overwritten.
+    effects.push(`handler scripts were written to ${targetScriptsDir}`);
     const refreshed =
       current.length + stale.length > 0
         ? `Handler scripts in ${targetScriptsDir} refreshed from this MCP version: ` +
           [stale.length ? `replaced ${stale.join(", ")}` : "", missing.length ? `added ${missing.join(", ")}` : ""].filter(Boolean).join("; ") + "."
         : undefined;
-
-    // When using the standalone fallback path, also write a .gproj so Workbench
-    // treats the directory as a loadable addon and compiles the handler scripts.
-    if (isFallback) {
-      const gprojPath = join(targetBase, `${HANDLER_FOLDER}.gproj`);
-      if (!existsSync(gprojPath)) {
-        const gprojContent = generateGproj({ name: HANDLER_FOLDER, title: "EnfusionMCP Handlers" });
-        writeFileSync(gprojPath, gprojContent, "utf-8");
-        logger.info(`Created standalone addon .gproj at ${gprojPath}`);
-      }
-    }
     return [gitNote, refreshed].filter(Boolean).join("\n\n") || undefined;
   }
 
-  /**
-   * Raw TCP call: no auto-launch, no retry.
-   */
-  private rawCall<T = Record<string, unknown>>(
+  private async servedBy(socket: Socket): Promise<SilentPeer | undefined> {
+    if (!socket.remotePort || !socket.localPort) return undefined;
+    const pid = await connectionPid(
+      { address: socket.remoteAddress!, port: socket.remotePort, peerAddress: socket.localAddress!, peerPort: socket.localPort },
+      this.ownerProbe.connection
+    );
+    if (typeof pid !== "number") return undefined;
+    return { pid, created: createdOf(await this.ownerProbe.proc(pid), pid) };
+  }
+
+  async rawCall<T = Record<string, unknown>>(
     apiFunc: string,
     params: Record<string, unknown> = {},
     options: WorkbenchCallOptions = {}
   ): Promise<T> {
-    const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
-    const requestBuf = encodeRequest(this.clientId, apiFunc, params);
-    // Not awaited: the call never waits for the automatic watch check (config.autoWatch is true only from loadConfig).
-    if (this.config?.autoWatch === true && Date.now() >= this.watchQuietUntil) void this.runWatchCheck();
+    const handler = apiFunc.startsWith("EMCP_WB_");
+    const gated = handler ? await this.heldGate() : undefined;
+    if (gated) throw new WorkbenchError(gated, "HANDLERS_ABSENT");
+    const abort = options.abort ?? { aborted: false, written: false };
+    const bound = this.gates.get(options);
+    const served = bound?.to ?? bound?.served ?? options.to ?? pinnedBy(this);
+    const sent = this.sendRaw<T>(apiFunc, params, options, abort).catch(async (e: unknown) => {
+      if (handler && isUndefinedHandler(e)) await this.shutGate(`it answered "Undefined API func" for ${apiFunc}`, served?.pid);
+      throw e;
+    });
+    void sent.then(() => this.forgetDialog(), (e: unknown) => {
+      if (e instanceof WorkbenchError && e.code === "API_ERROR") this.forgetDialog();
+    });
+    try {
+      const result = await this.raceDialog(sent, apiFunc, abort, served);
+      this.noteAnswered(served?.pid);
+      return result;
+    } catch (e) {
+      if (e instanceof WorkbenchError && e.code === "TIMEOUT" && abort.written) this.notePending(apiFunc, params, (e.peer ?? served)?.pid, true);
+      throw e;
+    }
+  }
 
+  async blockingDialog(refused = false, served?: { pid: number; created: number; owned?: boolean }): Promise<{ text: string; dialogs: DialogProbe[] } | undefined> {
+    const profiled = this.config?.profile !== undefined && served && LOCAL_HOSTS.includes(this.host.toLowerCase()) && this.ownerProbe.platform === "win32";
+    if ((this.localGate() !== undefined && !profiled) || (refused && !this.lastRecorded)) return undefined;
+    try {
+      const known = served && (profiled || served.owned);
+      const own: { run?: { pid: number; created: number }; listed?: number; unread?: true } = known ? { run: served } : refused ? {} : await this.ownRun();
+      let run = own.run;
+      const last = this.lastRecorded;
+      if (!run && !own.listed && !own.unread && last) {
+        const row = await (this.ownerProbe.proc ?? processInfoAsync)(last.pid);
+        if (row && createdOf(row, last.pid) === last.created) run = last;
+      }
+      if (!run || (served && (served.pid !== run.pid || served.created !== run.created))) return undefined;
+      if (known && createdOf(await (this.ownerProbe.proc ?? processInfoAsync)(served.pid) ?? undefined, served.pid) !== served.created) return undefined;
+      const answers = this.answers;
+      const r = await this.dialogReport([run.pid]);
+      if (answers !== this.answers) return undefined;
+      const open = (r.dialogs ?? []).flatMap((p) => ("dialogs" in p ? p.dialogs : []));
+      const since = this.dialogsSince(run, open, !!r.dialogs?.every((p) => "dialogs" in p && !p.unread));
+      if (!r.dialogs || !open.length) return undefined;
+      this.lastDialog = { text: r.text, at: Date.now() };
+      if (!refused && Date.now() - since < WATCHER_ANSWER_MS && this.watcherAnswers(run, open)) return undefined;
+      return { text: r.text, dialogs: r.dialogs };
+    } catch {
+      return undefined;
+    }
+  }
+
+  watcherAnswers: (run: { pid: number; created: number }, dialogs: WinInfo[]) => boolean = watcherAnswers;
+
+  private dialogsSince(run: { pid: number; created: number }, open: WinInfo[], complete: boolean): number {
+    if (complete && !open.length) this.lastDialog = undefined;
+    const of = `${run.pid}:${run.created}:`;
+    const keys = open.map((w) => of + w.hwnd);
+    if (complete) for (const key of this.dialogSeen.keys()) if (key.startsWith(of) && !keys.includes(key)) this.dialogSeen.delete(key);
+    for (const key of keys) if (!this.dialogSeen.has(key)) this.dialogSeen.set(key, Date.now());
+    return Math.min(...keys.map((key) => this.dialogSeen.get(key)!));
+  }
+
+  get recentDialog(): string | undefined {
+    return this.lastDialog && Date.now() - this.lastDialog.at <= 10_000 ? this.lastDialog.text : undefined;
+  }
+
+  private raceDialog<T>(sent: Promise<T>, apiFunc: string, abort: { aborted: boolean; written: boolean }, served: { pid: number; created: number; owned?: boolean } | undefined): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    let settled = false;
+    const early = new Promise<never>((_, reject) => {
+      const check = () => void this.blockingDialog(false, served).then((d) => {
+        if (settled) return;
+        if (!d) return void (timer = setTimeout(check, DIALOG_CHECK_MS));
+        abort.aborted = true;
+        const error = new WorkbenchError(`Workbench call "${apiFunc}" was not answered: a dialog blocks Workbench.` +
+          `${abort.written ? "" : " Nothing was sent."}\n${d.text}`, "TIMEOUT", d.dialogs);
+        error.maybeSent = abort.written;
+        reject(error);
+      });
+      timer = setTimeout(check, DIALOG_CHECK_MS);
+    });
+    return Promise.race([sent, early]).finally(() => {
+      settled = true;
+      clearTimeout(timer);
+    });
+  }
+
+  pendingNote(): string {
+    const notes = this.pending.map((p) => {
+      const when = new Date(p.at).toLocaleTimeString("en-GB");
+      return p.answered
+        ? `${p.what} timed out at ${when}; Workbench has answered another call since, so it is no longer blocked. Whether it ran is unknown: check the state before repeating it.`
+        : `${p.what} timed out at ${when} and is still pending: it may run once Workbench answers. Check the state before repeating it.`;
+    });
+    this.pending = this.pending.filter((p) => !p.answered);
+    return notes.join(" ");
+  }
+
+  async builtinStatus(): Promise<{ compiled?: boolean; worldEditor?: boolean }> {
+    const flag = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+    const wb = await this.call<{ ScriptsCompiled?: unknown }>("IsWorkbenchRunning", {}, { timeout: 3000 });
+    let compiled = flag(wb?.ScriptsCompiled);
+    if (compiled === true) this.handlerGate = undefined;
+    if (compiled === false) await this.shutGate("scripts did not compile");
+    const we = await this.call<{ IsRunning?: unknown }>("IsWorldEditorRunning", {}, { timeout: 3000 }).catch((e) => {
+      if (e instanceof WorkbenchError && e.message === WORLD_STALE) return undefined;
+      if (compiled === undefined || namesDialog(e) || (e instanceof WorkbenchError && e.code === "CONNECTION_REFUSED")) throw e;
+      return undefined;
+    });
+    if (compiled !== false && (we as { ScriptsCompiled?: unknown } | undefined)?.ScriptsCompiled === false) {
+      compiled = false;
+      await this.shutGate("scripts did not compile");
+    }
+    if (compiled === false) {
+      let errors = "";
+      try {
+        const v = await this.call<{ Errors?: { error?: string; file?: string; line?: number }[] }>("ValidateScripts", { Configuration: "WORKBENCH" }, { timeout: 60_000 });
+        errors = (Array.isArray(v?.Errors) ? v.Errors : []).slice(0, 3).map((e) => `${e.file}:${e.line} ${e.error}`).join("; ");
+      } catch (e) {
+        if (namesDialog(e)) throw e;
+      }
+      if (errors) await this.shutGate(`scripts did not compile (${errors})`);
+    }
+    return { ...(compiled !== undefined && { compiled }), ...(flag(we?.IsRunning) !== undefined && { worldEditor: flag(we?.IsRunning) }) };
+  }
+
+  private async shutGate(why: string, pid?: number): Promise<void> {
+    const gate: { why: string; pid?: number } = (this.handlerGate = { why: handlersNotLoaded(this.port, why), pid });
+    try {
+      if (pid === undefined && this.localGate() === undefined) gate.pid = portOwner(await this.worldProbe.netstat(), this.port);
+    } catch { }
+  }
+
+  private async heldGate(): Promise<string | undefined> {
+    const gate = this.handlerGate;
+    if (gate?.pid !== undefined) {
+      const out = await this.worldProbe.netstat().catch(() => "");
+      const now = out && portOwner(out, this.port);
+      gate.away = !!now && now !== gate.pid;
+    }
+    return this.handlersHeld;
+  }
+
+  private notePending(apiFunc: string, params: Record<string, unknown>, pid: number | undefined, timedOut: boolean): void {
+    if (isRead(apiFunc, params) || apiFunc.startsWith("EMCP_Mark_") || (apiFunc === "EMCP_WB_Exit" && !timedOut) || apiFunc === "LocatePrefabsFromPath" ||
+        (apiFunc === "EMCP_WB_Prefabs" && ["listArrayItems", "resolvePrefabFile"].includes(String(params.action))) ||
+        (apiFunc === "EMCP_WB_TextureImport" && params.action === "read") || apiFunc === "EMCP_WB_RuntimeInspect" ||
+        (apiFunc === "EMCP_WB_DiagMenu" && params.action === "get")) return;
+    this.pending.push({ what: `${apiFunc}${typeof params.action === "string" ? ` ${params.action}` : ""}`, at: Date.now(), pid });
+  }
+
+  private forgetDialog(): void {
+    this.answers++;
+    this.lastDialog = undefined;
+  }
+
+  private noteAnswered(pid: number | undefined): void {
+    this.forgetDialog();
+    for (const p of this.pending) if (p.pid === undefined || pid === undefined || p.pid === pid) p.answered = true;
+  }
+
+  forgetPending(pid?: number): void {
+    this.pending = pid === undefined ? [] : this.pending.filter((p) => p.pid !== pid);
+  }
+
+  get hasPending(): boolean {
+    return this.pending.length > 0;
+  }
+
+  get handlersHeld(): string | undefined {
+    return this.handlerGate?.away ? undefined : this.handlerGate?.why;
+  }
+
+  private async sendRaw<T = Record<string, unknown>>(
+    apiFunc: string,
+    params: Record<string, unknown> = {},
+    options: WorkbenchCallOptions = {},
+    abort?: { aborted: boolean; written: boolean }
+  ): Promise<T> {
+    const passed = this.handlerGate;
+    const explicit = this.gates.get(options);
+    const slot = explicit && !explicit.to ? undefined : invocations.getStore()?.get(this);
+    if (apiFunc === COA_API && (!slot?.peer || !coaRequest(apiFunc, params))) {
+      throw new WorkbenchError("Coalition preview requires an issued pin and a supported read. Nothing was sent.", "REFUSED");
+    }
+    const held = netRefusal(this.config, apiFunc, params);
+    const acting = held !== undefined;
+    let evidence = UNKNOWN_HANDLERS;
+    const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
+    const guarded = slot?.peer || (explicit?.to && pinOfPeer(explicit.to)) || (options.to && pinOfPeer(options.to));
+    if (!guarded && held) throw new WorkbenchError(held, "REFUSED");
+    const diagnosed = !options.noDiagnose && (this.diagnosed.has(options) || options.diagnose === true);
+    const quiet = options.noWatch || this.config?.profile !== undefined;
+    if (this.config?.autoWatch === true && !quiet && Date.now() >= this.watchQuietUntil) void this.runWatchCheck();
+    if (guarded) {
+      const refuse = (why: string): never => {
+        const text = this.pinRefusalText(why, slot);
+        if (slot) slot.refused = text;
+        throw Object.assign(new WorkbenchError(text, "REFUSED"), options.to && { boundRefused: true });
+      };
+      if ((explicit?.to && (!slot?.pin || pinOfPeer(explicit.to) !== slot.pin)) ||
+          (options.to && pinOfPeer(options.to) && pinOfPeer(options.to) !== slot?.pin)) {
+        refuse("that is not the Workbench this call is held to");
+      }
+      const issued = this.takeInvocationAuthority(slot);
+      if (issued.why !== undefined) refuse(issued.why);
+      const sent = await this.callPinned<T>(apiFunc, params, issued.authority, {
+        timeout, to: options.to, abort,
+        onHandlerEvidence: (observed) => { evidence = observed; options.onHandlerEvidence?.(observed); },
+        onSent: () => {
+          if (acting && slot) slot.acted = true;
+          options.onSend?.();
+        },
+      });
+      if (sent.kind === "answered" || (sent.kind === "error-reply" && sent.result !== undefined)) this.silent = undefined;
+      if (sent.kind === "answered") return sent.result;
+      if (sent.kind === "refused") {
+        if (evidence.disk === "absent" && sent.why === absentHandlers(evidence)) throw new WorkbenchError(sent.why, "HANDLERS_ABSENT");
+        return refuse(sent.why);
+      }
+      if (sent.kind === "write-failed") {
+        if (slot) slot.deliveryUnknown = true;
+        throw new WorkbenchError(sent.why, "DELIVERY_UNKNOWN");
+      }
+      if (sent.kind === "error-reply" && !acting && options.tolerateErrorStatus && sent.result !== undefined) return sent.result;
+      const bareOk = sent.kind === "malformed" && sent.bareOk;
+      const why = sent.kind === "lost" && !acting ? `No usable reply for "${apiFunc}": ${sent.why}` : sent.why;
+      const failure = new WorkbenchError(why + (acting && !(bareOk && apiFunc === "ReloadScripts") ? SENT_UNCONFIRMED : ""),
+        sent.kind === "error-reply" ? "API_ERROR" : sent.kind === "lost" && sent.timeout ? "TIMEOUT" : "PROTOCOL_ERROR");
+      if (bareOk) failure.bareOk = true;
+      if (diagnosed && (sent.kind === "lost" || sent.kind === "malformed")) {
+        failure.peer = issued.authority;
+        if (failure.code === "TIMEOUT") this.silent = failure.peer;
+      }
+      throw failure;
+    }
+
+    const bound = explicit?.to ?? options.to;
+    const requestBuf = encodeRequest(this.clientId, apiFunc, params);
     return new Promise<T>((resolve, reject) => {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let settled = false;
+      let written = false;
+      let inspect = false;
+      let verified: SilentPeer | undefined;
 
       const socket = new Socket();
 
-      const timer = setTimeout(() => {
+      const expire = () => {
         if (!settled) {
           settled = true;
           cleanup();
-          socket.destroy();
-          reject(
-            new WorkbenchError(
-              `Workbench call "${apiFunc}" timed out after ${timeout}ms`,
-              "TIMEOUT"
-            )
+          const error = new WorkbenchError(
+            `Workbench call "${apiFunc}" timed out after ${timeout}ms${inspect && !written ? " before sending the request" : ""}` +
+              (apiFunc.startsWith("EMCP_WB_") ? `\n${handlerEvidenceLine(evidence)}` : ""),
+            "TIMEOUT"
           );
+          const give = (peer?: SilentPeer) => {
+            socket.destroy();
+            error.peer = peer;
+            if (diagnosed) this.silent = peer;
+            reject(error);
+          };
+          if (!diagnosed || bound || this.localGate() !== undefined) return give(verified);
+          socket.on("error", () => {});
+          void this.servedBy(socket).then(give, () => give());
         }
-      }, timeout);
+      };
+      let timer = setTimeout(expire, timeout);
 
       const cleanup = () => {
         clearTimeout(timer);
@@ -1383,9 +3193,9 @@ export class WorkbenchClient {
         cleanup();
         const code = (err as NodeJS.ErrnoException).code;
         if (code === "ECONNREFUSED") {
-          // Workbench is gone (on every path, not only call): a restarted one must be checked at once, not after the pause set for the old one.
           this.watchQuietUntil = 0;
           this.watchLast = "";
+          this.watchLastRun = undefined;
           this.watchGen++;
           reject(
             new WorkbenchError(
@@ -1394,12 +3204,9 @@ export class WorkbenchClient {
             )
           );
         } else {
-          reject(
-            new WorkbenchError(
-              `Connection error: ${err.message}`,
-              "PROTOCOL_ERROR"
-            )
-          );
+          const error = new WorkbenchError(`Connection error: ${err.message}`, "PROTOCOL_ERROR");
+          error.peer = verified;
+          reject(error);
         }
       });
 
@@ -1422,10 +3229,17 @@ export class WorkbenchClient {
         chunks.push(chunk);
       });
 
+      const unasked = () => {
+        if (written || !this.checksHandlers(apiFunc)) return false;
+        reject(new WorkbenchError("The port closed or answered before this call's request was written", "PROTOCOL_ERROR"));
+        return true;
+      };
+
       socket.on("end", () => {
         if (settled) return;
         settled = true;
         cleanup();
+        if (unasked()) return;
 
         const responseBuf = Buffer.concat(chunks);
         if (responseBuf.length === 0) {
@@ -1440,25 +3254,19 @@ export class WorkbenchClient {
 
         try {
           const result = decodeResponse<T>(responseBuf);
-          logger.debug(`Workbench response for "${apiFunc}":`, result);
+          if (apiFunc !== "EMCP_WB_RuntimeInspect" && apiFunc !== "EMCP_WB_RuntimeCall" && apiFunc !== "EMCP_WB_DiagMenu") logger.debug(`Workbench response for "${apiFunc}":`, result);
+          this.silent = undefined;
           resolve(result);
         } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const isApiError = errMsg.startsWith("Workbench error:");
-          reject(
-            new WorkbenchError(
-              isApiError ? errMsg : `Failed to decode response for "${apiFunc}": ${errMsg}`,
-              isApiError ? "API_ERROR" : "PROTOCOL_ERROR"
-            )
-          );
+          reject(decodeFailure(apiFunc, err));
         }
       });
 
       socket.on("close", (hadError) => {
         if (settled) return;
-        // close fired without end: connection dropped unexpectedly
         settled = true;
         cleanup();
+        if (unasked()) return;
 
         if (hadError) {
           reject(
@@ -1470,7 +3278,6 @@ export class WorkbenchClient {
           return;
         }
 
-        // No end event + no error = unusual. Try to decode what we have.
         const responseBuf = Buffer.concat(chunks);
         if (responseBuf.length === 0) {
           reject(
@@ -1484,24 +3291,94 @@ export class WorkbenchClient {
 
         try {
           const result = decodeResponse<T>(responseBuf);
+          this.silent = undefined;
           resolve(result);
         } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const isApiError = errMsg.startsWith("Workbench error:");
-          reject(
-            new WorkbenchError(
-              isApiError ? errMsg : `Failed to decode response for "${apiFunc}": ${errMsg}`,
-              isApiError ? "API_ERROR" : "PROTOCOL_ERROR"
-            )
-          );
+          reject(decodeFailure(apiFunc, err));
         }
       });
 
+      const held = explicit?.gate;
+      const extra = options.to && this.sendGate(options.to, () => {});
+      const gate: SendGate | undefined =
+        held && extra
+          ? async (s, observe) => {
+              const first = await held(s);
+              const second = await extra(s, observe);
+              return () => first() ?? second();
+            }
+          : (held ?? extra);
+      const send = () => {
+        if (abort?.aborted) {
+          settled = true;
+          cleanup();
+          socket.destroy();
+          return reject(new WorkbenchError(`"${apiFunc}" was not sent: a dialog blocks Workbench`, "TIMEOUT"));
+        }
+        const shut = apiFunc.startsWith("EMCP_WB_") && this.handlerGate !== passed ? this.handlerGate?.why : undefined;
+        if (shut) {
+          settled = true;
+          cleanup();
+          socket.destroy();
+          return reject(new WorkbenchError(shut, "HANDLERS_ABSENT"));
+        }
+        if (abort) abort.written = true;
+        if (diagnosed && bound) verified = { pid: bound.pid, created: bound.created };
+        written = true;
+        if (inspect) {
+          clearTimeout(timer);
+          timer = setTimeout(expire, timeout);
+        }
+        options.onSend?.();
+        socket.end(requestBuf);
+      };
       socket.connect(this.port, this.host, () => {
         logger.debug(
           `Connected to Workbench at ${this.host}:${this.port}, calling "${apiFunc}"`
         );
-        socket.end(requestBuf);
+        const connectedAt = Date.now();
+        inspect = this.checksHandlers(apiFunc) && [...LOCAL_HOSTS, "::ffff:127.0.0.1"].includes(socket.remoteAddress ?? "");
+        if (!gate && !inspect) {
+          send();
+          return;
+        }
+        if (inspect && !gate) {
+          clearTimeout(timer);
+          timer = setTimeout(expire, timeout + BOUND_CHECK_MS);
+        }
+        const observe = (p: ProcInfo | undefined) => {
+          if (!settled && p && p.created <= connectedAt) evidence = this.handlerEvidence(p);
+        };
+        const checked = gate ? gate(socket, inspect ? observe : undefined) : (async () => {
+          try {
+            const pid = await servedBy(socket, this.handlerConnection ?? (socket.remoteAddress === "::1" ? undefined : netstatConnection));
+            if (typeof pid === "number" && !settled) {
+              const p = await this.ownerProbe.proc(pid);
+              if (p?.pid === pid) observe(p);
+            }
+          } catch {}
+          return () => undefined;
+        })();
+        void checked.then((last) => {
+          if (settled) return;
+          const refused = last();
+          if (refused === undefined) {
+            if (evidence.disk === "absent") {
+              settled = true;
+              cleanup();
+              socket.destroy();
+              reject(new WorkbenchError(absentHandlers(evidence), "HANDLERS_ABSENT"));
+            } else {
+              send();
+            }
+            options.onHandlerEvidence?.(evidence);
+            return;
+          }
+          settled = true;
+          cleanup();
+          socket.destroy();
+          reject(Object.assign(new WorkbenchError(refused), { boundRefused: true }));
+        });
       });
     });
   }

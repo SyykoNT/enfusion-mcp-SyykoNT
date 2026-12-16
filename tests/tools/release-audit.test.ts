@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +19,6 @@ const gproj = (id: string, guid: string, deps: string[]) =>
   `GameProject {\n ID "${id}"\n GUID "${guid}"\n TITLE "${id}"\n Dependencies {\n${deps.map((d) => `  "${d}"\n`).join("")} }\n Configurations {\n${["PC", "XBOX_ONE", "XBOX_SERIES", "PS4", "PS5", "HEADLESS"].map((c) => `  GameProjectConfig ${c} {\n  }\n`).join("")} }\n}\n`;
 const meta = (guid: string, path: string) => `MetaFileClass {\n Name "{${guid}}${path}"\n}\n`;
 
-// Base game and one packed Workshop dependency, each with an rdb
 const vanilla = join(root, "game", "addons", "data");
 put(vanilla, { "ArmaReforger.gproj": gproj("ArmaReforger", "58D0FB3206B6F859", []) });
 writeFileSync(join(vanilla, "resourceDatabase.rdb"), buildRdb({ "Prefabs/Base.et": "5000000000000001" }));
@@ -57,8 +56,23 @@ const audit = (opts: Parameters<typeof releaseAudit>[1]) => {
   return r;
 };
 const ids = (j: AuditJson) => j.findings.map((f) => `${f.id} ${f.level}${f.path ? ` ${f.path}` : ""}`);
+afterEach(() => vi.unstubAllEnvs());
 
 describe("release_audit", () => {
+  it("names the checked directory with its branch and commit or no checkout", () => {
+    const dir = join(root, "revision");
+    const gprojPath = join(dir, "addon.gproj");
+    put(dir, { "addon.gproj": gproj("Revision", "1111111111111111", []) });
+    const run = () => audit({ gprojPath, checks: ["handlers"] });
+    expect(run().json).toMatchObject({ dir, revision: "not a git checkout" });
+    const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "core.hooksPath=.", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    git("init", "-q", "-b", "task/example");
+    git("add", "addon.gproj");
+    git("commit", "-qm", "fixture");
+    const revision = `task/example ${git("rev-parse", "--short", "HEAD")}`;
+    expect(run().json).toMatchObject({ dir, revision });
+    expect(run().report).toContain(`${dir} (${revision})`);
+  });
   it("defaults to ENFUSION_DEFAULT_MOD; a clean addon is clean and only reports info", () => {
     const { json } = audit({ checks: ["handlers", "gproj", "meta", "leftovers", "text", "size", "preview"] });
     expect(json.addon).toBe("Clean");
@@ -114,11 +128,30 @@ describe("release_audit", () => {
     expect((await h({ addonName: "Nope" })).isError).toBe(true);
   });
 
+  it("only strict mode audits attribution, while git safety and branch findings remain", () => {
+    const name = "Attribution";
+    const repo = join(projects, name);
+    put(repo, { "addon.gproj": gproj(name, "A770000000000001", []) });
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "core.hooksPath=.", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
+    git("init", "-q");
+    git("add", ".");
+    git("commit", "-qm", "first\n\nCo-Authored-By: Claude <noreply@anthropic.com>");
+    put(repo, { "untracked.c": "class X {}\n" });
+    for (const value of [undefined, "", "Strict", "strict ", "strict"]) {
+      vi.stubEnv("ENFUSION_TEXT_STYLE", value);
+      const { json } = audit({ addonName: name, checks: ["git"] });
+      expect(ids(json)).toEqual([
+        "G1 blocker", "G3 warning", ...(value === "strict" ? ["G4 warning", "G5 blocker"] : []), "G6 info",
+      ]);
+      expect(json.findings.at(-1)?.message).toContain("1 commits on no remote branch");
+    }
+  });
+
   it("a git check that cannot run is a blocker, not a warning (corrupt index)", () => {
     try {
       execFileSync("git", ["--version"], { stdio: "ignore" });
     } catch {
-      return; // no git on PATH: nothing to corrupt
+      return;
     }
     const broken = join(projects, "BrokenGit");
     put(broken, { "addon.gproj": gproj("BrokenGit", "B0B0000000000001", ["58D0FB3206B6F859"]), "license.txt": "x\n" });

@@ -1,15 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { Config } from "../config.js";
-import { resolveCoalitionRoots } from "../utils/coalition-paths.js";
+import { copyLabels, CRF_READ_PATH_HELP, dataOnlyReason, LOBBY_READ_PATH_HELP, resolveCoalitionReadRoots, type CoalitionRoots } from "../utils/coalition-paths.js";
 import { findPython, type PythonCommand } from "../utils/python.js";
-import { validateProjectPath } from "../utils/safe-path.js";
+import { isContained, realPathOf, validateProjectPath } from "../utils/safe-path.js";
 
-// -I ignores PYTHON* env vars and user site-packages; -B keeps __pycache__ out of the CRF
-// clone (-I would also ignore PYTHONDONTWRITEBYTECODE); -X utf8 forces UTF-8 stdout.
 const PY_FLAGS = ["-I", "-B", "-X", "utf8"];
 const TIMEOUT_MS = 120_000;
 
@@ -19,8 +17,6 @@ export const SCRIPTS = {
   resources: "validate_resources.py",
 } as const;
 type Check = keyof typeof SCRIPTS;
-
-// ── Parsers (pure) ──────────────────────────────────────────────────────────
 
 export type QaKind = "ok" | "fail" | "warn" | "info" | "other";
 export interface QaItem {
@@ -36,7 +32,6 @@ export interface QaReport {
 
 const QA_KINDS: Record<string, QaKind> = { "[OK]": "ok", "[X]": "fail", "[!]": "warn", "[-]": "info" };
 
-/** validate_mission.py stdout: "# <world>" headers, "## <section>" headings, [OK]/[X]/[!]/[-] lines, a totals line. */
 export function parseQaReport(stdout: string): QaReport {
   const report: QaReport = { items: [] };
   let world: string | undefined;
@@ -52,7 +47,6 @@ export function parseQaReport(stdout: string): QaReport {
     } else if (line.startsWith("## ")) {
       section = line.slice(3);
     } else {
-      // Unknown lines are kept as "other" so a format change in CRF drops nothing.
       const m = /^(\[OK\]|\[X\]|\[!\]|\[-\]) (.*)$/.exec(line);
       report.items.push({ world, section, kind: m ? QA_KINDS[m[1]] : "other", text: m ? m[2] : line });
     }
@@ -67,11 +61,9 @@ export const SYNOPSIS_END = "<!-- CRF_SYNOPSIS_END -->";
 
 export interface SynopsisReport {
   title?: string;
-  /** The PR "Automated Checks" block, markers included. */
   checks?: string;
   ticked: number;
   total: number;
-  /** The synopsis block exactly as printed, markers included (the bot parses it byte for byte). */
   synopsis?: string;
 }
 
@@ -81,7 +73,6 @@ function markedBlock(text: string, start: string, end: string): string | undefin
   return j < 0 ? undefined : text.slice(i, j + end.length);
 }
 
-/** mission_synopsis.py stdout (no --out-dir): "Title: ..." line, the checks block, the synopsis block. */
 export function parseSynopsis(stdout: string): SynopsisReport {
   const checks = markedBlock(stdout, CHECKS_START, CHECKS_END);
   const boxes = (re: RegExp) => checks?.match(re)?.length ?? 0;
@@ -104,7 +95,6 @@ export interface ResourcesReport {
   problems?: number;
 }
 
-/** validate_resources.py stdout: "[FAIL] name - ..." / "[  ok] name - ..." headers, indented failures, a totals line. */
 export function parseResources(stdout: string): ResourcesReport {
   const report: ResourcesReport = { checks: [] };
   for (const line of stdout.split(/\r?\n/)) {
@@ -117,8 +107,6 @@ export function parseResources(stdout: string): ResourcesReport {
   }
   return report;
 }
-
-// ── Running the scripts ─────────────────────────────────────────────────────
 
 interface ScriptRun {
   code: number;
@@ -158,11 +146,9 @@ interface Params {
   verbose: boolean;
 }
 
-async function missionValidate(config: Config, p: Params): Promise<{ text: string; isError: boolean }> {
-  if (!p.world === !p.baseRef) throw new Error("Pass exactly one of world or baseRef.");
-  const roots = resolveCoalitionRoots(config, p.crfPath, p.lobbyPath);
-  // The scripts run from the CRF clone, and all three read the Lobby folder (mission_synopsis.py stops without it,
-  // validate_mission.py and validate_resources.py drop its checks); a pak cannot be passed to Python
+async function missionValidate(p: Params, roots: CoalitionRoots): Promise<{ text: string; isError: boolean }> {
+  const dataOnly = dataOnlyReason(roots);
+  if (dataOnly) throw new Error(`${dataOnly}. Nothing ran.`);
   if (roots.crf.kind !== "loose") {
     throw new Error(`mission_validate needs a CRF clone: CRF's checks are Python scripts only a clone has (found ${roots.crf.label}). Clone CRF as the Coalition Mission Making Guide shows, or pass crfPath. Nothing ran.`);
   }
@@ -179,16 +165,16 @@ async function missionValidate(config: Config, p: Params): Promise<{ text: strin
     let abs: string;
     try {
       abs = validateProjectPath(crf, p.world);
+      if (!isContained(realPathOf(crf), realPathOf(abs))) throw new Error("World leads outside CRF.");
     } catch {
       throw new Error(
         `World must be inside the CRF clone; the validator only finds mission .conf files in ${join(crf, "Missions", "<Terrain>")}.`
       );
     }
-    if (!existsSync(abs)) throw new Error(`World not found: ${abs}`);
+    if (!statSync(abs, { throwIfNoEntry: false })?.isFile()) throw new Error(`World not found: ${abs}`);
     target = ["--world", abs];
     label = relative(crf, abs).replaceAll("\\", "/");
   } else {
-    // validate_mission.py reports an unknown ref as "nothing changed", which reads as a PASS.
     try {
       execFileSync("git", ["-C", crf, "rev-parse", "--verify", "--quiet", `${p.baseRef}^{commit}`], { windowsHide: true, timeout: 10_000, stdio: "ignore" });
     } catch (e) {
@@ -206,7 +192,6 @@ async function missionValidate(config: Config, p: Params): Promise<{ text: strin
   const py = findPython();
   if (!py) throw new Error("Python 3 not found. Set ENFUSION_PYTHON to python.exe, or install Python 3.11+.");
 
-  // Same arguments as CRF's CI; never --out-dir or --pr-json, which write files.
   const projectArgs = [lobby, ...extra].flatMap((r) => ["--project", r]);
   const checks = [...new Set(p.checks)];
   const settled = await Promise.allSettled(
@@ -221,31 +206,37 @@ async function missionValidate(config: Config, p: Params): Promise<{ text: strin
     if (s.status === "rejected") return void errors.push(`${SCRIPTS[c]}: ${errorText(s.reason)}`);
     const r = s.value;
     ran.push(`${SCRIPTS[c]} (${r.ms} ms)`);
-    // Exit 1 means "failures found" for qa and resources, but a Python crash also exits 1.
     const crashed = /^Traceback \(most recent call last\)/m.test(r.stderr);
     if (!crashed && (r.code === 0 || (r.code === 1 && c !== "synopsis"))) got[c] = r;
     else errors.push(`${SCRIPTS[c]} exited with code ${r.code}: ${lastLine(r.stderr) || "no error output"}`);
   });
 
-  const qa = got.qa && parseQaReport(got.qa.stdout);
-  const syn = got.synopsis && parseSynopsis(got.synopsis.stdout);
-  const res = got.resources && parseResources(got.resources.stdout);
-  const resProblems = res && (res.problems ?? res.checks.reduce((n, c) => n + c.failures.length, 0));
+  const qaReport = got.qa && parseQaReport(got.qa.stdout);
+  const noChanges = !!(got.qa?.code === 0 && p.baseRef && got.qa.stdout.trim() === "No .ent world specified or found - nothing to check.");
+  const qa = qaReport?.totals?.worlds && !(got.qa?.code === 1 && qaReport.totals.failures === 0) ? qaReport : undefined;
+  const synopsis = got.synopsis && parseSynopsis(got.synopsis.stdout);
+  const syn = synopsis?.title && synopsis.total && synopsis.synopsis ? synopsis : undefined;
+  const resources = got.resources && parseResources(got.resources.stdout);
+  const res = resources?.problems !== undefined && !(resources.problems === 0 && (got.resources?.code === 1 || resources.checks.some((c) => !c.ok))) ? resources : undefined;
+  const resProblems = res?.problems;
+  for (const [check, valid] of [["qa", qa || noChanges], ["synopsis", syn], ["resources", res]] as const) {
+    if (got[check] && !valid) errors.push(`${SCRIPTS[check]} did not report completed checks.`);
+  }
 
-  const counts: string[] = [];
-  let failed = false;
+  const counts: string[] = noChanges ? [`nothing changed against ${p.baseRef}`] : [];
+  let failed = !!syn && syn.ticked !== syn.total;
   if (qa) {
     const count = (k: QaKind) => qa.items.filter((i) => i.kind === k).length;
-    const failures = qa.totals?.failures ?? count("fail");
-    const warnings = qa.totals?.warnings ?? count("warn");
-    counts.push(qa.totals ? `${failures} failures, ${warnings} warnings` : p.baseRef ? `nothing changed against ${p.baseRef}` : "nothing to check");
+    const failures = Math.max(qa.totals!.failures, count("fail"));
+    const warnings = Math.max(qa.totals!.warnings, count("warn"));
+    counts.push(`${failures} failures, ${warnings} warnings`);
     failed ||= got.qa!.code === 1 || failures > 0;
   }
   if (res) {
     counts.push(`${resProblems} resource problems`);
     failed ||= got.resources!.code === 1 || resProblems! > 0;
   }
-  const verdict = errors.length ? "ERROR" : failed ? "FAIL" : "PASS";
+  const verdict = errors.length ? "ERROR" : failed ? "FAIL" : noChanges ? "NOT RUN" : "PASS";
 
   const out = [`**Mission check: ${label}**  ${verdict}${counts.length ? ` (${counts.join(", ")})` : ""}`];
   if (syn) {
@@ -285,7 +276,7 @@ async function missionValidate(config: Config, p: Params): Promise<{ text: strin
 
   if (syn?.synopsis) out.push("", "### Synopsis (what the PR bot posts)", syn.synopsis);
   if (errors.length) out.push("", "### Errors", ...errors.map((e) => `- ${e}`));
-  out.push("", `Ran: ${ran.join(", ") || "nothing"} with python ${py.version}. CRF: ${roots.crf.label}. Lobby: ${roots.lobby.label}`);
+  out.push("", `Ran: ${ran.join(", ") || "nothing"} with python ${py.version}. ${copyLabels(roots)}`);
 
   return { text: out.join("\n"), isError: errors.length > 0 };
 }
@@ -299,7 +290,7 @@ export function registerMissionValidate(server: McpServer, config: Config): void
         "validate_mission.py (mission QA), mission_synopsis.py (PR title, automated check ticks, synopsis) and " +
         "validate_resources.py (resource integrity across CRF and Lobby). Returns a verdict, then failures, warnings " +
         "and the synopsis. Read-only and no Workbench needed: it executes the Python scripts in place from the CRF " +
-        "clone inside the project path, or a git worktree of one (python -I -B -X utf8) and writes nothing.",
+        "trusted checkout (python -I -B -X utf8) and writes nothing. Data-only copies are refused.",
       inputSchema: {
         world: z
           .string()
@@ -318,11 +309,11 @@ export function registerMissionValidate(server: McpServer, config: Config): void
         crfPath: z
           .string()
           .optional()
-          .describe("CRF clone. Default: ENFUSION_DEFAULT_MOD if it holds Tools/Validation/validate_mission.py, else the first project folder that does, else the Coalition Mission Making Guide's Documents\\My Games\\ArmaReforgerWorkbench\\Projects\\Coalition-Reforger-Framework. Must be inside the project path or that Projects folder, or be a git worktree of a CRF clone inside them."),
+          .describe(CRF_READ_PATH_HELP),
         lobbyPath: z
           .string()
           .optional()
-          .describe("COALITION-Lobby clone. Default: the COALITION-Lobby folder next to the CRF clone. Must be inside the project path or the guide's Projects folder, or be the COALITION-Lobby folder next to a git worktree CRF (a junction works). The Workshop copy cannot be used: CRF's Python scripts read the Lobby folder."),
+          .describe(`${LOBBY_READ_PATH_HELP} Validators require a trusted loose Lobby checkout.`),
         extraRoots: z
           .array(z.string())
           .default([])
@@ -331,11 +322,14 @@ export function registerMissionValidate(server: McpServer, config: Config): void
       },
     },
     async (params) => {
+      let roots: CoalitionRoots | undefined;
       try {
-        const { text, isError } = await missionValidate(config, params);
+        if (!params.world === !params.baseRef) throw new Error("Pass exactly one of world or baseRef.");
+        roots = resolveCoalitionReadRoots(config, params.crfPath, params.lobbyPath);
+        const { text, isError } = await missionValidate(params, roots);
         return { content: [{ type: "text" as const, text }], ...(isError ? { isError: true } : {}) };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: errorText(e) }], isError: true };
+        return { content: [{ type: "text" as const, text: errorText(e) + (roots ? `\n${copyLabels(roots)}` : "") }], isError: true };
       }
     }
   );

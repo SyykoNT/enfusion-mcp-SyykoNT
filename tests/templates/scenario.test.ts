@@ -30,7 +30,7 @@ describe("generateConflictScenario", () => {
       expect(missionConf).toContain("Eden.ent");
     });
 
-    it("points World at the sub-scene when given, not the parent (B-066)", () => {
+    it("points World at the sub-scene when given, not the parent", () => {
       const subSceneRef = "{0123456789ABCDEF}Worlds/Scn.ent";
       const { missionConf } = generateConflictScenario({ ...MINIMAL_OPTS, subSceneRef });
       expect(missionConf).toContain(` World "${subSceneRef}"`);
@@ -151,7 +151,7 @@ describe("generateConflictScenario", () => {
       expect(defaultLayer).toContain("{3B230AAC5252108F}Prefabs/MP/Modes/Conflict/GameMode_Campaign.et");
     });
 
-    it("does not write m_bHideBasesOutsideRadioRange (no 1.9 script declares it) and keeps the declared game mode properties (B-104)", () => {
+    it("does not write m_bHideBasesOutsideRadioRange (no 1.9 script declares it) and keeps the declared game mode properties", () => {
       const { defaultLayer } = generateConflictScenario(MINIMAL_OPTS);
       expect(defaultLayer).not.toContain("m_bHideBasesOutsideRadioRange");
       expect(defaultLayer).toContain("m_bEstablishingBasesEnabled 0");
@@ -208,7 +208,7 @@ describe("generateConflictScenario", () => {
     it("includes SCR_CampaignSeizingComponent on all bases", () => {
       const { basesLayer } = generateConflictScenario(MINIMAL_OPTS);
       const count = (basesLayer.match(/SCR_CampaignSeizingComponent/g) || []).length;
-      expect(count).toBe(3); // one per base
+      expect(count).toBe(3);
     });
 
     it("disables seizing on MOB bases", () => {
@@ -241,7 +241,7 @@ describe("generateConflictScenario", () => {
       expect(basesLayer).toContain("m_bIsSupplyHub 1");
     });
 
-    it("writes none of the properties the 1.9 classes do not declare (B-067)", () => {
+    it("writes none of the properties the 1.9 classes do not declare", () => {
       const { basesLayer } = generateConflictScenario({
         ...MINIMAL_OPTS,
         bases: [...MINIMAL_OPTS.bases, { name: "Port", position: "0 0 0", faction: "US", type: "major" as const }, { name: "Hill", position: "9 0 9", faction: "US" }],
@@ -251,7 +251,7 @@ describe("generateConflictScenario", () => {
       }
     });
 
-    it("writes no mod spawn protection area (D-044)", () => {
+    it("writes no mod spawn protection area", () => {
       const out = generateConflictScenario({ ...MINIMAL_OPTS, seedingEnabled: true, civVehicleCount: 2 });
       const all = Object.values(out).filter(Boolean).join("\n");
       expect(all).not.toContain("MOBSpawnProtectionArea");
@@ -308,7 +308,7 @@ describe("generateConflictScenario", () => {
       expect(basesLayer).toContain('"Transmitting Range" 2500');
     });
 
-    it("major type keeps its radius and writes none of the CAH seizing properties 1.9 does not declare (B-104)", () => {
+    it("major type keeps its radius and writes none of the CAH seizing properties 1.9 does not declare", () => {
       const opts = {
         scenarioName: "Test",
         worldName: "Everon",
@@ -386,7 +386,6 @@ describe("generateConflictScenario", () => {
   describe("defendersLayer", () => {
     it("includes defender spawnpoints for non-MOB bases", () => {
       const { defendersLayer } = generateConflictScenario(MINIMAL_OPTS);
-      // BaseCharlie is the only non-MOB base in MINIMAL_OPTS
       expect(defendersLayer).toContain("SCR_AmbientPatrolSpawnPointComponent");
     });
 
@@ -397,7 +396,6 @@ describe("generateConflictScenario", () => {
         bases: [{ name: "MOB_US", position: "0 0 0", faction: "US", type: "MOB" as const }],
       };
       const { defendersLayer } = generateConflictScenario(opts);
-      // No non-MOB bases — layer should have no groups
       expect(defendersLayer).not.toContain("SCR_AmbientPatrolSpawnPointComponent");
     });
 
@@ -458,8 +456,6 @@ describe("generateConflictScenario", () => {
 
     it("defaults relay radio range to 3000", () => {
       const { basesLayer } = generateConflictScenario(opts);
-      // Vanilla writes the quoted multi-word key (CampaignMobileAssembly*.et);
-      // m_fTransmittingRange was silently ignored by the engine.
       expect(basesLayer).toContain('"Transmitting Range" 3000');
     });
 
@@ -491,7 +487,7 @@ describe("generateConflictScenario", () => {
       expect(seedingLayer).toBeNull();
     });
 
-    it("writes none of the five mod-only seeding keywords or classes unless seedingEnabled (B-107)", () => {
+    it("writes none of the five mod-only seeding keywords or classes unless seedingEnabled", () => {
       const out = generateConflictScenario(MINIMAL_OPTS);
       const all = [out.defaultLayer, out.basesLayer, out.seedingLayer ?? ""].join("\n");
       for (const k of ["m_bServerSeedingEnabled", "m_iServerSeedingThreshold", "m_bAutoSizeToHQ", "m_iDistanceToHQ", "m_bRespawnOnlyDuringSeeding", "IRON_", "SCR_Iron_"]) {
@@ -514,7 +510,6 @@ describe("generateConflictScenario", () => {
       const { basesLayer } = generateConflictScenario({ ...MINIMAL_OPTS, seedingEnabled: true });
       expect(basesLayer).toContain("IRON_SeedingRestrictionZoneEntity");
       expect(basesLayer).toContain("m_bAutoSizeToHQ 1");
-      // MINIMAL_OPTS has 2 MOBs — one restriction zone each
       expect((basesLayer.match(/IRON_SeedingRestrictionZoneEntity/g) || []).length).toBe(2);
     });
 
@@ -547,5 +542,30 @@ describe("generateConflictScenario", () => {
       const { defaultLayer } = generateConflictScenario({ ...MINIMAL_OPTS, suppliesIncome: 75 });
       expect(defaultLayer).toContain("m_iRegularSuppliesIncome 75");
     });
+  });
+});
+
+describe("generateConflictScenario strings", () => {
+  it("escapes quotes in the header strings so the file parses", async () => {
+    const { parse, getProperty } = await import("../../src/formats/enfusion-text.js");
+    const { missionConf } = generateConflictScenario({ ...MINIMAL_OPTS, scenarioName: 'Operation "Night Shift"', description: 'A "hard" one', author: 'Team "B"', gameModeLabel: 'Conflict "Night"' });
+    const root = parse(missionConf);
+    expect(getProperty(root, "m_sName")).toBe('Operation "Night Shift"');
+    expect(getProperty(root, "m_sDescription")).toBe('A "hard" one');
+    expect(getProperty(root, "m_sAuthor")).toBe('Team "B"');
+    expect(getProperty(root, "m_sGameMode")).toBe('Conflict "Night"');
+  });
+});
+
+describe("generateConflictScenario starting faction", () => {
+  it("writes each base's faction as the default faction of its affiliation component", async () => {
+    const { parseAll } = await import("../../src/formats/enfusion-text.js");
+    const { basesLayer } = generateConflictScenario({ ...MINIMAL_OPTS, bases: [...MINIMAL_OPTS.bases, { name: "Relay1", position: "0 0 0", faction: "FIA", type: "relay" as const }] });
+    const grp = parseAll(basesLayer)[0];
+    for (const [name, faction] of [["BaseAlpha", "US"], ["BaseBravo", "USSR"], ["BaseCharlie", "US"], ["Relay1", "FIA"]]) {
+      const comps = grp.children.find((c) => c.id === name)!.children.find((c) => c.type === "components")!;
+      const aff = comps.children.find((c) => c.type === "SCR_FactionAffiliationComponent" && c.id === "{5AFC974A2595F05D}")!;
+      expect(aff.properties).toEqual([expect.objectContaining({ key: "faction affiliation", value: faction })]);
+    }
   });
 });

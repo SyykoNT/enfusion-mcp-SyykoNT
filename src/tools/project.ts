@@ -1,20 +1,20 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import { relative, extname, resolve } from "node:path";
-import { readFileSync, existsSync, writeFileSync, mkdirSync, statSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { rewriteFile } from "../utils/rewrite-file.js";
 import { dirname } from "node:path";
 import type { Config } from "../config.js";
-import { isContained, validateProjectPath } from "../utils/safe-path.js";
+import { assertWritable, isContained, validateProjectPath } from "../utils/safe-path.js";
 import { findGproj, resolveWriteAddon } from "../utils/game-paths.js";
 import { listDirectory, formatSize } from "../utils/dir-listing.js";
 
-/** Extensions safe to read as text. Mirrors game_read's list. */
 const TEXT_EXTENSIONS = new Set([
   ".c", ".et", ".conf", ".gproj", ".ent", ".layer", ".st",
   ".layout", ".txt", ".json", ".xml", ".csv", ".md",
 ]);
 
-/** Upper bound on a single read, matching game_read's 500 KB ceiling. */
 const MAX_READ_BYTES = 512_000;
 
 export function registerProject(server: McpServer, config: Config): void {
@@ -22,10 +22,9 @@ export function registerProject(server: McpServer, config: Config): void {
     "project",
     {
       description:
-        "Browse, read, or write files in an Arma Reforger Workbench project directory. Use action='browse' to list files, action='read' to read a file, action='write' to write a file.",
+        "Default action: browse. Browse, read, or write files in an Arma Reforger Workbench project directory. Use action='browse' to list files, action='read' to read a file, action='write' to write a file.",
       inputSchema: {
-        action: z
-          .enum(["browse", "read", "write"])
+        action: actionArg(["browse", "read", "write"], "browse")
           .describe("Operation to perform: browse (list files), read (read a file), write (write a file)"),
         path: z
           .string()
@@ -38,8 +37,9 @@ export function registerProject(server: McpServer, config: Config): void {
           ),
         pattern: z
           .string()
+          .max(256)
           .optional()
-          .describe("(browse) File extension filter (e.g., '*.c', '*.et')"),
+          .describe("(browse) File name filter, * matches anything (e.g., '*.c', 'SCR_*.et')"),
         content: z
           .string()
           .optional()
@@ -136,9 +136,6 @@ export function registerProject(server: McpServer, config: Config): void {
             };
           }
 
-          // Guard binary and oversized files, matching game_read. Without this,
-          // reading a .xob/.edds returned megabytes of mojibake straight into
-          // context, and a large .c file could swamp it outright.
           const ext = extname(fullPath).toLowerCase();
           if (!TEXT_EXTENSIONS.has(ext)) {
             return {
@@ -190,7 +187,6 @@ export function registerProject(server: McpServer, config: Config): void {
 
         try {
           const fullPath = validateProjectPath(basePath, inputPath);
-          // The file's addon is the nearest folder up to the base with a .gproj, and it must pass the write guard.
           const base = resolve(basePath);
           let addonDir = dirname(fullPath);
           while (addonDir !== base && isContained(base, addonDir) && !findGproj(addonDir)) addonDir = dirname(addonDir);
@@ -198,14 +194,14 @@ export function registerProject(server: McpServer, config: Config): void {
           if ("error" in target) {
             return { content: [{ type: "text", text: target.error }], isError: true };
           }
+          assertWritable(config, target.dir, fullPath);
           const shouldCreateDirs = createDirectories !== false;
 
           if (shouldCreateDirs) {
             mkdirSync(dirname(fullPath), { recursive: true });
           }
 
-          writeFileSync(fullPath, content, "utf-8");
-          const sizeBytes = Buffer.byteLength(content, "utf-8");
+          const sizeBytes = rewriteFile(fullPath, content);
 
           return {
             content: [

@@ -1,10 +1,3 @@
-/**
- * EMCP_WB_Terrain.c - Terrain operations handler
- *
- * Actions: getHeight, getBounds
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Terrain"
- */
-
 class EMCP_WB_TerrainRequest : JsonApiStruct
 {
 	string action;

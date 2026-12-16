@@ -78,7 +78,6 @@ describe("generateLayoutTree", () => {
   });
 
   it("emits an anonymous child block", () => {
-    // A brace block opened by whitespace only (no type name before it).
     expect(out).toMatch(/\n\s+\{/);
   });
 
@@ -91,11 +90,8 @@ describe("generateLayoutTree", () => {
   });
 
   it("gives each child the slot type inferred from its parent", () => {
-    // Overlay + VerticalLayout are children of the root Frame -> FrameWidgetSlot
     expect(out).toContain("Slot FrameWidgetSlot");
-    // Image is a child of Overlay -> OverlayWidgetSlot
     expect(out).toContain("Slot OverlayWidgetSlot");
-    // Timer is a child of VerticalLayout -> LayoutSlot
     expect(out).toContain("Slot LayoutSlot");
   });
 
@@ -139,7 +135,6 @@ describe("generateLayout (flat back-compat API)", () => {
   it("positions the panel with a FrameWidgetSlot and omits a root slot", () => {
     const out = generateLayout({ name: "Test", layoutType: "hud" });
     expect(out).toContain("Slot FrameWidgetSlot");
-    // Root frame line has no slot immediately after it.
     expect(out.split("\n")[0]).toBe("FrameWidgetClass {");
   });
 
@@ -152,19 +147,10 @@ describe("generateLayout (flat back-compat API)", () => {
       ],
     });
     expect(out).toContain('Name "Score"');
-    // Text is a string field, so it is quoted even for a bare-looking value.
     expect(out).toContain('Text "0"');
   });
 });
 
-// ---------------------------------------------------------------------------
-// String vs enum property quoting.
-//
-// The rule is derived from the 1177 base-game .layout files: string fields are
-// quoted 100% of the time (Text 1317/1317, Texture 1220/1220, Image 1130/1130),
-// and the enum-valued props form a completely disjoint, always-bare set
-// (SizeMode 1152, Clipping 786, "Horizontal Alignment" 334, "Blend Mode" 59).
-// ---------------------------------------------------------------------------
 describe("property quoting", () => {
   function emit(props: Record<string, string>, components?: WidgetNode["components"]): string {
     return generateLayoutTree({

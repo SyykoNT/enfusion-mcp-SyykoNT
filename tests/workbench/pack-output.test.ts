@@ -28,6 +28,17 @@ describe("checkPackOutput", () => {
     expect(check(join(root, "extra", "x"))).toMatch(/addons dir/);
   });
 
+  it("refuses a folder inside a protected addon outside every addons dir", () => {
+    const fw = join(root, "repos", "Framework");
+    mkdirSync(fw, { recursive: true });
+    writeFileSync(join(fw, "Framework.gproj"), `GameProject {\n ID "Framework"\n GUID "3333333333333333"\n}\n`);
+    const prot = { ...config, protectedAddons: ["Framework"] } as Config;
+    for (const out of [fw, join(fw, "build", "Test")]) {
+      expect(checkPackOutput(prot, addon, GUID, out)).toMatch(/protected addon/);
+      expect(existsSync(join(fw, "build"))).toBe(false);
+    }
+  });
+
   it("refuses another addon's pack, allows its own", () => {
     const out = join(root, "packs", "a");
     mkdirSync(out, { recursive: true });
@@ -64,8 +75,8 @@ describe("-gproj from a command line (argValue)", () => {
   const gproj = (cmd: string) => argValue(cmd, "-gproj") ?? "";
   it("reads quoted and bare -gproj values", () => {
     const exe = `"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Arma Reforger Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe"`;
-    expect(gproj(`${exe} -gproj "C:\\Arma Reforger Modding\\test-addons\\My Addon\\addon.gproj" -addonsDir "C:\\x"`))
-      .toBe("C:\\Arma Reforger Modding\\test-addons\\My Addon\\addon.gproj");
+    expect(gproj(`${exe} -gproj "D:\\example\\Mod Projects\\test-addons\\My Addon\\addon.gproj" -addonsDir "C:\\x"`))
+      .toBe("D:\\example\\Mod Projects\\test-addons\\My Addon\\addon.gproj");
     expect(gproj(`${exe} -GPROJ C:\\a\\addon.gproj -wbSilent`)).toBe("C:\\a\\addon.gproj");
     expect(gproj(`${exe} -wbModule=ResourceManager`)).toBe("");
   });

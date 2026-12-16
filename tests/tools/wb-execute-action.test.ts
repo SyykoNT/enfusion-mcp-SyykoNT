@@ -1,23 +1,40 @@
 import { describe, it, expect, vi } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { WorkbenchClient } from "../../src/workbench/client.js";
-import { registerWbExecuteAction } from "../../src/tools/wb-execute-action.js";
+import { registerWbExecuteAction, type ModalDeps } from "../../src/tools/wb-execute-action.js";
 
 type Result = { content: { text: string }[]; isError?: boolean };
 
-// Stub client (edit mode unless told otherwise); the test only checks which menu paths reach call().
+const noWorkbench = { ownership: async () => ({ state: "none", why: "nothing listens" }), helper: {}, processInfo: async () => undefined, pollMs: 250, budgetMs: 3000 } as unknown as ModalDeps;
 function tool(mode = "edit") {
   const client = {
     state: { connected: true, mode },
     probeMode: vi.fn(async () => mode),
+    blockingDialog: vi.fn(async () => undefined),
     endpoint: "127.0.0.1:5775",
+    port: 5775,
     watchNote: vi.fn(async () => ""),
-    call: vi.fn(async () => ({ executed: true })),
+    call: vi.fn(async (): Promise<Record<string, unknown>> => ({ executed: 1 })),
   };
   let handler: (a: { menuPath: string; module?: string }) => Promise<Result> = async () => ({ content: [] });
-  registerWbExecuteAction({ registerTool: (_n: string, _d: unknown, h: typeof handler) => (handler = h) } as unknown as McpServer, client as unknown as WorkbenchClient);
+  registerWbExecuteAction({ registerTool: (_n: string, _d: unknown, h: typeof handler) => (handler = h) } as unknown as McpServer, client as unknown as WorkbenchClient, { workbenchPort: 5777 }, noWorkbench);
   return { client, run: (menuPath: string, module = "WorldEditor") => handler({ menuPath, module }), raw: (a: { menuPath: string; module?: string }) => handler(a) };
 }
+
+describe("wb_execute_action handler replies", () => {
+  it.each([
+    [{ executed: 1 }, "**Action Executed**", false],
+    [{ executed: 0 }, "**Action not executed**", true],
+    [{ executed: "0" }, "**Action result unread**", true],
+    [{}, "**Action result unread**", true],
+  ] as const)("reads %j", async (reply, message, isError) => {
+    const t = tool();
+    t.client.call.mockResolvedValueOnce(reply);
+    const result = await t.run("Edit,Undo");
+    expect(result.content[0].text).toContain(message);
+    expect(result.isError === true).toBe(isError);
+  });
+});
 
 describe("wb_execute_action block list", () => {
   it.each(["File,Save", "file, save world", " File , Save"])("blocks the World Editor save %j and points to wb_save", async (path) => {

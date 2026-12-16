@@ -8,7 +8,6 @@ import { myGamesDir } from "../../src/utils/game-paths.js";
 import { writeRefusal } from "../../src/tuning-server/write-guard.js";
 
 const root = mkdtempSync(join(tmpdir(), "emcp-tuneguard-"));
-// A fake home, so the "Workshop cache" case is a temp folder: an unguarded build must not reach the real cache.
 const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME, PROFILE: process.env.ENFUSION_WORKBENCH_PROFILE, FORBIDDEN: process.env.ENFUSION_FORBIDDEN_DIRS };
 process.env.USERPROFILE = process.env.HOME = join(root, "home");
 delete process.env.ENFUSION_WORKBENCH_PROFILE;
@@ -39,7 +38,6 @@ describe("tuning server write guard", () => {
   });
 
   it("refuses an addon inside a Workshop cache", () => {
-    // Checked before anything is created: a path outside the fake home could be a real Workbench addons folder.
     const cached = join(myGamesDir(), "ArmaReforgerWorkbench", "addons", "SomeMod");
     expect(root.startsWith(tmpdir())).toBe(true);
     expect(cached.startsWith(join(root, "home"))).toBe(true);
@@ -55,7 +53,6 @@ describe("tuning server write guard", () => {
     expect(writeRefusal(config, addon(join(projects, "RoadForger"), "3333333333333333"))).toBeNull();
   });
 
-  // index.ts runs on import, so the start-up refusal is checked in a child process; an unguarded start stays up and hits the timeout (status null).
   it("the server does not start on a protected addon: it exits 1 with the reason", () => {
     const repo = join(__dirname, "..", "..");
     const refused =
@@ -65,7 +62,7 @@ describe("tuning server write guard", () => {
         timeout: 20000,
         env: {
           ...process.env,
-          ENFUSION_TUNING_READONLY: "", // a shell with =1 would skip the guard by design
+          ENFUSION_TUNING_READONLY: "",
           USERPROFILE: join(root, "home"),
           HOME: join(root, "home"),
           ENFUSION_PROJECT_PATH: projects,

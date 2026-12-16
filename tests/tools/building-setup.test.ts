@@ -12,8 +12,6 @@ import {
   type BuildingPart,
 } from "../../src/tools/building-setup.js";
 
-// ── Test helpers ─────────────────────────────────────────────────────────────
-
 function makePart(overrides: Partial<BuildingPart> = {}): BuildingPart {
   return {
     name: "wall_01",
@@ -39,8 +37,6 @@ function makeManifest(overrides: Partial<BuildingManifest> = {}): BuildingManife
     ...overrides,
   };
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("building-setup", () => {
   describe("ManifestSchema", () => {
@@ -144,7 +140,6 @@ describe("building-setup", () => {
       });
       const result = generateDestructionComponent(part, "");
 
-      // 3 phases: health = 1 - 1/4 = 0.75, 1 - 2/4 = 0.50, 1 - 3/4 = 0.25
       expect(result).toContain("Health 0.75");
       expect(result).toContain("Health 0.50");
       expect(result).toContain("Health 0.25");
@@ -248,5 +243,45 @@ describe("building-setup", () => {
 
       expect(result).toContain('Object "Mod/TestHouse_01.xob"');
     });
+  });
+});
+
+describe("building_setup tool", () => {
+  it("references each part at the path it was written to, with the GUID of its .meta", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { registerBuildingSetup } = await import("../../src/tools/building-setup.js");
+    const root = mkdtempSync(join(tmpdir(), "emcp-bs-"));
+    const addon = join(root, "Demo");
+    mkdirSync(addon);
+    writeFileSync(join(addon, "Demo.gproj"), "GameProject {\n ID \"Demo\"\n}\n");
+    const manifestPath = join(root, "building_manifest.json");
+    writeFileSync(manifestPath, JSON.stringify(makeManifest({ building_name: "House", parts: [makePart({ name: "Door", unique: true })] })));
+    let run!: (a: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }>;
+    registerBuildingSetup({ registerTool: (_n: string, _d: unknown, h: typeof run) => { run = h; } } as never, { projectPath: root, gamePath: join(root, "game") } as never);
+    const r = await run({ manifestPath, modPrefix: "", outputDir: join(addon, "Prefabs", "Town"), projectPath: addon, dryRun: false });
+    expect(r.isError).toBeUndefined();
+    const meta = readFileSync(join(addon, "Prefabs", "Town", "Parts", "Door.et.meta"), "utf-8");
+    const guid = meta.match(/\{([0-9A-F]{16})\}Prefabs\/Town\/Parts\/Door\.et/)![1];
+    expect(readFileSync(join(addon, "Prefabs", "Town", "House.et"), "utf-8")).toContain(`"{${guid}}Prefabs/Town/Parts/Door.et"`);
+  });
+
+  it("takes an existing part's GUID from the Name line of its .meta", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { registerBuildingSetup } = await import("../../src/tools/building-setup.js");
+    const root = mkdtempSync(join(tmpdir(), "emcp-bs-"));
+    const addon = join(root, "Demo");
+    mkdirSync(join(addon, "Prefabs", "Structures", "House", "Parts"), { recursive: true });
+    writeFileSync(join(addon, "Demo.gproj"), "GameProject {\n ID \"Demo\"\n}\n");
+    writeFileSync(join(addon, "Prefabs", "Structures", "House", "Parts", "Door.et.meta"), "MetaFileClass {\n // was {FFFFFFFFFFFFFFFF}\n Name \"{1234567890ABCDEF}Prefabs/Structures/House/Parts/Door.et\"\n}\n");
+    const manifestPath = join(root, "building_manifest.json");
+    writeFileSync(manifestPath, JSON.stringify(makeManifest({ building_name: "House", parts: [makePart({ name: "Door", unique: true })] })));
+    let run!: (a: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }>;
+    registerBuildingSetup({ registerTool: (_n: string, _d: unknown, h: typeof run) => { run = h; } } as never, { projectPath: root, gamePath: join(root, "game") } as never);
+    await run({ manifestPath, modPrefix: "", projectPath: addon, dryRun: false });
+    expect(readFileSync(join(addon, "Prefabs", "Structures", "House", "House.et"), "utf-8")).toContain(`"{1234567890ABCDEF}Prefabs/Structures/House/Parts/Door.et"`);
   });
 });

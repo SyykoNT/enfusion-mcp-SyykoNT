@@ -4,7 +4,6 @@ import {
   recentPresses, textHash, type AuthInput, type Signals, type Ctx, type WinInfo,
 } from "../../src/watchdog/signals.js";
 
-// The verbatim dialog texts from the PA-1 to PA-4 probes (the two line breaks are in the one UIA Text), and the vanilla one from the lock file.
 const FIND = "Allow script 'Scripts/Game/MCPAuthProbe/MCPAuthProbe_GameCalls.c:32'\nto access potentially dangerous\nmethod 'FileIO.FindFiles'?";
 const MKDIR = "Allow script 'Scripts/Game/MCPAuthProbe/MCPAuthProbe_GameCalls.c:38'\nto access potentially dangerous\nmethod 'FileIO.MakeDirectory'?";
 const RUNCMD = "Allow script 'Scripts/WorkbenchGame/MCPAuthProbe/MCPAuthProbe_Plugins.c:43'\nto access potentially dangerous\nmethod 'Workbench.RunCmd'?";
@@ -57,7 +56,6 @@ describe("decideAuth", () => {
   const choice = (over: Partial<AuthInput>) => decideAuth({ ...base, ...over }).choice;
 
   it("rules: yes for a script in a loaded addon, whatever the addon", () => {
-    // A test addon, a user mod, CRF, Lobby, a Workshop mod and vanilla all reach decideAuth as "in the load set"
     expect(choice({})).toBe("yes");
     expect(choice({ parsed: parsed("BaseContainerTools.LoadContainer") })).toBe("yes");
   });
@@ -170,7 +168,7 @@ describe("log lines", () => {
 });
 
 describe("a Script Authorization dialog that stays open is reported as that kind", () => {
-  const ctx: Ctx = { owned: false, dismiss: "watched", autoRecover: false, lockHeld: false, recoverAfterMs: 300_000 };
+  const ctx: Ctx = { owned: false, dismiss: "watched" };
   const sig = (kind: "script_authorization" | "other"): Signals => ({ now: 20_000, alive: true, dialog: { hwnd: 1, kind, since: 5000 } });
 
   it("after 10 s the state is blocked_dialog with kind script_authorization, and it is never clicked", () => {

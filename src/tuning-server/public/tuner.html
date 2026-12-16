@@ -97,13 +97,12 @@ const MAYBE_UNREAD = "kept as found in 1.9 data; unverified whether the game rea
 const ENGINE_NOTES = { Inertia: MAYBE_UNREAD, Friction: MAYBE_UNREAD };
 const AXLE_BLOCKS = [["tyre", "Tyre"], ["steering", "Steering"], ["suspension", "Suspension"], ["wheel", "Wheel"], ["swaybar", "Swaybar"]];
 
-let cur = null;          // { rel, body } of the loaded vehicle
+let cur = null;
 let lastMtime = null;
 let deepLinkMiss = null;
-let writing = false;     // a POST is in flight: Apply stays disabled and the poll stays quiet
-let unseenWrite = false; // a write succeeded but its reload failed: the next new mtime is that write, not a change by someone else
-let typedWarn = null;    // { id, text } of the round-trip warning on the banner: it belongs to one field, and only that field's exact entry or reset clears it
-/** Every editable value on the page: id -> { target, loaded, value, touched }. */
+let writing = false;
+let unseenWrite = false;
+let typedWarn = null;
 let rows = new Map();
 
 function showBanner(kind, text) {
@@ -112,20 +111,16 @@ function showBanner(kind, text) {
   b.textContent = text;
 }
 
-// ---- rendering ---------------------------------------------------------
-
 function sourceHtml(f) {
   if (!f || f.value === null || f.value === undefined || f.source === "unresolved") return '<span class="src unr">unset</span>';
   if (f.source === "own") return `<span class="src own" title="${esc(f.file || "")}">own</span>`;
   if (f.source === "template") return `<span class="src tpl" title="${esc(f.file || "")}">template ${esc(baseName(f.file))}</span>`;
-  // An override copy and its vanilla original share a path, so say which one it is.
   const label = f.file === cur.rel ? "inherited from the vanilla original" : `inherited from ${baseName(f.file)}`;
   return `<span class="src inh" title="${esc(f.file || "")}">${esc(label)}</span>`;
 }
 
 const span = (v) => (v > 0 ? [0, v * 3] : v < 0 ? [v * 3, 0] : [-1, 1]);
 
-/** One editable value: a slider, a number box, a reset button and where the value came from. */
 function row(id, key, f, target, opts = {}) {
   const v = typeof f?.value === "number" ? f.value : null;
   const val = v ?? 0;
@@ -140,13 +135,11 @@ function row(id, key, f, target, opts = {}) {
     ${sourceHtml(f)}</div>`;
 }
 
-/** A read-only field (strings, enums, TorqueShare). */
 function ro(key, f, note) {
   const v = f && f.value !== null && f.value !== undefined ? f.value : "(unset)";
   return `<div class="ro" title="${esc(note || "")}"><span>${esc(key)}</span><span>${esc(v)}${note ? ` <span class="hint">(${esc(note)})</span>` : ""}</span>${sourceHtml(f)}</div>`;
 }
 
-/** A plain page input that is never written (load, camber, slip for the combined curves). */
 function input(id, label, value, min, max) {
   return `<div class="sr"><label>${esc(label)}</label><input type="range" id="${id}R" min="${min}" max="${max}" step="any" value="${value}" data-in="${id}"><input type="number" id="${id}" step="any" value="${value}" data-in="${id}"></div>`;
 }
@@ -255,8 +248,6 @@ function renderEngine(fields) {
     `<p class="note">An approximate shape drawn from these fields, not the game's own torque curve.</p></div></div>`;
 }
 
-// ---- charts ------------------------------------------------------------
-
 const range = (from, to, n) => Array.from({ length: n + 1 }, (_, i) => from + ((to - from) * i) / n);
 
 function drawChart(id, series, marks = []) {
@@ -320,7 +311,6 @@ function drawChart(id, series, marks = []) {
   ctx.setLineDash([]);
 }
 
-/** Current values of a part's rows, by key (tyre coefficients, engine fields). */
 function values(prefix) {
   const out = {};
   for (const [id, r] of rows) if (id.startsWith(prefix)) out[id.slice(id.lastIndexOf(".") + 1)] = r.value;
@@ -354,7 +344,6 @@ function drawTyre() {
   }
 }
 
-/** Engine torque, shaped from the fields; friction is left out because whether 1.9 reads it is unverified. */
 function engineTorque(rpm, e) {
   if (rpm <= e.RpmIdle || rpm >= e.RpmMax) return 0;
   if (rpm <= e.RpmMaxTorque) {
@@ -382,13 +371,10 @@ function redraw() {
   drawEngine();
 }
 
-// ---- edits -------------------------------------------------------------
-
 function changedRows() {
   return [...rows.values()].filter((r) => r.touched && r.value !== r.loaded);
 }
 
-/** The POST body: only changed values, grouped by axle ID and by differential name plus location. */
 function changesBody() {
   const out = {};
   const axles = new Map(), diffs = new Map();
@@ -414,7 +400,6 @@ function refreshWriteState() {
   const btn = $("writeBtn");
   btn.disabled = writing || !$("allowWrite").checked || n === 0 || !cur;
   btn.textContent = n ? `Apply ${n} change(s) to prefab` : "Apply to prefab";
-  // Nothing can be edited or switched while a write is out: a successful write reloads the page values.
   $("panels").disabled = $("vehicle").disabled = $("reloadBtn").disabled = writing;
 }
 
@@ -431,7 +416,6 @@ function setRow(sr, v, touched) {
   sr.classList.toggle("unset", !touched && r.loaded === null);
 }
 
-/** Digits and decimal exponent of a plain number text, so "1.50" and "15e-1" compare equal ("0" for zero). */
 function digitsOf(s) {
   const m = /^[+-]?(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(s.trim());
   if (!m) return null;
@@ -439,7 +423,6 @@ function digitsOf(s) {
   return d ? d + "e" + (Number(m[3] || 0) + m[1].length - lead) : "0";
 }
 
-/** The text the server writes for n: plain decimal, no exponent (same digits as et-write.ts formatNumber). */
 function formatNumber(n) {
   const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(String(n));
   if (!m) return String(n);
@@ -447,7 +430,6 @@ function formatNumber(n) {
   return Number(exp) < 0 ? `${sign}0.${"0".repeat(-Number(exp) - 1)}${int}${frac}` : `${sign}${int}${frac}${"0".repeat(Number(exp) - frac.length)}`;
 }
 
-/** True when the text that will be written for v reads as the same number as the text that was typed. */
 function exact(text, v) {
   const d = digitsOf(text);
   return d === null || d === "0" || digitsOf(formatNumber(v)) === d;
@@ -462,7 +444,6 @@ function clearTypedWarn(id) {
 document.addEventListener("input", (e) => {
   const t = e.target;
   if (t.dataset.in) {
-    // A page input: keep its slider and box together, then redraw.
     const v = parseFloat(t.value);
     if (!Number.isFinite(v)) return;
     const other = t.id === t.dataset.in ? $(t.dataset.in + "R") : $(t.dataset.in);
@@ -497,8 +478,6 @@ document.addEventListener("click", (e) => {
   redraw();
 });
 
-// ---- server ------------------------------------------------------------
-
 const apiUrl = (rel) => "/api/vehicles/" + rel.split("/").map(encodeURIComponent).join("/");
 
 async function loadVehicleList() {
@@ -517,7 +496,6 @@ async function loadVehicleList() {
     select.appendChild(opt);
   }
   select.onchange = () => tryLoad(select.value);
-  // ?vehicle=<addon-relative path> opens that prefab directly.
   const wanted = new URLSearchParams(window.location.search).get("vehicle");
   if (wanted) {
     if (body.vehicles.some((v) => v.path === wanted)) select.value = wanted;
@@ -554,7 +532,6 @@ async function loadVehicle(rel, manual) {
 
 const why = (e) => (e instanceof Error ? e.message : String(e));
 
-/** loadVehicle for timers and handlers: a failure becomes a warn banner, never an unhandled rejection. Returns whether the page now shows the file. */
 async function tryLoad(rel, manual) {
   try {
     return await loadVehicle(rel, manual);
@@ -564,14 +541,12 @@ async function tryLoad(rel, manual) {
   }
 }
 
-// A Workbench save bumps the mtime; re-read then, unless that would throw away edits.
 async function pollForChanges() {
   if (!cur || writing || !$("autoWatch").checked) return;
   try {
     const body = await (await fetch(apiUrl(cur.rel))).json();
-    // A write that began during the fetch changes the file itself; writeChanges reloads it afterwards.
     if (writing || body.status !== "ok" || body.mtimeMs === lastMtime) return;
-    if (unseenWrite) { // our own write: keep its banner
+    if (unseenWrite) {
       unseenWrite = false;
       lastMtime = body.mtimeMs;
       return;
@@ -582,7 +557,6 @@ async function pollForChanges() {
       showBanner("warn", `${cur.rel} changed on disk. Reload to see it; your ${pending} change(s) not yet applied would be lost.`);
     } else await tryLoad(cur.rel);
   } catch {
-    // server down or file mid-write; try again next tick
   }
 }
 setInterval(pollForChanges, 1500);
@@ -603,7 +577,6 @@ async function writeChanges() {
       return;
     }
     if (!res.ok || body.status !== "ok") {
-      // The server's own words, so a refusal reads exactly as it was given.
       showBanner("err", `The server refused (HTTP ${res.status}):\n${body.message || ""}`);
       return;
     }
@@ -612,9 +585,8 @@ async function writeChanges() {
     const wrote = `Wrote ${(body.written || []).join(", ")} to ${cur.rel}`, tail = `\n${body.message || ""}${wb ? "\n" + wb : ""}`;
     const seen = lastMtime;
     if (!(await tryLoad(cur.rel))) {
-      // The file is written, so the edits are no longer unsaved even though the page could not show it.
       for (const r of changedRows()) r.loaded = r.value;
-      unseenWrite = lastMtime === seen; // the load already took the write's mtime when it failed while drawing: no poll will see it again
+      unseenWrite = lastMtime === seen;
       for (const e of document.querySelectorAll(".sr.edited")) e.classList.remove("edited");
       showBanner("warn", `${wrote}, but the page could not reload the values. Reload the page.${tail}`);
       return;

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -90,7 +91,7 @@ describe("isSafeVehicleRelPath", () => {
     expect(isSafeVehicleRelPath("C:/Windows/system.ini")).toBe(false);
   });
 
-  it("rejects a colon in any segment (NTFS stream names, B-073)", () => {
+  it("rejects a colon in any segment (NTFS stream names)", () => {
     expect(isSafeVehicleRelPath("Prefabs/Vehicles/Wheeled/X/X.et:hidden.et")).toBe(false);
     expect(isSafeVehicleRelPath("Prefabs/Vehicles/Wheeled:x/X/X.et")).toBe(false);  });
 

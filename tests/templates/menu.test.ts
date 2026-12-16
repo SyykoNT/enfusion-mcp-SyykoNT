@@ -8,10 +8,6 @@ import {
 } from "../../src/templates/menu.js";
 import { generateLayoutTree } from "../../src/templates/layout.js";
 
-/**
- * Count braces in CODE only. Comments legitimately contain braces (a user-supplied
- * label is rendered into one), so counting them raw would flag safe output.
- */
 function codeBraces(src: string): { open: number; close: number } {
   const code = src
     .split("\n")
@@ -76,8 +72,6 @@ describe("generateMenuScript", () => {
     expect(c).toContain('if (input.GetActionTriggered("MenuBack"))');
   });
 
-  // Regression: guarding only the poll leaves the invoker route undebounced, so a mouse
-  // click runs the handler and the poll runs it again in the same frame.
   it("debounces inside the handler, not in the poll condition, so BOTH routes are covered", () => {
     const c = generateMenuScript(BASE_OPTS);
     expect(c).toMatch(/protected void OnBack\(\)\s*\{\s*if \(!ActionReady\("MenuBack"\)\)\s*return;/);

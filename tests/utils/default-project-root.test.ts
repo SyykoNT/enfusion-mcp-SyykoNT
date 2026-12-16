@@ -6,7 +6,6 @@ import type { Config } from "../../src/config.js";
 import { resolveWriteAddon, myGamesDir } from "../../src/utils/game-paths.js";
 import { forbiddenRoot } from "../../src/utils/safe-path.js";
 
-// A temp home, so My Games (and both Workshop caches) are temp folders, never the real ones.
 const root = mkdtempSync(join(tmpdir(), "emcp-dpr-"));
 process.env.USERPROFILE = process.env.HOME = join(root, "home");
 const wbAddons = join(myGamesDir(), "ArmaReforgerWorkbench", "addons");

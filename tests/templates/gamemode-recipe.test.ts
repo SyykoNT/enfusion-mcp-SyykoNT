@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import { composeGamemode, type GamemodeFeature } from "../../src/templates/gamemode-recipe.js";
 import { gamemodeRecipeLoader } from "../../src/templates/gamemode-recipe-loader.js";
 
-/** Count balanced braces to catch obviously broken output. */
 function bracesBalanced(code: string): boolean {
   let depth = 0;
   for (const ch of code) {
@@ -47,7 +46,6 @@ const featGuard: GamemodeFeature = {
 describe("composeGamemode", () => {
   it("merges two features overriding the same method into one override", () => {
     const { code } = composeGamemode([featA, featB]);
-    // Exactly one OnGameModeStart override and one super call.
     expect(code.match(/override void OnGameModeStart\(\)/g)?.length).toBe(1);
     expect(code.match(/super\.OnGameModeStart\(\);/g)?.length).toBe(1);
     expect(code).toContain("DoA();");
@@ -59,7 +57,6 @@ describe("composeGamemode", () => {
   it("emits no auto super when superCall is false", () => {
     const { code } = composeGamemode([featGuard]);
     expect(code).toContain("override bool CanPlayerSpawn_S(int playerId)");
-    // The only super reference is the one inside the authored guard body.
     expect(code.match(/super\.CanPlayerSpawn_S/g)?.length).toBe(1);
   });
 
@@ -111,15 +108,28 @@ describe("gamemodeRecipeLoader (shipped features)", () => {
     const { code, notes } = composeGamemode(features, { description: "All features" });
     expect(code.match(/modded class SCR_GameModeCampaign/g)?.length).toBe(1);
     expect(bracesBalanced(code)).toBe(true);
-    // battle_prep + auto_load_save both hit OnGameModeStart -> merged to one.
     expect(code.match(/override void OnGameModeStart\(\)/g)?.length).toBe(1);
-    // rank_persistence contributes a helper class and a companion class.
     expect(code).toContain("class PersistentRank_Util");
-    expect(code).toContain("modded class SCR_CharacterRankComponent");
+    expect(code).toContain("SCR_CharacterRankComponent.s_OnRankChanged.Insert(PersistentRank_OnRankChanged);");
     expect(notes.length).toBeGreaterThan(0);
   });
 
   it("throws for an unknown feature", () => {
     expect(() => gamemodeRecipeLoader.getFeature("nope")).toThrow(/not found/);
+  });
+});
+
+describe("composeGamemode description", () => {
+  it("keeps every line of a multi-line description in a comment", () => {
+    const { code } = composeGamemode([], { description: "Line one.\nLine two." });
+    expect(code).toContain("// Line two.");
+  });
+});
+
+describe("rank_persistence recipe", () => {
+  it("names the override parameter as the game prototype does", async () => {
+    const { readFileSync } = await import("node:fs");
+    const text = readFileSync("data/recipes/gamemode/rank_persistence.json", "utf-8");
+    expect(text).toContain("void OnPlayerFactionSet_S(SCR_PlayerFactionAffiliationComponent factionComponent, Faction faction)");
   });
 });

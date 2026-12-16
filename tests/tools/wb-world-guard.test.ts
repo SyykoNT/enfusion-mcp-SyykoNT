@@ -1,5 +1,6 @@
 import { afterAll, describe, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,9 +11,6 @@ import { registerWbProjects } from "../../src/tools/wb-projects.js";
 import { registerWbResources } from "../../src/tools/wb-resources.js";
 import type { Config } from "../../src/config.js";
 
-// B-089: a .ent open is refused while the open world's World Editor title ends in *. No test here runs netstat or PowerShell or reads a window:
-// every client gets a stubbed worldProbe and a stubbed call().
-
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (args: Record<string, unknown>) => Promise<Result>;
 
@@ -22,10 +20,10 @@ const DIRTY = { cls: "Qt683QWindowIcon", text: "World Editor - MCPParity/Worlds/
 const CLEAN = { cls: "Qt683QWindowIcon", text: "World Editor - MCPParity/Worlds/MCPParity.ent" };
 const SAVEBITS = { cls: "Qt683QWindowToolSaveBits", text: "Arma Reforger Workbench" };
 const MAIN = { cls: "Qt683QWindowIcon", text: "Enfusion Workbench - MCP Parity Test (throwaway)" };
-// register needs an existing absolute file with no .meta
 const regDir = mkdtempSync(join(tmpdir(), "emcp-wg-"));
 const NEW_WORLD = join(regDir, "New.ent");
 writeFileSync(NEW_WORLD, "");
+writeFileSync(join(regDir, "addon.gproj"), 'GameProject {\n GUID "ABCDABCDABCDABCD"\n}\n');
 afterAll(() => rmSync(regDir, { recursive: true, force: true }));
 const TARGET = "worlds/MP/MpTest/MpTest_Empty.ent";
 
@@ -53,19 +51,26 @@ function setup(over: Over = {}) {
   const netstat = vi.fn(over.netstat ?? (async () => LISTENING));
   const titles = vi.fn(over.titles ?? (async () => ({ wins: [MAIN, CLEAN] })));
   client.worldProbe = { netstat, titles };
-  vi.spyOn(client, "probeMode").mockResolvedValue("edit"); // register and rebuild check the mode first
-  const call = vi.spyOn(client, "call").mockResolvedValue({ status: "ok", message: "" });
+  vi.spyOn(client, "probeMode").mockResolvedValue("edit");
+  let opened = "";
+  const call = vi.spyOn(client, "call").mockImplementation(async (_f, p) => {
+    if (p?.action === "openResource") opened = String(p.path);
+    if (p?.action === "worldInfo") return { status: "ok", worldPath: `$Test:${opened}`, absPath: "" } as never;
+    if (_f === "EMCP_WB_GetState") return { status: "ok", entityCount: 1, currentSubScene: 0 } as never;
+    return { status: "ok", message: "" } as never;
+  });
+  const opens = () => call.mock.calls.filter(([f, p]) => f !== "EMCP_WB_GetState" && p?.action !== "worldInfo");
   const handlers: Record<string, Handler> = {};
   const server = { registerTool: (n: string, _d: unknown, h: Handler) => (handlers[n] = h) } as unknown as McpServer;
   registerWbEditorTools(server, client, {} as Config);
-  registerWbProjects(server, client);
-  registerWbResources(server, client);
-  return { client, call, netstat, titles, handlers };
+  registerWbProjects(server, client, {} as Config);
+  registerWbResources(server, client, { projectPath: tmpdir() } as Config);
+  return { client, call, opens, netstat, titles, handlers };
 }
 
 describe("unsaved-world guard on a .ent open", () => {
   it.each(TOOLS)("$name: an unsaved world is refused with the exact text and nothing is sent to Workbench", async (t) => {
-    const s = setup({ titles: async () => ({ wins: [SAVEBITS, MAIN, DIRTY] }) }); // the World Editor window is not first
+    const s = setup({ titles: async () => ({ wins: [SAVEBITS, MAIN, DIRTY] }) });
     const r = await s.handlers[t.name](t.args(TARGET));
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toBe(refusal("MCPParity/Worlds/MCPParity.ent", TARGET));
@@ -74,10 +79,10 @@ describe("unsaved-world guard on a .ent open", () => {
   });
 
   it.each(TOOLS)("$name: a clean world sends the open with no extra line", async (t) => {
-    const s = setup({ titles: async () => ({ wins: [SAVEBITS, CLEAN, MAIN] }) }); // the post-save window is a window, not a dialog
+    const s = setup({ titles: async () => ({ wins: [SAVEBITS, CLEAN, MAIN] }) });
     const r = await s.handlers[t.name](t.args(TARGET));
     expect(r.isError).toBeUndefined();
-    expect(s.call).toHaveBeenCalledTimes(1);
+    expect(s.opens()).toHaveLength(1);
     expect(s.call.mock.calls[0][0]).toBe(t.api);
     expect(r.content[0].text).not.toContain("Could not check");
   });
@@ -96,7 +101,7 @@ describe("unsaved-world guard on a .ent open", () => {
       const s = setup(over);
       const r = await s.handlers[t.name](t.args(TARGET));
       expect(r.isError).toBeUndefined();
-      expect(s.call).toHaveBeenCalledTimes(1);
+      expect(s.opens()).toHaveLength(1);
       expect(r.content[0].text.split("Could not check for unsaved changes").length).toBe(2);
       expect(r.content[0].text).toContain(warning(why));
     }
@@ -121,7 +126,7 @@ describe("unsaved-world guard on a .ent open", () => {
     const s = setup({ netstat: async () => "Active Connections\r\n  TCP    0.0.0.0:80    0.0.0.0:0    LISTENING    1\r\n" });
     const r = await s.handlers[t.name](t.args(TARGET));
     expect(s.titles).not.toHaveBeenCalled();
-    expect(s.call).toHaveBeenCalledTimes(1);
+    expect(s.opens()).toHaveLength(1);
     expect(r.content[0].text).not.toContain("Could not check");
   });
 
@@ -144,11 +149,12 @@ describe("unsaved-world guard on a .ent open", () => {
     ["wb_open_resource", { path: "Scripts/Game/MyScript.c" }],
     ["wb_projects", { action: "open", name: "MyMod" }],
     ["wb_resources", { action: "open", path: "Prefabs/A.et" }],
-    ["wb_resources", { action: "register", path: NEW_WORLD }], // only action open can raise the prompt
+    ["wb_resources", { action: "register", path: NEW_WORLD }, async () => (writeFileSync(`${NEW_WORLD}.meta`, ""), { status: "ok", message: "" })],
     ["wb_resources", { action: "rebuild", path: "Worlds/New.ent" }],
-    ["wb_resources", { action: "getInfo", path: "Worlds/Other.ent" }],
-  ])("%s %j never runs the check", async (name, args) => {
+    ["wb_resources", { action: "getInfo", path: "Worlds/Other.ent" }, async () => ({ status: 0, resourceName: "x" })],
+  ] as [string, Record<string, unknown>, (() => Promise<Record<string, unknown>>)?][])("%s %j never runs the check", async (name, args, reply) => {
     const s = setup({ netstat: mustNotRun, titles: mustNotRun });
+    if (reply) s.call.mockImplementation(reply as never);
     const r = await s.handlers[name](args);
     expect(r.isError).toBeUndefined();
     expect(s.call).toHaveBeenCalledTimes(1);
@@ -156,10 +162,8 @@ describe("unsaved-world guard on a .ent open", () => {
     expect(s.titles).not.toHaveBeenCalled();
   });
 
-  // Live check on 1.9.0.37: a .gproj open on a world with unsaved changes raised the same "Loading world" prompt.
   const GPROJ = "C:/mods/MyMod/addon.gproj";
 
-  // Only wb_resources still sends a .gproj (wb_projects open and wb_open_resource refuse it, see below).
   describe.each([GPROJ, "C:/mods/MyMod/ADDON.GPROJ"])("a .gproj open of %s", (name) => {
     it.each(TOOLS.filter((t) => t.name === "wb_resources"))("$name on an unsaved world is refused with the Loading world text and nothing is sent", async (t) => {
       const s = setup({ titles: async () => ({ wins: [SAVEBITS, MAIN, DIRTY] }) });
@@ -203,7 +207,7 @@ describe("unsaved-world guard on a .ent open", () => {
     for (const t of TOOLS.filter((x) => x.api === "EMCP_WB_EditorControl")) {
       const s = setup();
       expect((await s.handlers[t.name](t.args(path))).isError).toBeUndefined();
-      expect(s.call).toHaveBeenCalledTimes(1);
+      expect(s.opens()).toHaveLength(1);
       expect(s.call.mock.calls[0]).toEqual(["EMCP_WB_EditorControl", { action: "openResource", path }]);
     }
   });
@@ -211,7 +215,7 @@ describe("unsaved-world guard on a .ent open", () => {
   it("the wb_projects description names the prompt and the refusal", () => {
     let description = "";
     const server = { registerTool: (n: string, d: { description: string }) => n === "wb_projects" && (description = d.description) } as unknown as McpServer;
-    registerWbProjects(server, new WorkbenchClient("127.0.0.1", PORT));
+    registerWbProjects(server, new WorkbenchClient("127.0.0.1", PORT), {} as Config);
     expect(description).toContain('Opening a .ent while the current world has unsaved changes makes Workbench ask "Loading world"');
     expect(description).toContain("so open refuses then");
     expect(description).toContain("A .gproj is refused before anything is sent");
@@ -222,7 +226,7 @@ describe("unsaved-world guard on a .ent open", () => {
   it("the wb_resources description names the .ent and .gproj refusal", () => {
     let description = "";
     const server = { registerTool: (n: string, d: { description: string }) => n === "wb_resources" && (description = d.description) } as unknown as McpServer;
-    registerWbResources(server, new WorkbenchClient("127.0.0.1", PORT));
+    registerWbResources(server, new WorkbenchClient("127.0.0.1", PORT), {} as Config);
     expect(description).toContain("open of a world (.ent) or a project (.gproj) is refused when the World Editor title shows unsaved changes or a layer made with wb_layers is not saved yet");
   });
 
@@ -241,7 +245,7 @@ describe("unsaved-world guard on a .ent open", () => {
     expect(description).toContain("refuses a .ent open when the World Editor title shows unsaved changes");
     expect(description).toContain("A project file (.gproj) is refused before anything is sent");
     expect(description).toContain("start Workbench on that project with wb_launch instead");
-    expect(description).toContain("A layer this MCP created with wb_layers counts as unsaved until wb_save runs");
+    expect(description).toContain("A layer this MCP created with wb_layers counts as unsaved, and the open is refused, until a save is confirmed");
     expect(description).not.toContain("is not detected");
     expect(description).not.toContain("cannot tell whether the world has unsaved changes");
   });

@@ -14,11 +14,9 @@ import { registerWbEditorTools } from "../../src/tools/wb-editor.js";
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (a: Record<string, unknown>) => Promise<Result>;
 
-// Port 1 refuses; the client has a config, so call() used to launch Workbench here. Only wb_launch may (D-025).
 function setup() {
   const client = new WorkbenchClient("127.0.0.1", 1, {} as Config);
-  const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue(undefined);
-  // The .ent open runs the unsaved-world check; stub it so the test does not run netstat or read windows.
+  const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue({ outcome: "launched" });
   const netstat = vi.fn(async () => "Active Connections\r\n");
   client.worldProbe = { netstat, titles: async () => ({ unavailable: "not reached" }) };
   const tools: Record<string, Handler> = {};
@@ -37,16 +35,17 @@ describe("wb_* tools other than wb_launch with Workbench down", () => {
     ["wb_entity_inspect", { name: "MCP_ParityBarrel" }],
     ["wb_read_props", { resource: "Prefabs/x.et" }],
     ["wb_terrain", { action: "getBounds" }],
-    ["wb_validate", { action: "material", path: "x.emat" }],
-    ["wb_layers", { action: "list" }], // read action of a gated tool
-    ["wb_open_resource", { path: "Worlds/x.ent" }], // ungated mutating tool
+    ["wb_validate", { path: "x.edds" }],
+    ["wb_layers", { action: "list" }],
+    ["wb_open_resource", { path: "Worlds/x.ent" }],
   ])("%s returns an error and starts nothing", async (name, args) => {
     const { tools, launch, netstat } = setup();
     const result = await tools[name](args);
     expect(result.isError).toBe(true);
     expect(launch).not.toHaveBeenCalled();
-    expect(netstat).toHaveBeenCalledTimes(name === "wb_open_resource" ? 1 : 0); // only the .ent open reaches the (stubbed) unsaved-world check
-    if (name !== "wb_connect") expect(result.content[0].text).toContain("Tools do not start Workbench");
+    expect(netstat).toHaveBeenCalledTimes(name === "wb_open_resource" ? 1 : 0);
+    if (name === "wb_open_resource") expect(result.content[0].text).toContain("Workbench is not running on 127.0.0.1:1. Start it with wb_launch");
+    else if (name !== "wb_connect") expect(result.content[0].text).toContain("Tools do not start Workbench");
     else expect(result.content[0].text).toContain("start it with wb_launch after checking that nobody else is using Workbench");
   });
 });

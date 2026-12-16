@@ -1,28 +1,20 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { Config } from "../config.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
 import { lookup, scaleNumber, stripGuid, type Edit, type FlatObject } from "../formats/config-override.js";
 import { writeOverride, inspectBase, formatChanges } from "./config-override.js";
+import { userRegex } from "../utils/user-regex.js";
+import { guardedTest, regexAll } from "../utils/guarded-regex.js";
 
-/**
- * Presets over config_override for the values server owners tune most
- * (verified file/class/property names, Arma Reforger 1.8 data):
- *  - xp       Configs/Campaign/XPRewards.conf (+ CampaignXPRewards.conf, Conflict) · SCR_XPRewardInfo.m_iRewardXP by m_eRewardID
- *  - ranks    Configs/Ranks/BaseMilitaryRanks.conf (+ FIAMilitaryRanks.conf) · SCR_RankInfo*.m_iRequiredXP / cooldowns by m_iRank
- *  - arsenal  Configs/EntityCatalog/<F>/InventoryItems_EntityCatalog_<F>.conf · SCR_ArsenalItem.m_iSupplyCost / m_eRequiredRank by prefab
- *  - loadouts Configs/EntityCatalog/<F>/Characters_EntityCatalog_<F>.conf · SCR_EntityCatalogLoadoutData.m_fSpawnSupplyCost / m_eRequiredRank by prefab
- */
 const FACTIONS = ["US", "USSR", "FIA", "CIV", "Factionless"];
 
 interface Category {
   files: (factions: string[]) => string[];
-  /** objects this category edits */
   select: (o: FlatObject) => boolean;
-  /** how `values` keys address an object */
   key: (o: FlatObject) => string;
   valueProp: string;
-  /** extra props affected by `multiplier` */
   multiplyProps: string[];
   rankProp?: string;
 }
@@ -38,7 +30,6 @@ const CATEGORIES: Record<string, Category> = {
   ranks: {
     files: () => ["Configs/Ranks/BaseMilitaryRanks.conf", "Configs/Ranks/FIAMilitaryRanks.conf"],
     select: (o) => /RankInfo/.test(o.node.className ?? o.node.type),
-    // first entries can omit m_iRank (engine default); the rank name still identifies them
     key: (o) => `${o.props.m_iRank ?? ""} ${o.props.m_sRankName ?? ""}`,
     valueProp: "m_iRequiredXP",
     multiplyProps: ["m_iRequiredXP"],
@@ -66,14 +57,14 @@ export function registerEconomy(server: McpServer, config: Config): void {
     "economy",
     {
       description:
-        "Tune a server's economy with a config-override mod (no scripting): XP rewards, rank thresholds, " +
+        "Default action: inspect. Tune a server's economy with a config-override mod (no scripting): XP rewards, rank thresholds, " +
         "arsenal supply costs / required ranks, loadout spawn costs. 'inspect' lists current base-game values; " +
         "'set' writes overrides into an addon (multiplier and/or per-key values). Keys: xp = reward IDs " +
         "(ENEMY_KILL, BASE_SEIZED, …); ranks = rank IDs or names (PRIVATE, CORPORAL, SERGEANT…); arsenal/loadouts = " +
         "regex on the prefab path (e.g. 'M16|AK74', 'Sniper'). Then `mod` build and load the addon on the server " +
         "(for a public server, publish it on the Workshop and list it in server.json mods). For anything else use `config_override`.",
       inputSchema: {
-        action: z.enum(["inspect", "set"]),
+        action: actionArg(["inspect", "set"], "inspect"),
         category: z.enum(["xp", "ranks", "arsenal", "loadouts"]),
         modName: z.string().optional().describe("(set) Addon folder under the project path or ENFUSION_ADDONS_DIR. set needs modName or projectPath"),
         projectPath: z.string().optional().describe("(set) Addon root path, for an addon outside the project path. Wins over modName"),
@@ -89,14 +80,15 @@ export function registerEconomy(server: McpServer, config: Config): void {
       const files = cat.files(factions?.length ? factions : FACTIONS);
       try {
         if (action === "inspect") {
-          const re = filter ? new RegExp(filter, "i") : null;
+          const re = filter ? userRegex(filter, "i") : null;
           const out: string[] = [];
           for (const f of files) {
             let r;
             try { r = inspectBase(config, f); } catch { out.push(`### ${f}\n(not found)`); continue; }
-            const rows = r.objects
-              .filter(cat.select)
-              .filter((o) => !re || re.test(cat.key(o)))
+            const selected = r.objects.filter(cat.select);
+            const hits = re ? regexAll(re, selected.map(cat.key)) : [];
+            const rows = selected
+              .filter((_, i) => !re || hits[i])
               .map((o) => {
                 const extra = [cat.valueProp, ...cat.multiplyProps.filter((p) => p !== cat.valueProp), ...(cat.rankProp ? [cat.rankProp] : [])]
                   .filter((p) => o.props[p] !== undefined).map((p) => `${p}=${o.props[p]}`).join(" ");
@@ -120,20 +112,18 @@ export function registerEconomy(server: McpServer, config: Config): void {
             edits.push({
               match: cat.select,
               property: prop,
-              // xp/ranks: scale rewards and thresholds only; penalties and the negative
-              // "renegade" thresholds stay as they are (set them explicitly with values)
               value: (cur) => ((category === "xp" || category === "ranks") && cur !== undefined && Number(cur) <= 0 ? null : scaleNumber(cur, multiplier)),
             });
           }
         }
         for (const [k, v] of Object.entries(values ?? {})) {
-          const re = category === "xp" ? new RegExp(`^${k}$`, "i") : new RegExp(k, "i");
-          edits.push({ match: (o) => cat.select(o) && re.test(cat.key(o)), property: cat.valueProp, value: String(v) });
+          const test = guardedTest(category === "xp" ? new RegExp(`^${k}$`, "i") : userRegex(k, "i"));
+          edits.push({ match: (o) => cat.select(o) && test(cat.key(o)), prime: (os) => test.prime(os.filter(cat.select).map(cat.key)), property: cat.valueProp, value: String(v) });
         }
         if (requiredRank && cat.rankProp) {
           for (const [k, rank] of Object.entries(requiredRank)) {
-            const re = new RegExp(k, "i");
-            edits.push({ match: (o) => cat.select(o) && re.test(cat.key(o)), property: cat.rankProp, value: rank.toUpperCase() });
+            const test = guardedTest(userRegex(k, "i"));
+            edits.push({ match: (o) => cat.select(o) && test(cat.key(o)), prime: (os) => test.prime(os.filter(cat.select).map(cat.key)), property: cat.rankProp, value: rank.toUpperCase() });
           }
         }
 

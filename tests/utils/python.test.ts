@@ -5,13 +5,11 @@ vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
 const { execFileSync } = await import("node:child_process");
 const exec = vi.mocked(execFileSync);
 
-/** Fresh module each time, since findPython caches per process. */
 async function find() {
   vi.resetModules();
   return (await import("../../src/utils/python.js")).findPython();
 }
 
-/** Fake interpreters: command name -> `--version` output; anything else is "not found". */
 function installed(versions: Record<string, string>) {
   exec.mockImplementation(((cmd: string) => {
     if (cmd in versions) return versions[cmd];

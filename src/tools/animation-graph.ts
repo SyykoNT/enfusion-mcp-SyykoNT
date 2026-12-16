@@ -1,9 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { writeFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
-import { dirname, join, extname } from "node:path";
+import { actionArg } from "../utils/action-arg.js";
+import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { createNewFiles } from "../utils/rewrite-file.js";
+import { dirname, join, extname, relative } from "node:path";
 import type { Config } from "../config.js";
-import { validateProjectPath } from "../utils/safe-path.js";
+import { assertWritable, validateProjectPath } from "../utils/safe-path.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
 import { PakVirtualFS } from "../pak/vfs.js";
 import {
@@ -17,8 +19,6 @@ import {
 import { generateSuggestions, formatSuggestions } from "../animation/suggestions.js";
 import { generateGuide } from "../animation/guides.js";
 
-// ── Shared interface ──────────────────────────────────────────────────────────
-
 interface VehicleConfig {
   vehicleName: string;
   vehicleType: string;
@@ -31,21 +31,17 @@ interface VehicleConfig {
   dialList: string[];
 }
 
-// ── Author helpers (from animation-graph-author.ts) ───────────────────────────
-
-function generateAgrAuthor(cfg: VehicleConfig): string {
+function generateAgrAuthor(cfg: VehicleConfig, astRel: string): string {
   const lines: string[] = [];
 
   lines.push("AnimSrcGraph {");
   lines.push(
-    ` AnimSetTemplate "{PLACEHOLDER_GUID}${cfg.vehicleType}/${cfg.vehicleName}/workspaces/${cfg.vehicleName}.ast"`
+    ` AnimSetTemplate "{PLACEHOLDER_GUID}${astRel}"`
   );
   lines.push(` ControlTemplate AnimSrcGCT "{PLACEHOLDER_GUID_2}" {`);
 
-  // Variables
   lines.push(`  Variables {`);
 
-  // Standard vehicle variables — order follows LAV25 pattern
   lines.push(`   AnimSrcGCTVarFloat VehicleSteering {`);
   lines.push(`    MinValue -1`);
   lines.push(`    MaxValue 1`);
@@ -121,7 +117,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
   lines.push(`    MaxValue 100`);
   lines.push(`   }`);
 
-  // Suspension variables (always included, count matches wheelCount)
   for (let i = 0; i < cfg.wheelCount; i++) {
     lines.push(`   AnimSrcGCTVarFloat suspension_${i} {`);
     lines.push(`    MinValue -1`);
@@ -143,7 +138,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
   lines.push(`    MaxValue 360`);
   lines.push(`   }`);
 
-  // Wheel rotation variables
   for (let i = 0; i < cfg.wheelCount; i++) {
     lines.push(`   AnimSrcGCTVarFloat wheel_${i} {`);
     lines.push(`    MinValue -360`);
@@ -235,7 +229,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
 
   lines.push(`  }`);
 
-  // Commands
   lines.push(`  Commands {`);
   lines.push(`   AnimSrcGCTCmd CMD_Vehicle_SwitchSeat {`);
   lines.push(`   }`);
@@ -269,10 +262,8 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
   lines.push(`   }`);
   lines.push(`  }`);
 
-  // IK Chains
   lines.push(`  IkChains {`);
 
-  // Standard character limb chains
   lines.push(`   AnimSrcGCTIkChain LeftLeg {`);
   lines.push(`    Joints {`);
   lines.push(`     "leftleg"`);
@@ -321,7 +312,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
   lines.push(`    ChainAxis "-y"`);
   lines.push(`   }`);
 
-  // Suspension IK chains
   if (cfg.hasSuspensionIK) {
     for (let i = 0; i < cfg.wheelCount; i++) {
       lines.push(`   AnimSrcGCTIkChain suspension${i} {`);
@@ -332,7 +322,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
     }
   }
 
-  // Shock absorber chains — rear wheels (indices >= wheelCount/2)
   if (cfg.hasShockAbsorbers) {
     const rearStart = Math.floor(cfg.wheelCount / 2);
     for (let i = rearStart; i < cfg.wheelCount; i++) {
@@ -349,7 +338,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
     }
   }
 
-  // Steering linkage chains — front wheels (first half)
   if (cfg.hasSteeringLinkage) {
     const frontCount = Math.floor(cfg.wheelCount / 2);
     for (let i = 0; i < frontCount; i++) {
@@ -368,14 +356,11 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
 
   lines.push(`  }`);
 
-  // Bone Masks
   lines.push(`  BoneMasks {`);
 
-  // Chassis mask — wheel bones + suspension bones
   lines.push(`   AnimSrcGCTBoneMask Chassis {`);
   lines.push(`    Bones {`);
 
-  // Generate wheel bones: L01, R01, L02, R02, etc. (pairs per axle)
   const axleCount = cfg.wheelCount / 2;
   for (let axle = 1; axle <= axleCount; axle++) {
     const axleStr = String(axle).padStart(2, "0");
@@ -383,7 +368,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
     lines.push(`     "v_wheel_R${axleStr}"`);
   }
 
-  // Suspension bones if IK enabled
   if (cfg.hasSuspensionIK) {
     for (let i = 0; i < cfg.wheelCount; i++) {
       lines.push(`     "v_suspension${i}"`);
@@ -393,13 +377,11 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
   lines.push(`    }`);
   lines.push(`   }`);
 
-  // Body mask — empty, user fills in
   lines.push(`   AnimSrcGCTBoneMask Body {`);
   lines.push(`    Bones {`);
   lines.push(`    }`);
   lines.push(`   }`);
 
-  // Turret masks
   if (cfg.hasTurret) {
     lines.push(`   AnimSrcGCTBoneMask Turret {`);
     lines.push(`    Bones {`);
@@ -416,7 +398,6 @@ function generateAgrAuthor(cfg: VehicleConfig): string {
 
   lines.push(`  }`);
 
-  // Global Tags
   lines.push(`  GlobalTags {`);
   lines.push(`   "VEHICLE"`);
   lines.push(`   "WHEELED"`);
@@ -476,8 +457,6 @@ function generateAstAuthor(cfg: VehicleConfig): string {
   return lines.join("\n");
 }
 
-// ── Inspect helper (from animation-graph-inspect.ts) ─────────────────────────
-
 function readFileForTool(
   filePath: string,
   source: "mod" | "game",
@@ -508,15 +487,13 @@ function readFileForTool(
   }
 }
 
-// ── Instruction generators (from animation-graph-setup.ts) ───────────────────
-
 function generateAgfInstructions(cfg: VehicleConfig): string {
   const parts: string[] = [];
 
-  parts.push(`## AGF Node Graph — Workbench UI Instructions`);
+  parts.push(`## AGF Node Graph: Workbench UI Instructions`);
   parts.push(``);
   parts.push(`These nodes must be added via the Animation Editor UI in Workbench.`);
-  parts.push(`Do NOT edit the .agf file directly — Workbench re-serializes it on open.`);
+  parts.push(`Do NOT edit the .agf file directly: Workbench re-serializes it on open.`);
   parts.push(``);
   parts.push(`### 1. Start from a Base Game Workspace (Recommended)`);
   parts.push(`The fastest way to build the AGF is to duplicate an existing vehicle workspace:`);
@@ -525,7 +502,7 @@ function generateAgfInstructions(cfg: VehicleConfig): string {
   parts.push(`  (e.g. Assets/Vehicles/Wheeled/LAV25/workspaces/LAV25.aw for an 8-wheel vehicle)`);
   parts.push(`- Double-click the .aw file to open it in the Animation Editor`);
   parts.push(`- In the Animation Editor: Edit menu -> Duplicate Project`);
-  parts.push(`- Choose your mod output folder — Workbench copies ALL files (AGR, AGF, AST, ASI, AW)`);
+  parts.push(`- Choose your mod output folder: Workbench copies ALL files (AGR, AGF, AST, ASI, AW)`);
   parts.push(`  with new GUIDs assigned automatically`);
   parts.push(`- Rename the files to match your vehicle name`);
   parts.push(`- Edit the duplicated AGR (variables, IK chains, bone masks) to match your vehicle`);
@@ -553,7 +530,7 @@ function generateAgfInstructions(cfg: VehicleConfig): string {
   parts.push(`- Timeout: 2`);
   parts.push(`- Connect MasterQueue.Child -> MasterSleep`);
   parts.push(``);
-  parts.push(`### 5. Chassis Branch — Wheel Rotation`);
+  parts.push(`### 5. Chassis Branch: Wheel Rotation`);
   parts.push(`Add one AnimSrcNodeProcTransform per wheel:`);
 
   const axleCount = Math.floor(cfg.wheelCount / 2);
@@ -736,24 +713,21 @@ function generateChecklist(cfg: VehicleConfig): string {
   return parts.join("\n");
 }
 
-// ── Merged tool registration ──────────────────────────────────────────────────
-
 export function registerAnimationGraph(server: McpServer, config: Config): void {
   server.registerTool(
     "animation_graph",
     {
       description:
-        "Unified animation graph tool for Arma Reforger vehicles. " +
+        "Default action: inspect. Unified animation graph tool for Arma Reforger vehicles. " +
         "action=author: Generate and write .agr and .ast scaffold files for a new vehicle. " +
         "action=inspect: Read and summarize an animation graph file (.agr, .agf, .ast, .asi, or .aw); use sub-action='validate' for pitfall checks. " +
-        "action=setup: Full guided workflow wizard — generates scaffold, AGF node graph instructions, prefab setup, and verification checklist. " +
+        "action=setup: Full guided workflow wizard: generates scaffold, AGF node graph instructions, prefab setup, and verification checklist. " +
         "Trigger: 'create animation graph for new vehicle', 'generate AGR', 'inspect animation graph', " +
         "'set up vehicle animation', 'suggest improvements to animation graph', 'guide for animation'.",
       inputSchema: {
-        action: z.enum(["author", "inspect", "setup"])
+        action: actionArg(["author", "inspect", "setup"], "inspect")
           .describe("Action to perform: author (generate .agr/.ast files), inspect (read/summarize/validate animation files), setup (full guided workflow wizard)."),
 
-        // ── author params ──
         vehicleName: z.string().optional().describe("(author/setup) Vehicle name (e.g. 'MyTruck'). Used in file names and GlobalTags."),
         vehicleType: z.enum(["wheeled", "tracked", "helicopter", "boat"]).default("wheeled").describe("(author/setup) Vehicle type."),
         wheelCount: z.number().int().min(2).max(8).refine(n => n % 2 === 0, "Must be even (2/4/6/8)").default(4).describe("(author/setup) Number of wheels (2/4/6/8). Must be even."),
@@ -767,7 +741,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         projectPath: z.string().optional().describe("(author/inspect/setup) Addon root. author/setup write only with modName or projectPath (wins); inspect reads from the project path if omitted."),
         modName: z.string().optional().describe("(author/setup) Addon folder under the project path or ENFUSION_ADDONS_DIR."),
 
-        // ── inspect params ──
         path: z.string().optional().describe(
           "(inspect) File path to .agr, .agf, .ast, .asi, or .aw. Relative to mod project (source=mod) or game data root (source=game). " +
           "Example: 'Assets/Vehicles/MyTruck/workspaces/MyTruck.agr'"
@@ -781,7 +754,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         asiPath: z.string().optional()
           .describe("(inspect) ASI file path for cross-reference during validate."),
 
-        // ── setup params ──
         step: z
           .enum(["all", "agr", "agf_instructions", "prefab_setup", "checklist"])
           .default("all")
@@ -795,15 +767,10 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
       },
     },
     async (opts) => {
-      // outputPath is optional in the schema but interpolated straight into the
-      // written path — omitting it used to produce a directory literally named
-      // "undefined" and still report success. Resolve it once, here, so every
-      // write path (author and setup) gets the same sane default.
       if (!opts.outputPath && opts.vehicleName) {
         opts.outputPath = `Assets/Vehicles/${opts.vehicleName}/workspaces`;
       }
 
-      // ── author handler ──────────────────────────────────────────────────────
       if (opts.action === "author") {
         const target = resolveWriteAddon(config, { projectPath: opts.projectPath, modName: opts.modName });
         if ("error" in target) {
@@ -828,15 +795,14 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         };
 
         try {
-          const agrContent = generateAgrAuthor(cfg);
-          const astContent = generateAstAuthor(cfg);
-
           const agrPath = validateProjectPath(basePath, `${opts.outputPath}/${opts.vehicleName}.agr`);
           const astPath = validateProjectPath(basePath, `${opts.outputPath}/${opts.vehicleName}.ast`);
+          const agrContent = generateAgrAuthor(cfg, relative(basePath, astPath).replace(/\\/g, "/"));
+          const astContent = generateAstAuthor(cfg);
 
+          assertWritable(config, basePath, agrPath, astPath);
           mkdirSync(dirname(agrPath), { recursive: true });
-          writeFileSync(agrPath, agrContent, "utf-8");
-          writeFileSync(astPath, astContent, "utf-8");
+          createNewFiles([[agrPath, agrContent], [astPath, astContent]]);
 
           return {
             content: [
@@ -863,7 +829,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         }
       }
 
-      // ── inspect handler ─────────────────────────────────────────────────────
       if (opts.action === "inspect") {
         const filePath = opts.path;
         const subAction = opts.inspectAction;
@@ -888,7 +853,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
           };
         }
 
-        // Read main file
         let content: string;
         try {
           if (source === "mod") {
@@ -945,7 +909,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
           };
         }
 
-        // Handle validate sub-action
         if (subAction === "validate") {
           if (ext !== ".agf") {
             return {
@@ -954,7 +917,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
             };
           }
 
-          // Dynamic import to avoid circular deps — validator is implemented in Task 7
           const { validateGraph } = await import("../animation/validator.js");
           const agf = parseAgfToStruct(content);
 
@@ -975,7 +937,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
           return { content: [{ type: "text", text: report }] };
         }
 
-        // Handle inspect sub-action
         let summary: string;
         if (ext === ".agr") summary = formatAgrSummary(parseAgrToStruct(content));
         else if (ext === ".agf") summary = formatAgfTree(parseAgfToStruct(content));
@@ -986,17 +947,14 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         return { content: [{ type: "text", text: summary }] };
       }
 
-      // ── setup handler ───────────────────────────────────────────────────────
       if (opts.action === "setup") {
         const setupSubAction = opts.setupSubAction;
 
-        // Handle guide sub-action
         if (setupSubAction === "guide") {
           const presetName = opts.preset ?? "custom";
           return { content: [{ type: "text", text: generateGuide(presetName) }] };
         }
 
-        // Handle suggest sub-action
         if (setupSubAction === "suggest") {
           if (!opts.agfPath) {
             return { content: [{ type: "text", text: "agfPath is required for suggest sub-action." }], isError: true };
@@ -1015,7 +973,6 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
           return { content: [{ type: "text", text: formatSuggestions(suggestions) }] };
         }
 
-        // Handle setup sub-action
         if (!opts.vehicleName) {
           return { content: [{ type: "text", text: "vehicleName is required for setup action." }], isError: true };
         }
@@ -1033,14 +990,13 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
         };
 
         const parts: string[] = [];
+        let writeFailed = false;
 
         if (opts.step === "all" || opts.step === "agr") {
           const target = resolveWriteAddon(config, { projectPath: opts.projectPath, modName: opts.modName });
           if (!("error" in target)) {
             const basePath = target.dir;
             try {
-              const agrContent = generateAgrAuthor(cfg);
-              const astContent = generateAstAuthor(cfg);
               const agrFilePath = validateProjectPath(
                 basePath,
                 `${opts.outputPath}/${opts.vehicleName}.agr`
@@ -1049,15 +1005,18 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
                 basePath,
                 `${opts.outputPath}/${opts.vehicleName}.ast`
               );
+              const agrContent = generateAgrAuthor(cfg, relative(basePath, astFilePath).replace(/\\/g, "/"));
+              const astContent = generateAstAuthor(cfg);
+              assertWritable(config, basePath, agrFilePath, astFilePath);
               mkdirSync(dirname(agrFilePath), { recursive: true });
-              writeFileSync(agrFilePath, agrContent, "utf-8");
-              writeFileSync(astFilePath, astContent, "utf-8");
+              createNewFiles([[agrFilePath, agrContent], [astFilePath, astContent]]);
               parts.push(
                 `## Step 1: AGR + AST Files Generated\n- ${opts.outputPath}/${opts.vehicleName}.agr\n- ${opts.outputPath}/${opts.vehicleName}.ast\nRegister both files in Workbench to assign GUIDs.`
               );
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
-              parts.push(`## Step 1: AGR + AST — Error\n${msg}`);
+              parts.push(`## Step 1: AGR + AST: Error\n${msg}`);
+              writeFailed = true;
             }
           } else {
             parts.push(
@@ -1080,10 +1039,10 @@ export function registerAnimationGraph(server: McpServer, config: Config): void 
 
         return {
           content: [{ type: "text", text: parts.join("\n\n---\n\n") }],
+          ...(writeFailed ? { isError: true } : {}),
         };
       }
 
-      // Unreachable — action enum exhausted — but satisfies TypeScript
       return { content: [{ type: "text", text: "Unknown action." }], isError: true };
     }
   );

@@ -11,19 +11,11 @@ import { findGproj, findWorkbenchExe, isProtectedAddon, myGamesDir } from "../ut
 import { findPython } from "../utils/python.js";
 import { realPathOf, sameRealPath } from "../utils/safe-path.js";
 
-/**
- * One row per Tools Setup step of the Coalition Mission Making Guide (Section 2), plus the MCP's own
- * setup, each with what this PC has and the guide's fix. Read only: no writes, no git fetch.
- */
-
 export type State = "ok" | "missing" | "warn" | "info" | "manual";
 export interface Row { step: string; item: string; state: State; found: string; fix?: string }
 
-/** What the doctor asks the machine, so tests can fake a whole PC. */
 export interface Probe {
-  /** Documents\My Games */
   myGames: string;
-  /** git, or null when it fails; throws when git is not installed */
   git(dir: string, args: string[]): string | null;
   gitHubDesktop: string | null;
   python: string | null;
@@ -46,13 +38,12 @@ export function defaultProbe(): Probe {
     git: gitOrNull,
     gitHubDesktop: existsSync(desktop) ? desktop : null,
     python: findPython()?.version ?? null,
-    // (unverified) that Workbench registers the protocol as the usual Software\Classes\enfusion URL handler key
     enfusionProtocol: process.platform === "win32" && (regKey("HKCU\\Software\\Classes\\enfusion") || regKey("HKLM\\Software\\Classes\\enfusion")),
   };
 }
 
 const ORIGIN = /github\.com[/:]CoalitionArma\/Coalition-Reforger-Framework(\.git)?\/?$/i;
-const samePath = sameRealPath; // an unreadable path counts as different (addon_deps falls back to comparing the typed spellings)
+const samePath = sameRealPath;
 
 export function doctorRows(config: Config, probe: Probe): Row[] {
   const rows: Row[] = [];
@@ -65,7 +56,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
     }
   };
 
-  // Install the Tools [p3]
   const tools = "Install the Tools";
   const wb = findWorkbenchExe(config.workbenchPath);
   const game = existsSync(join(config.gamePath, "ArmaReforgerSteam.exe"));
@@ -77,7 +67,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
   try {
     gitVersion = probe.git(homedir(), ["--version"]);
   } catch {
-    // not installed
   }
   add(tools, "Git", gitVersion ? "ok" : "missing", gitVersion ?? "git not on PATH", "Install Git from https://git-scm.com/downloads.");
   const name = git(homedir(), ["config", "--global", "--get", "user.name"]);
@@ -86,7 +75,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
     "Set your Git username and commit email (the email on your GitHub account): https://docs.github.com/en/get-started/getting-started-with-git/setting-your-username-in-git and https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-personal-account-on-github/managing-email-preferences/setting-your-commit-email-address");
   add(tools, "GitHub Desktop installed", probe.gitHubDesktop ? "ok" : "missing", probe.gitHubDesktop ? `${probe.gitHubDesktop} (sign-in not checked)` : "not found", "Install GitHub Desktop from https://desktop.github.com/ and sign in.");
 
-  // Give the Workbench Your Mods [p4, p5]
   const mods = "Give the Workbench Your Mods";
   const gameAddons = join(probe.myGames, "ArmaReforger", "addons");
   const wbAddons = join(probe.myGames, "ArmaReforgerWorkbench", "addons");
@@ -106,7 +94,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
       if (!gproj) continue;
       const c = closure(config, gproj);
       const names = Object.assign({}, ...c.order.map((a) => a.depNames)) as Record<string, string>;
-      // The base game is not a Workshop mod; a wrong ENFUSION_GAME_PATH shows in the Tools row
       for (const g of c.missing) if (g !== VANILLA_GUID) missing.set(g, names[g] ?? "");
     }
     const list = [...missing].slice(0, 10).map(([g, n]) => `${n || "?"} {${g}}`).join(", ");
@@ -115,7 +102,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
       "Open Arma Reforger (the game) and download the server's mods; the Workbench can't open a mod's prefabs or terrain until it is in the addons folder.");
   }
   const mklink = `mklink /J "${wbAddons}" "${gameAddons}"`;
-  // lstat sees the link itself; existsSync follows it, so a link whose target is gone looks absent
   const entry = lstatSync(wbAddons, { throwIfNoEntry: false });
   const isLink = !!entry?.isSymbolicLink();
   const broken = isLink && !existsSync(wbAddons);
@@ -123,7 +109,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
   if (!entry) [link, linkFound, linkFix] = ["missing", `no ${wbAddons}`, `With no addons folder in ArmaReforgerWorkbench yet, run in Command Prompt: ${mklink}`];
   else if (broken) [link, linkFound, linkFix] = ["missing", `${wbAddons} is a link whose target is gone`, `Remove that link first (it holds no files): rmdir "${wbAddons}", then run in Command Prompt: ${mklink}`];
   else if (isLink) [link, linkFound, linkFix] = ["ok", `${wbAddons} is a link${oneDrive ? " (Documents is on OneDrive, where the guide says links fail; this one resolves)" : ""}`, ""];
-  // The guide: a link under OneDrive doesn't work, so a copied folder is the expected setup there
   else if (oneDrive) [link, linkFound, linkFix] = ["info", `${wbAddons} is a real folder, not a link (Documents is on OneDrive)`, "Documents is on OneDrive, where the link doesn't work: copy your addons over by hand whenever the mods update."];
   else [link, linkFound, linkFix] = ["warn", `${wbAddons} is a real folder, not a link`, `Move that folder out of ArmaReforgerWorkbench, then run in Command Prompt: ${mklink}`];
   add(mods, "Link the game's mods into the Workbench", link, linkFound, linkFix);
@@ -142,12 +127,10 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
     existsSync(projects) ? projects : elsewhere ? `no ${projects}; your clones are in ${dirname(crfClone!)} instead (fine for the MCP through ENFUSION_PROJECT_PATH)` : `no ${projects}`,
     "In Documents\\My Games\\ArmaReforgerWorkbench, create a folder called Projects.");
 
-  // Get the Framework [p6]
   const fw = "Get the Framework";
   if (!crfClone) {
     add(fw, "Clone the framework", "missing", roots ? `no clone; reading the Workshop copy ${roots.crf.root}` : rootsError,
       "In GitHub Desktop: File > Clone Repository > URL https://github.com/CoalitionArma/Coalition-Reforger-Framework into your ArmaReforgerWorkbench\\Projects folder.");
-    // The guide's branch steps need the clone; their rows stay so the list always matches the guide
     for (const item of ["Switch to the release branch", "Create your mission branch", "Know how to update from release"]) add(fw, item, "missing", "needs the clone", "Clone the framework first.");
   } else {
     const origin = git(crfClone, ["remote", "get-url", "origin"]);
@@ -164,13 +147,11 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
       "Branch > Update from release, or run: git pull origin release. Always before you submit.");
   }
 
-  // Open the Workbench [p7]
   const open = "Open the Workbench";
   add(open, "Open the framework project", "manual", "not checked: the Workbench Launcher's project list is not read", "In the Workbench Launcher, double-click COALITION Framework, or Add Project > Add Existing Project > Projects\\Coalition-Reforger-Framework\\addon.gproj.");
   add(open, "Register the enfusion:// protocol", probe.enfusionProtocol ? "ok" : "info", probe.enfusionProtocol ? "enfusion URL handler registered" : "no Software\\Classes\\enfusion key found",
     "Workbench > Options > Workbench tab, then register the enfusion:// protocol.");
 
-  // The MCP's own setup (not in the guide)
   const mcp = "MCP setup";
   add(mcp, "Python 3.11+ (mission_validate)", probe.python ? "ok" : "missing", probe.python ?? "none found (ENFUSION_PYTHON, py -3, python, python3)", "Install Python 3.11 or newer, or set ENFUSION_PYTHON.");
   add(mcp, "COALITION-Lobby", !roots ? "missing" : roots.lobby.kind === "loose" ? "ok" : "info", roots ? roots.lobby.root + (roots.lobby.kind === "loose" ? " (clone)" : " (Workshop copy)") : rootsError,
@@ -179,7 +160,6 @@ export function doctorRows(config: Config, probe: Probe): Row[] {
     `${config.projectPath}${crfClone ? (samePath(dirname(crfClone), config.projectPath) ? " holds the CRF clone" : `; the CRF clone is in ${dirname(crfClone)}`) : "; no CRF clone found"}`,
     "Set ENFUSION_PROJECT_PATH to the folder that holds the CRF clone, so project tools and write guards see it.");
   const prot = config.protectedAddons ?? [];
-  // Judged as the write guard judges it (GUID, ID or folder name); the GUID alone when there is no .gproj to read
   const guarded = (guid: string, root?: string) => {
     const gproj = root && findGproj(root);
     return gproj ? isProtectedAddon(config, gproj) : prot.some((p) => p.toUpperCase() === guid);

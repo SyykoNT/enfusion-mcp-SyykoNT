@@ -1,11 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { writeFileSync, unlinkSync, mkdirSync, rmSync } from "node:fs";
+import { writeFileSync, unlinkSync, mkdirSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parsePakIndex } from "../../src/pak/reader.js";
 import { buildTestPak } from "./test-pak.js";
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 const TEST_DIR = join(tmpdir(), "enfusion-mcp-pak-test-" + process.pid);
 
@@ -29,7 +28,7 @@ describe("parsePakIndex", () => {
     const index = parsePakIndex(pakPath);
 
     expect(index.root.kind).toBe("dir");
-    expect(index.root.children.size).toBe(2); // Scripts, Prefabs
+    expect(index.root.children.size).toBe(2);
 
     const scripts = index.root.children.get("Scripts");
     expect(scripts).toBeDefined();
@@ -77,11 +76,11 @@ describe("parsePakIndex", () => {
 
     const a = index.root.children.get("a") as any;
     expect(a.kind).toBe("dir");
-    expect(a.children.size).toBe(2); // b, top.c
+    expect(a.children.size).toBe(2);
 
     const b = a.children.get("b") as any;
     expect(b.kind).toBe("dir");
-    expect(b.children.size).toBe(2); // c, sibling.c
+    expect(b.children.size).toBe(2);
 
     const c = b.children.get("c") as any;
     expect(c.kind).toBe("dir");
@@ -107,14 +106,12 @@ describe("parsePakIndex", () => {
 
 describe("PAK reader bounds checks", () => {
   it("should reject chunk with size exceeding file", () => {
-    // Create a minimal PAK with a chunk whose size field exceeds the file
     const buf = Buffer.alloc(20);
-    buf.writeUInt32BE(0x464f524d, 0); // FORM
-    buf.writeUInt32BE(8, 4);           // FORM size
-    buf.writeUInt32BE(0x50414331, 8);  // PAC1
-    // DATA chunk at offset 12 with absurd size
-    buf.writeUInt32BE(0x44415441, 12); // DATA
-    buf.writeUInt32BE(0xffff0000, 16); // chunk size exceeds file
+    buf.writeUInt32BE(0x464f524d, 0);
+    buf.writeUInt32BE(8, 4);
+    buf.writeUInt32BE(0x50414331, 8);
+    buf.writeUInt32BE(0x44415441, 12);
+    buf.writeUInt32BE(0xffff0000, 16);
 
     const pakPath = join(tmpdir(), `test-oversize-${process.pid}.pak`);
     writeFileSync(pakPath, buf);

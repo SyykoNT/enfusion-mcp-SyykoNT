@@ -11,14 +11,6 @@ import {
   DIFFERENTIAL_KEYS,
 } from "./resolve-chassis.js";
 
-/**
- * The writing half of the tuning server: numeric values go into blocks that already
- * exist in the vehicle's own .et, matched as the reader matches them (decision D-063):
- * axles by header ID, the parts inside an axle and TyreModel by property name,
- * differentials by name. Nothing is created, no .conf is touched, and every byte
- * outside the changed lines is kept.
- */
-
 const SIM_PATH = ["components", "VehicleWheeledSimulation", "Simulation"];
 const PARTS = ["engine", "tyreModel", "axles", "differentials"];
 
@@ -30,17 +22,11 @@ const AXLE_PARTS: Record<string, { block: string; keys: readonly string[] }> = {
   swaybar: { block: "Swaybar", keys: SWAYBAR_KEYS },
 };
 
-// String and enum fields stay read-only (plan TUNING-1.9, out of scope).
 const DIFF_TEXT_KEYS: readonly string[] = ["Type", "Parent", "Output0", "Output1"];
 const DIFF_NUMERIC_KEYS = DIFFERENTIAL_KEYS.filter((k) => !DIFF_TEXT_KEYS.includes(k));
 
 const HEX_ID = /^[0-9A-Fa-f]+$/;
 
-/**
- * A number in plain decimal. Vanilla data never uses exponents (T1 record), so
- * `1e-7` becomes `0.0000001` and `1e21` becomes `1000000000000000000000`.
- * The digits are the shortest round-trip form, only the decimal point moves.
- */
 export function formatNumber(n: number): string {
   const s = String(n);
   const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
@@ -54,7 +40,6 @@ export function formatNumber(n: number): string {
 interface BlockWrite {
   label: string;
   range: BlockRange;
-  /** Values in the order of the block's key set, so inserts are deterministic. */
   values: [string, number][];
 }
 
@@ -64,11 +49,6 @@ export type WritePlan =
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * Validate a POST `changes` object against the vehicle .et text and return the new
- * text, or why nothing may be written: 400 for a bad request (unknown part, group or
- * key, a non-finite or non-number value), 409 when a target block is not in this .et.
- */
 export function planBlockWrites(text: string, changes: unknown): WritePlan {
   const errors: string[] = [];
   const conflicts: string[] = [];
@@ -82,7 +62,6 @@ export function planBlockWrites(text: string, changes: unknown): WritePlan {
   const sameId = (range: BlockRange, id: string) => blockId(text, range)?.toUpperCase() === id.toUpperCase();
   const axleBlocks = child(child(sim, "Axles")[0], "Axle");
 
-  /** Check one group of values and queue it for its block; `keys` null means the block is missing so its key set is unknown. */
   const add = (label: string, range: BlockRange | null | undefined, keys: readonly string[] | null, values: unknown) => {
     if (!isObj(values)) {
       errors.push(`${label}: values must be an object of key: number`);
@@ -106,12 +85,10 @@ export function planBlockWrites(text: string, changes: unknown): WritePlan {
       conflicts.push(`${label} is an append array (+{), not a block to write into`);
       return;
     }
-    // Inserts go on a line of their own before the closing brace, so it must stand alone.
     if (range.closeLine <= range.openLine || lines[range.closeLine].trim() !== "}") {
       conflicts.push(`${label} is not laid out as Workbench saves it (closing brace on its own line)`);
       return;
     }
-    // Only used when no error was found, so every value here is a finite number.
     writes.push({ label, range, values: keys.filter((k) => Object.hasOwn(values, k)).map((k) => [k, values[k] as number]) });
   };
 
@@ -123,7 +100,6 @@ export function planBlockWrites(text: string, changes: unknown): WritePlan {
 
   if (Object.hasOwn(changes, "tyreModel")) {
     const tm = changes.tyreModel;
-    // TyreModel is the single object beside Axles; its class comes from its own header in this .et.
     const range = child(sim, "TyreModel")[0];
     const cls = range ? blockClass(text, range) : "";
     const groups = Object.hasOwn(TYRE_MODEL_GROUPS, cls) ? TYRE_MODEL_GROUPS[cls] : {};
@@ -221,11 +197,6 @@ function bad(errors: string[]): WritePlan {
   return { ok: false, status: 400, errors, message: `${errors.join("; ")}. Nothing was written.` };
 }
 
-/**
- * Apply each write to its own block. Every range comes from the unchanged text, so the
- * blocks are written bottom-up (latest closing line first): an insert then only shifts
- * lines below every block still to be written. Each line keeps its own line ending.
- */
 function applyWrites(text: string, writes: BlockWrite[]): string {
   const lines = text.split(/(?<=\n)/);
   const body = (i: number) => lines[i].replace(/\r?\n$/, "");
@@ -234,11 +205,9 @@ function applyWrites(text: string, writes: BlockWrite[]): string {
   for (const w of [...writes].sort((a, b) => b.range.closeLine - a.range.closeLine)) {
     const want = new Map(w.values);
     const remaining = new Map(w.values);
-    // Replace keys already at the block's top level (every copy, so a key is never left twice).
     let depth = 0;
     for (let i = w.range.openLine + 1; i < w.range.closeLine; i++) {
       const line = body(i);
-      // Group 3 keeps a trailing `// comment` (with its leading space) after the new value.
       const m = depth === 0 ? /^(\s*)([A-Za-z][A-Za-z0-9_]*)\s+[^{}]*?(\s*\/\/.*)?$/.exec(line) : null;
       if (m && want.has(m[2])) {
         lines[i] = `${m[1]}${m[2]} ${formatNumber(want.get(m[2])!)}${m[3] ?? ""}${ending(i)}`;
@@ -248,8 +217,6 @@ function applyWrites(text: string, writes: BlockWrite[]): string {
     }
     if (remaining.size === 0) continue;
 
-    // Insert the rest before the closing line, indented like the block's first line
-    // (or one space deeper than the header: these files indent one space per level).
     const first = lines.slice(w.range.openLine + 1, w.range.closeLine).find((l) => l.trim() !== "");
     const indent = /^[ \t]*/.exec(first ?? `${/^[ \t]*/.exec(body(w.range.openLine))![0]} `)![0];
     const eol = ending(w.range.closeLine - 1);

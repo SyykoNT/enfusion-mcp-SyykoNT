@@ -1,0 +1,28 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`wb_diagnose > keeps the stdio report for a fixed process and finished watch 1`] = `
+"## EnfusionMCP Diagnostic Report
+
+### Configuration
+- **NET API:** 127.0.0.1:5775
+- **Lane:** none (port 5775 from default)
+- **Profile:** none
+- **Workbench Exe:** config not loaded
+- **Project Path:** not configured
+- **Default Mod:** DefaultMod
+
+### Handler Scripts
+- **Bundled source:** FOUND, \`b\`
+- **Standalone addon:** not present (correct), \`s\`
+- **Loaded addon:** local PID 42 has no -gproj on its command line
+- **Installed:** 22 .c files → \`projects/DefaultMod/Scripts/WorkbenchGame/EnfusionMCP\`
+
+### NET API Connection
+- **Status:** CONNECTED. EMCP_WB_Ping responded. All wb_* tools are available.
+
+### Watchdog
+\`\`\`
+Workbench PID 42 (not owned): EXITED since 12:00:00 (1 s)
+  actions: none (dismissLeakAssert = watched)
+\`\`\`"
+`;

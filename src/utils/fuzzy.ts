@@ -1,16 +1,11 @@
-/**
- * Levenshtein edit distance between two strings.
- * Returns the minimum number of single-character edits (insertions, deletions,
- * substitutions) to transform a into b.
- *
- * Uses an optimized single-row algorithm.
- */
+const MAX_FUZZY_LENGTH = 512;
+
 export function levenshtein(a: string, b: string): number {
   if (a === b) return 0;
+  if (Math.max(a.length, b.length) > MAX_FUZZY_LENGTH) return Math.max(a.length, b.length);
   if (a.length === 0) return b.length;
   if (b.length === 0) return a.length;
 
-  // Ensure a is the shorter string for space efficiency
   if (a.length > b.length) {
     [a, b] = [b, a];
   }
@@ -18,7 +13,6 @@ export function levenshtein(a: string, b: string): number {
   const aLen = a.length;
   const bLen = b.length;
 
-  // Single-row DP
   let prev = new Array(aLen + 1);
   let curr = new Array(aLen + 1);
 
@@ -29,9 +23,9 @@ export function levenshtein(a: string, b: string): number {
     for (let i = 1; i <= aLen; i++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
       curr[i] = Math.min(
-        prev[i] + 1,       // deletion
-        curr[i - 1] + 1,   // insertion
-        prev[i - 1] + cost // substitution
+        prev[i] + 1,
+        curr[i - 1] + 1,
+        prev[i - 1] + cost
       );
     }
     [prev, curr] = [curr, prev];
@@ -40,12 +34,8 @@ export function levenshtein(a: string, b: string): number {
   return prev[aLen];
 }
 
-/**
- * Trigram similarity between two strings.
- * Returns a value between 0 (no similarity) and 1 (identical).
- * Based on the Jaccard index of character trigram sets.
- */
 export function trigramSimilarity(a: string, b: string): number {
+  if (Math.max(a.length, b.length) > MAX_FUZZY_LENGTH) return a === b ? 1 : 0;
   const triA = trigrams(a);
   const triB = trigrams(b);
 
@@ -61,10 +51,6 @@ export function trigramSimilarity(a: string, b: string): number {
   return union === 0 ? 0 : intersection / union;
 }
 
-/**
- * Score a name against a query using exact/prefix/substring matching.
- * Returns 0 if no match. Both inputs must already be lowercased.
- */
 export function nameScore(nameLower: string, queryLower: string): number {
   if (nameLower === queryLower) return 100;
   if (nameLower.startsWith(queryLower)) return 80;
@@ -72,10 +58,6 @@ export function nameScore(nameLower: string, queryLower: string): number {
   return 0;
 }
 
-/**
- * Score a name against a query using fuzzy matching (Levenshtein + trigrams).
- * Returns 0 if no fuzzy match. Both inputs must already be lowercased.
- */
 export function fuzzyNameScore(nameLower: string, queryLower: string): number {
   const dist = levenshtein(queryLower, nameLower);
   if (dist <= 1) return 40;
@@ -87,7 +69,7 @@ export function fuzzyNameScore(nameLower: string, queryLower: string): number {
 
 function trigrams(s: string): Set<string> {
   const set = new Set<string>();
-  const padded = `  ${s} `; // pad for edge trigrams
+  const padded = `  ${s} `;
   for (let i = 0; i <= padded.length - 3; i++) {
     set.add(padded.slice(i, i + 3));
   }

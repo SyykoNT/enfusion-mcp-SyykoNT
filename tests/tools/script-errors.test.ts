@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -25,7 +26,6 @@ const call = (p: Record<string, unknown>) => handler({ source: "server", session
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "emcp-se-"));
-  // Older session: one vanilla exception, console.log only. Newer: two own and one vanilla, error.log preferred.
   put("profile/logs/logs_2026-10-30_10-00-00/console.log", header("2026-10-30 10:00:00") + block("10:00:01.000", VANILLA, 1392, "Draw"));
   put("profile/logs/logs_2026-10-31_09-00-00/error.log", header("2026-10-31 09:00:00") + [block("09:00:01.000", VANILLA, 1392, "Draw"), block("09:00:02.000", OWN, 7, "Tick"), block("09:00:03.000", OWN, 7, "Tick")].join("\r\n"));
   put("profile/logs/logs_2026-10-31_09-00-00/console.log", "ignored when error.log exists\r\n");
@@ -56,7 +56,7 @@ describe("script_errors", () => {
     const t = (await call({ sessions: 5, addonName: "testaddon" })).content[0].text;
     expect(t).toContain("2 sessions (logs_2026-10-30_10-00-00 to logs_2026-10-31_09-00-00");
     const own = t.indexOf("Tick  [own]");
-    const vanilla = t.indexOf("2x  2026-10-30 10:00:01.000 to 2026-10-31 09:00:01.000"); // one group over both sessions
+    const vanilla = t.indexOf("2x  2026-10-30 10:00:01.000 to 2026-10-31 09:00:01.000");
     expect(own).toBeGreaterThan(0);
     expect(vanilla).toBeGreaterThan(own);
     expect(t).toContain("Sessions: 2 (logs_2026-10-31_09-00-00, logs_2026-10-30_10-00-00)");
@@ -75,7 +75,7 @@ describe("script_errors", () => {
   });
 
   it("prints the resolved since date when it falls on the next day", async () => {
-    const t = (await call({ since: "07:00" })).content[0].text; // over an hour before the 09:00 start
+    const t = (await call({ since: "07:00" })).content[0].text;
     expect(t).toContain("0 VM exceptions in 0 groups");
     expect(t).toContain("Since: 2026-11-01 07:00:00.000 (log started 2026-10-31 09:00:00.000)");
     const bare = (await call({ logPath: join(root, "nohead.log"), since: "10:00" })).content[0].text;

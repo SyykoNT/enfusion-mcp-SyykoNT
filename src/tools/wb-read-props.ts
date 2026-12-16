@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus } from "../workbench/status.js";
+import { propertyPathError } from "./wb-arrays.js";
 
 interface ReadPropsResult {
   status: string;
@@ -20,7 +21,7 @@ export function registerWbReadProps(server: McpServer, client: WorkbenchClient):
     "wb_read_props",
     {
       description:
-        "Read resolved property values from a prefab (.et) or config (.conf) through the Workbench engine itself, not by parsing text. Inheritance is already resolved: a value the file does not set is returned as its inherited value, so there is no need to walk parent prefabs, follow .conf references, or extract vanilla data from .pak files by hand. Each value is tagged direct (set in this file) or inherited (from an ancestor). Read-only, works in any Workbench mode.",
+        "Read resolved property values from a prefab (.et) or config (.conf) through the Workbench engine itself, not by parsing text. Inheritance is already resolved: a value the file does not set is returned as its inherited value, so there is no need to walk parent prefabs, follow .conf references, or extract vanilla data from .pak files by hand. Each value is tagged direct or inherited: for numbers, enums, booleans, strings, resource names, 3D vectors and float arrays, direct means this file sets a value that differs from its parent file's; for other types it is the engine's set-directly flag, which can reflect the parent file for a component this file does not override. Floats print with enough digits to read back exactly, scalar arrays as comma-separated lists, integer enums as 'Name (number)'. Values are what the file on disk resolves, not an unsaved Prefab Edit tab. Read-only, works in any Workbench mode.",
       inputSchema: {
         resource: z
           .string()
@@ -40,6 +41,8 @@ export function registerWbReadProps(server: McpServer, client: WorkbenchClient):
       },
     },
     async ({ resource, path }) => {
+      const pathError = propertyPathError(path ?? "", "path", "/");
+      if (pathError) return { content: [{ type: "text" as const, text: `Error: ${pathError}` }], isError: true };
       try {
         const result = await client.call<ReadPropsResult>("EMCP_WB_ReadProps", {
           resource,
@@ -63,7 +66,7 @@ export function registerWbReadProps(server: McpServer, client: WorkbenchClient):
         }
 
         const lines = [
-          `**${result.className}** — ${result.varCount} propert${result.varCount === 1 ? "y" : "ies"} at \`${resource}${path ? "#" + path : ""}\`\n`,
+          `**${result.className}**: ${result.varCount} propert${result.varCount === 1 ? "y" : "ies"} at \`${resource}${path ? "#" + path : ""}\`\n`,
         ];
         for (let i = 0; i < result.m_aNames.length; i++) {
           const badge = result.m_aDirect[i] === 1 ? "direct" : "inherited";

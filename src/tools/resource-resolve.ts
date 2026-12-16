@@ -1,35 +1,31 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import { basename } from "node:path";
+import { defaultAddon } from "../workbench/cli.js";
 import type { Config } from "../config.js";
 import { parse, createNode, type EnfusionNode } from "../formats/enfusion-text.js";
 import { mergeNode, stripGuid } from "../formats/config-override.js";
-import { buildStack, pathOfGuid, type Layer, type Stack } from "../pak/stack.js";
+import { buildStack, onePathOfGuid, pathOfGuid, refuseCaseTwins, staleNote, type Layer, type Stack } from "../pak/stack.js";
+import { scriptOfClass } from "./game-read.js";
 import { pageLines } from "../utils/paging.js";
-
-/**
- * Offline effective view of a prefab or config across an addon stack: the inheritance chain,
- * then every same-path override in load order, with the layer that set each property.
- */
+import { nearestInLayers, recoverInLayers, recoveredLine } from "./asset-search.js";
 
 export interface Provider { layer: Layer; guid?: string; role: "defines" | "overrides" | "shadows" }
 
-/** Layers that ship path. The first defines it; later ones override it with the same GUID, or shadow it with another. */
 export function providers(layers: Layer[], path: string): Provider[] {
   const out: Provider[] = [];
   for (const layer of layers) {
     if (layer.read(path) === null) continue;
     const guid = layer.guidOf(path);
-    out.push({ layer, guid, role: !out.length ? "defines" : guid === out[0].guid ? "overrides" : "shadows" });
+    out.push({ layer, guid, role: !out.length ? "defines" : guid && out.some((p) => p.guid === guid) ? "overrides" : "shadows" });
   }
   return out;
 }
 
 export interface Effective {
   root: EnfusionNode;
-  /** `<{ID} path>\t<key>` -> "LayerID:path" of the file that set it last */
   origins: Map<string, string>;
-  /** Defining file of each inheritance step, root ancestor first */
   chain: string[];
   applied: number;
   warnings: string[];
@@ -37,11 +33,24 @@ export interface Effective {
 
 const MAX_DEPTH = 20;
 
-/** Effective tree of path in this stack, or null when no layer ships it. Throws when no file of it parses. */
-export function resolve(layers: Layer[], path: string, warnings: string[] = [], seen = new Set<string>()): Effective | null {
-  const provs = providers(layers, path).filter((p) => p.role !== "shadows");
-  if (!provs.length) return null;
-  seen.add(stripGuid(path).toLowerCase());
+const layerName = (l: Layer) => `${l.id} (${l.kind}${l.kind === "workshop" ? `: ${basename(l.root)}` : ""})`;
+const keyOf = (guid: string | undefined, path: string) => (guid ? `{${guid}}` : stripGuid(path).toLowerCase());
+const pick = (all: Provider[], guid?: string) => (guid && all.some((p) => p.guid === guid) ? guid : all.at(-1)?.guid);
+
+export function resolve(layers: Layer[], path: string, warnings: string[] = [], seen = new Set<string>(), guid?: string): Effective | null {
+  refuseCaseTwins(layers, path);
+  const all = providers(layers, path);
+  if (!all.length) return null;
+  const want = pick(all, guid);
+  const provs = want ? all.filter((p) => p.guid === want) : all.slice(-1);
+  const shown = want ? `{${want}}` : "the copy without GUID";
+  if (guid && guid !== want) warnings.push(`no copy of ${stripGuid(path)} carries GUID {${guid}}; this view shows the last loaded copy, ${shown}`);
+  if (!seen.size) {
+    for (const v of all.filter((p) => !provs.includes(p))) {
+      warnings.push(`${layerName(v.layer)} ships another resource at this path (${v.guid ? `GUID {${v.guid}}` : "no GUID"}); it is not merged into this view, which shows ${shown} (action providers lists every copy)`);
+    }
+  }
+  seen.add(keyOf(want, path));
   const files = provs.map((p) => {
     const label = `${p.layer.id}:${stripGuid(path)}`;
     const text = p.layer.read(path)!.toString("utf-8");
@@ -62,12 +71,13 @@ export function resolve(layers: Layer[], path: string, warnings: string[] = [], 
   if (def?.inheritance) {
     const ref = def.inheritance;
     const guid = ref.match(/^\{([0-9A-Fa-f]{16})\}/)?.[1].toUpperCase();
-    // GUID first, as the engine follows it when a parent moved; the path covers parents no rdb knows
-    const parent = (guid && pathOfGuid(layers, guid)) || stripGuid(ref);
+    const hit = guid ? pathOfGuid(layers, guid, stripGuid(ref)) : undefined;
+    if (hit?.note) warnings.push(hit.note);
+    const parent = hit?.path || stripGuid(ref);
     if (!parent) warnings.push(`${files[0].label}: parent ${ref} is in no layer`);
-    else if (seen.has(parent.toLowerCase()) || seen.size >= MAX_DEPTH) warnings.push(`${files[0].label}: inheritance cycle or deeper than ${MAX_DEPTH} at ${parent}; chain cut`);
+    else if (seen.has(keyOf(pick(providers(layers, parent), guid), parent)) || seen.size >= MAX_DEPTH) warnings.push(`${files[0].label}: inheritance cycle or deeper than ${MAX_DEPTH} at ${parent}; chain cut`);
     else {
-      const eff = resolve(layers, parent, warnings, seen);
+      const eff = resolve(layers, parent, warnings, seen, guid);
       if (!eff) warnings.push(`${files[0].label}: parent ${parent} is in no layer`);
       else {
         ({ root, chain, applied } = eff);
@@ -89,7 +99,6 @@ export function resolve(layers: Layer[], path: string, warnings: string[] = [], 
 
 export interface FlatProp { key: string; label: string; value: string; origin?: string }
 
-/** One entry per property (and per value list), keyed by `{ID}` path, labelled `Type{ID}` for display. */
 export function flat(root: EnfusionNode, origins: Map<string, string>): FlatProp[] {
   const out: FlatProp[] = [];
   const walk = (n: EnfusionNode, key: string, label: string) => {
@@ -98,10 +107,9 @@ export function flat(root: EnfusionNode, origins: Map<string, string>): FlatProp
       const k = `${key}\t${p.key}`;
       out.push({ key: k, label: label ? `${label}/${p.key}` : p.key, value: p.value, origin: origins.get(k) });
     }
-    // shortcut: value lists carry no origin (merge events cover properties only)
-    if (n.values.length) out.push({ key: `${key}\t[]`, label: label || "(values)", value: `[${n.values.map((v) => JSON.stringify(v)).join(", ")}]` });
+    if (n.values.length) out.push({ key: `${key}\t[]`, label: label || "(values)", value: `[${n.values.map((v) => JSON.stringify(v)).join(", ")}]`, origin: origins.get(`${key}\t[]`) });
     for (const c of n.children) {
-      const name = c.id === undefined ? "" : c.id.startsWith("{") ? c.id : `(${c.id})`; // a bare name is not a GUID
+      const name = c.id === undefined ? "" : c.id.startsWith("{") ? c.id : `(${c.id})`;
       walk(c, (key ? `${key}/` : "") + (c.id ?? c.type), (label ? `${label}/` : "") + c.type + name);
     }
   };
@@ -109,7 +117,6 @@ export function flat(root: EnfusionNode, origins: Map<string, string>): FlatProp
   return out;
 }
 
-/** `+` added, `-` removed, `~` changed, each with the origin of its value. */
 export function diffFlat(a: FlatProp[], b: FlatProp[]): string[] {
   const at = (o?: string) => (o ? `  <- ${o}` : "");
   const left = new Map(a.map((p) => [p.key, p])), right = new Map(b.map((p) => [p.key, p]));
@@ -123,7 +130,6 @@ export function diffFlat(a: FlatProp[], b: FlatProp[]): string[] {
   return out;
 }
 
-/** Layers up to and including upTo (ID, GUID or folder name). */
 function cut(stack: Stack, upTo?: string): Layer[] {
   if (!upTo) return stack.layers;
   const u = upTo.toLowerCase();
@@ -132,22 +138,60 @@ function cut(stack: Stack, upTo?: string): Layer[] {
   return stack.layers.slice(0, i + 1);
 }
 
-/** A bare `{GUID}` becomes its path through the stack's rdb files. */
-function pathIn(layers: Layer[], path: string): string {
-  const bare = path.match(/^\{([0-9A-Fa-f]{16})\}$/);
-  if (!bare) return stripGuid(path).replace(/\\/g, "/");
-  const p = pathOfGuid(layers, bare[1].toUpperCase());
-  if (!p) throw new Error(`GUID ${path} is in no resourceDatabase.rdb of this stack`);
+export function pathIn(layers: Layer[], path: string, notes: string[], recover: Config | false = false, served: string[] = notes): string {
+  if (!recover) return /^\{[0-9A-Fa-f]{16}\}$/.test(path) ? guidPath(layers, path, notes) : stripGuid(path).replace(/\\/g, "/");
+  const p = recoveredPath(recover, layers, path, notes, served);
+  refuseCaseTwins(layers, p);
   return p;
 }
 
-const layerName = (l: Layer) => `${l.id} (${l.kind}${l.kind === "workshop" ? `: ${basename(l.root)}` : ""})`;
+function guidPath(layers: Layer[], path: string, notes: string[]): string {
+  const hit = onePathOfGuid(layers, path.slice(1, 17).toUpperCase());
+  if (!hit) throw new Error(`GUID ${path} is in no resourceDatabase.rdb of this stack`);
+  if (hit.note) notes.push(hit.note);
+  return hit.path;
+}
 
-function effectiveText(stack: Stack, layers: Layer[], path: string, filter?: string): string {
-  const eff = resolve(layers, path);
-  if (!eff) throw new Error(`${path} is in none of ${layers.length} layers; try asset_search`);
+function recoveredPath(config: Config, layers: Layer[], path: string, notes: string[], served: string[]): string {
+  if (/^\{[0-9A-Fa-f]{16}\}$/.test(path)) return guidPath(layers, path, notes);
+  const p = stripGuid(path).replace(/\\/g, "/");
+  const guid = /^\{([0-9A-Fa-f]{16})\}/.exec(path)?.[1].toUpperCase();
+  const moved = guid ? onePathOfGuid(layers, guid, p) : undefined;
+  if (moved && moved.path.toLowerCase() !== p.toLowerCase()) {
+    served.push(recoveredLine(path, { path: moved.path, label: "", shadowed: [], why: "the file of that GUID" }));
+    if (moved.note) notes.push(moved.note);
+    return moved.path;
+  }
+  const top = [...layers].reverse().find((l) => l.spelling(p));
+  const spelled = top?.spelling(p);
+  if (spelled) {
+    if (spelled !== p) served.push(recoveredLine(path, { path: spelled, label: "", shadowed: [], why: "the same path in another case" }));
+    return spelled;
+  }
+  const named = (name: string) => recoverInLayers(name, layers);
+  const r = !/^\w+$/.test(p) ? named(path) : scriptOfClass(config, p, "", named, (f) => {
+    const l = [...layers].reverse().find((x) => x.exists(f)), buf = l?.read(f);
+    return l && buf ? { path: l.spelling(f) ?? f, text: buf.toString("utf-8") } : null;
+  });
+  if (r) served.push(recoveredLine(path, { ...r, shadowed: [] }));
+  return r?.path ?? p;
+}
+
+const guidArg = (arg: string) => /^\{([0-9A-Fa-f]{16})\}/.exec(arg)?.[1].toUpperCase();
+
+function effectiveText(stack: Stack, layers: Layer[], path: string, guid?: string, filter?: string): string {
+  const eff = resolve(layers, path, [], new Set(), guid);
+  if (!eff) throw new Error(`${path} is in none of ${layers.length} layers; try asset_search${nearestInLayers(path, layers)}`);
   const f = filter?.toLowerCase();
   const props = flat(eff.root, eff.origins).filter((p) => !f || p.label.toLowerCase().includes(f));
+  const templated: string[] = [];
+  const walk = (n: EnfusionNode, at: string): void => n.children.forEach((c) => {
+    const p = at ? `${at}/${c.type}` : c.type;
+    if (c.inheritance) templated.push(`${p} : ${c.inheritance}`);
+    walk(c, p);
+  });
+  walk(eff.root, "");
+  if (templated.length) eff.warnings.push(`${templated.length} object(s) inherit a template whose values are not merged here: ${templated.slice(0, 5).join(", ")}${templated.length > 5 ? ", ..." : ""}`);
   return [
     `${path}  [${eff.root.type}]`,
     `stack: ${stack.layers.at(-1)!.id} (${layers.length} layers), applied: ${eff.applied} files`,
@@ -162,14 +206,15 @@ export function registerResourceResolve(server: McpServer, config: Config): void
     "resource_resolve",
     {
       description:
-        "Offline, read-only view of a prefab or config (.et, .conf, .ct, .layout) across an addon's whole dependency stack: " +
+        "Default action: effective. Offline, read-only view of a prefab or config (.et, .conf, .ct, .layout) across an addon's whole dependency stack: " +
         "base game, Workshop cache and loose projects. effective: merged properties after the inheritance chain and every " +
         "same-path override, each with the addon and file that set it, plus warnings for an {ID} whose class changed, '#' lines " +
         "and parse errors. providers: which addons ship the path (defines, overrides with the same GUID, or shadows with another). " +
         "diff: property changes between two effective views (another path, stack or upTo). stack: the load order and missing " +
-        "dependencies. Output is paged: follow 'continue with offset=N'. Load order among sibling dependencies is unverified.",
+        "dependencies. Output is paged: follow 'continue with offset=N'. Load order among sibling dependencies is unverified. " +
+        "Values a nested object inherits from its own template (.ct, .conf) are not merged; effective warns about those objects.",
       inputSchema: {
-        action: z.enum(["effective", "diff", "providers", "stack"]),
+        action: actionArg(["effective", "diff", "providers", "stack"], "effective"),
         path: z.string().optional().describe("Resource path ({GUID} prefix accepted) or a bare {GUID}; not needed for stack"),
         stack: z.string().optional().describe("Addon whose dependencies form the stack: project folder, Workshop folder, GUID, ID, .gproj path or 'vanilla'. Default ENFUSION_DEFAULT_MOD, else vanilla"),
         upTo: z.string().optional().describe("Stop after this layer (ID, GUID or folder), e.g. 'ArmaReforger' for the base game value"),
@@ -182,8 +227,13 @@ export function registerResourceResolve(server: McpServer, config: Config): void
       },
     },
     async ({ action, path, stack: target, upTo, filter, against, againstStack, againstUpTo, offset, limit }) => {
+      if (config.profile !== undefined) return {
+        content: [{ type: "text", text: "resource_resolve not available in HTTP profile sessions yet: these reads are not confined to the profile's roots; use a stdio session" }],
+        isError: true,
+      };
       try {
-        const stack = buildStack(config, target ?? config.defaultMod ?? "vanilla");
+        const stack = buildStack(config, target ?? defaultAddon(config) ?? "vanilla");
+        const notes: string[] = [], served: string[] = [];
         let text: string;
         if (action === "stack") {
           text = [
@@ -194,28 +244,35 @@ export function registerResourceResolve(server: McpServer, config: Config): void
         } else {
           if (!path) return { content: [{ type: "text" as const, text: `action "${action}" needs path.` }], isError: true };
           const layers = cut(stack, upTo);
-          const p = pathIn(layers, path);
-          if (action === "providers") {
+          const p = pathIn(layers, path, notes, config, served);
+          const script = action === "effective" && /\.c$/i.test(p);
+          if (action === "providers" || script) {
             const provs = providers(layers, p);
-            if (!provs.length) throw new Error(`${p} is in none of ${layers.length} layers; try asset_search`);
-            const g = provs[0].guid;
+            if (!provs.length) throw new Error(`${p} is in none of ${layers.length} layers; try asset_search${nearestInLayers(p, layers)}`);
+            for (const v of provs) { const n = staleNote(v.layer, p); if (n) notes.push(n); }
+            const asked = guidArg(path);
+            const g = pick(provs, asked);
+            if (asked && g !== asked) notes.push(`WARNING no copy of ${p} carries GUID {${asked}}`);
             text = [
               `${p}  GUID ${g ? `{${g}}` : "(none)"}`,
               ...provs.map((v, i) => `${String(i + 1).padStart(3)} ${layerName(v.layer)}  ` +
-                (v.role === "defines" ? "defines" : v.role === "overrides" ? "overrides (same GUID)" : `SHADOWS: same path, ${v.guid ? `GUID {${v.guid}}` : "no GUID"} (a new resource, not an override)`)),
+                (v.role === "defines" ? "defines" : v.role === "overrides" ? "overrides (same GUID)" : `SHADOWS: same path, ${v.guid ? `GUID {${v.guid}}` : "no GUID"} (a new resource, not an override)`) + (v.role !== "shadows" && g && v.guid !== g ? ` ${v.guid ? `{${v.guid}}` : "(no GUID)"}` : "")),
+              ...(script ? ["a script has no merged properties; game_read shows its text"] : []),
             ].join("\n");
           } else if (action === "effective") {
-            text = effectiveText(stack, layers, p, filter);
+            text = effectiveText(stack, layers, p, guidArg(path), filter);
           } else {
             const other = againstStack ? buildStack(config, againstStack) : stack;
             const otherLayers = cut(other, againstUpTo);
-            const q = against ? pathIn(otherLayers, against) : p;
-            const a = resolve(layers, p), b = resolve(otherLayers, q);
-            if (!a || !b) throw new Error(`${!a ? p : q} is in none of the layers; try asset_search`);
+            const q = against || guidArg(path) ? pathIn(otherLayers, against ?? path, notes, config, served) : p;
+            if ([p, q].some((f) => /\.c$/i.test(f))) throw new Error(`${/\.c$/i.test(p) ? p : q}: a script has no merged properties to diff; game_read shows its text`);
+            const a = resolve(layers, p, [], new Set(), guidArg(path)), b = resolve(otherLayers, q, [], new Set(), against ? guidArg(against) : guidArg(path));
+            if (!a || !b) throw new Error(`${!a ? p : q} is in none of the layers; try asset_search${!a ? nearestInLayers(p, layers) : nearestInLayers(q, otherLayers)}`);
             const lines = diffFlat(flat(a.root, a.origins), flat(b.root, b.origins)).filter((l) => !filter || l.toLowerCase().includes(filter.toLowerCase()));
             text = [`diff ${p} (${layers.at(-1)!.id}) -> ${q} (${otherLayers.at(-1)!.id})`, ...[...a.warnings, ...b.warnings].map((w) => `WARNING ${w}`), ...(lines.length ? lines : ["(no property differences)"])].join("\n");
           }
         }
+        text = [...new Set([...served, ...notes]), text].join("\n");
         const page = pageLines(text, offset ?? 0, limit ?? 400);
         return { content: [{ type: "text" as const, text: `${page.body.replace(/\n?$/, "\n")}-- ${page.footer}` }] };
       } catch (e) {

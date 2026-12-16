@@ -4,10 +4,6 @@ import { logger } from "../utils/logger.js";
 import { loadConfig } from "../config.js";
 import type { UILayoutRecipe } from "./ui-recipe.js";
 
-/**
- * UIRecipeLoader — loads, validates and caches UI layout recipes from
- * data/recipes/ui/*.json. Mirrors the prefab RecipeLoader in style.
- */
 export class UIRecipeLoader {
   private cache: Map<string, UILayoutRecipe> = new Map();
   private loaded = false;
@@ -36,7 +32,6 @@ export class UIRecipeLoader {
 
   private ensureLoaded(): void {
     if (this.loaded) return;
-    // Set the guard first so any re-entrant call short-circuits.
     this.loaded = true;
 
     const config = loadConfig();

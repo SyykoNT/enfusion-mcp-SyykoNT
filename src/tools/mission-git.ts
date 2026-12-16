@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import { git, gitOrNull } from "../release/git.js";
-import { resolveCoalitionRoots } from "../utils/coalition-paths.js";
+import { copyLabels, CRF_READ_PATH_HELP, dataOnlyReason, LOBBY_READ_PATH_HELP, resolveCoalitionReadRoots } from "../utils/coalition-paths.js";
 import { realPathOf } from "../utils/safe-path.js";
 
 export type FileGroup = "world" | "conf" | "gearscripts" | "prefabs" | "other";
@@ -16,7 +16,6 @@ export interface MissionGit {
   baseCommit: string;
   ahead: number;
   behind: number;
-  /** When the clone last fetched (FETCH_HEAD mtime), null if never */
   fetchedAt: string | null;
   fetched: boolean;
   files: ChangedFile[];
@@ -35,9 +34,57 @@ const NEEDS_META = /\.(et|conf|ent|emat|edds|xob|layout)$/i;
 const WORLD_REF = /^\s*World\s+"\{[0-9A-Fa-f]{16}\}([^"]+)"/m;
 const list = (xs: string[], n = 10) => xs.slice(0, n).join(", ") + (xs.length > n ? `, and ${xs.length - n} more` : "");
 
-/** A caller's ref as a commit id: never passed to git as typed, so "--output=..." cannot become an option. */
 export function resolveCommit(dir: string, ref: string): string | null {
   return ref.startsWith("-") ? null : gitOrNull(dir, ["rev-parse", "--verify", "-q", "--end-of-options", `${ref}^{commit}`]);
+}
+
+const branchPart = (ref: string) => ref.replace(/^refs\/(?:heads\/|remotes\/[^/]+\/)/, "");
+
+export function integrationOf({ crf, base, baseCommit, branch }: MissionGit, explicit = "mission/*"):
+  | { status: "not run" | "fail"; detail: string }
+  | { status: "pass"; ref: string; branch: string; detail?: string; behind?: number; ahead?: number } {
+  if (branch.startsWith("mission/")) return { status: "pass", ref: branch, branch, detail: "this is the integration branch" };
+  const use = (ref: string, commit: string, detail?: string, shown = ref.replace(/^refs\/(?:heads|remotes)\//, "")) => {
+    const name = branchPart(ref);
+    if (!name.startsWith("mission/")) return { status: "fail" as const, detail: "CI runs Mission QA only on mission/ branches" };
+    const counts = gitOrNull(crf, ["rev-list", "--left-right", "--count", `${commit}...HEAD`]);
+    if (!counts) return { status: "not run" as const, detail: `could not compare HEAD with ${ref}` };
+    const [behind, ahead] = counts.split(/\s+/).map(Number);
+    return { status: "pass" as const, ref: shown, branch: name, detail, behind, ahead };
+  };
+  if (explicit !== "mission/*") {
+    const commit = resolveCommit(crf, explicit);
+    if (!commit) return { status: "not run", detail: `${explicit} does not resolve to a commit` };
+    const ref = gitOrNull(crf, ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", explicit]);
+    return use(ref ?? "", commit, undefined, explicit);
+  }
+  const upstream = gitOrNull(crf, ["rev-parse", "--symbolic-full-name", "@{upstream}"]);
+  if (upstream && branchPart(upstream).startsWith("mission/")) {
+    const commit = resolveCommit(crf, upstream);
+    if (commit) return use(upstream, commit, "branch upstream");
+  }
+  const matches = new Map<string, { ref: string; commit: string }[]>();
+  const refs = git(crf, ["for-each-ref", "--format=%(refname)", "refs/heads/mission", "refs/remotes"]).trim().split(/\r?\n/);
+  for (const ref of refs) {
+    if (!/^refs\/(?:heads\/|remotes\/[^/]+\/)mission\//.test(ref)) continue;
+    const commit = resolveCommit(crf, ref);
+    if (!commit) continue;
+    const shared = gitOrNull(crf, ["merge-base", commit, "HEAD"]);
+    if (!shared || !(Number(gitOrNull(crf, ["rev-list", "--count", `${baseCommit}..${shared}`])) > 0)) continue;
+    const name = branchPart(ref);
+    const candidates = matches.get(name) ?? [];
+    candidates.push({ ref, commit });
+    matches.set(name, candidates);
+  }
+  if (!matches.size) return { status: "not run", detail: `no mission/* branch shares commits with HEAD beyond ${base}; pass integrationBranch` };
+  const candidates = [...matches.values()].flat();
+  const names = candidates.map((c) => c.ref.replace(/^refs\/(?:heads|remotes)\//, "")).join(", ");
+  const local = candidates.find((c) => c.ref.startsWith("refs/heads/"));
+  if (matches.size !== 1 || (candidates.length > 1 && !local)) {
+    return { status: "not run", detail: `several mission/* branches share commits with HEAD: ${names}; pass integrationBranch` };
+  }
+  const picked = local ?? candidates[0];
+  return use(picked.ref, picked.commit, candidates.length > 1 ? `candidates: ${names}; using the local branch` : undefined);
 }
 
 function missionConfs(crf: string): string[] {
@@ -52,17 +99,16 @@ function missionConfs(crf: string): string[] {
   return out;
 }
 
-/** Read-only branch and change report for a mission branch in a CRF clone (git without optional locks; fetch only when asked). */
 export function missionGit(config: Config, opts: MissionGitOptions = {}): MissionGit {
-  const roots = resolveCoalitionRoots(config, opts.crfPath, opts.lobbyPath);
+  const roots = resolveCoalitionReadRoots(config, opts.crfPath, opts.lobbyPath);
+  const dataOnly = dataOnlyReason(roots);
+  if (dataOnly) throw new Error(`mission_git did not run: ${dataOnly}.\n${copyLabels(roots)}`);
   if (roots.crf.kind !== "loose") {
     throw new Error(`mission_git needs a CRF clone: it reads the branch with git (found ${roots.crf.label}). Clone CRF as the Coalition Mission Making Guide shows, or pass crfPath.`);
   }
   const crf = roots.crf.root;
   const top = gitOrNull(crf, ["rev-parse", "--show-toplevel"]);
-  // git prints the long real path, so compare real paths: crf may be an 8.3 short path or a link
   if (!top || realPathOf(top) !== realPathOf(crf)) throw new Error(`${crf} is not a git clone of its own.`);
-  // Fetching writes refs and FETCH_HEAD, so it runs only when the caller asks
   if (opts.fetch) git(crf, ["fetch", "origin", "release"]);
   const base = opts.base ?? "origin/release";
   const baseCommit = resolveCommit(crf, base);
@@ -87,7 +133,7 @@ export function missionGit(config: Config, opts: MissionGitOptions = {}): Missio
     if (!e) continue;
     if (e.startsWith("??")) add(e.slice(3), "A", "untracked");
     else add(e.slice(3), e.slice(0, 2).trim(), "uncommitted");
-    if (/^[RC]/.test(e)) i++; // a rename or copy is followed by its source path
+    if (/^[RC]/.test(e)) i++;
   }
 
   const warnings: string[] = [];
@@ -114,7 +160,6 @@ export function missionGit(config: Config, opts: MissionGitOptions = {}): Missio
   return { crf, branch, base, baseCommit, ahead, behind, fetchedAt, fetched: !!opts.fetch, files: changed, warnings };
 }
 
-/** The one mission world (.ent) the branch adds or changes, a changed layer counting for its world; throws asking for world when there are none or several. */
 export function changedWorld(r: MissionGit): string {
   const worlds = [...new Set(r.files.filter((f) => f.status !== "D").map((f) => f.path.replace(/_Layers\/[^/]+\.layer$/i, ".ent")).filter((p) => /^Worlds\/.+\.ent$/i.test(p)))];
   if (worlds.length !== 1) throw new Error(worlds.length ? `Several worlds changed (${worlds.join(", ")}): pass world.` : `No world changed against ${r.base}: pass world.`);
@@ -152,8 +197,8 @@ export function registerMissionGit(server: McpServer, config: Config): void {
         ".conf, gearscripts, prefabs and other, and warnings for MCP handler files, files outside the mission folders, a world " +
         "without a .conf or the reverse, and new resources without a .meta. fetch: true runs git fetch origin release first (writes refs).",
       inputSchema: {
-        crfPath: z.string().optional().describe("CRF clone inside the project path, or a git worktree of one (default: found under the project path)"),
-        lobbyPath: z.string().optional().describe("COALITION-Lobby clone (default: CRF's sibling; a junction to the Lobby clone beside a worktree CRF works)"),
+        crfPath: z.string().optional().describe(`${CRF_READ_PATH_HELP} Git runs only from a trusted checkout.`),
+        lobbyPath: z.string().optional().describe(LOBBY_READ_PATH_HELP),
         base: z.string().optional().describe("Ref to compare with (default origin/release)"),
         fetch: z.boolean().optional().describe("Run git fetch origin release first; writes refs, so only when the user asks"),
         format: z.enum(["markdown", "json"]).optional().describe("Default markdown"),

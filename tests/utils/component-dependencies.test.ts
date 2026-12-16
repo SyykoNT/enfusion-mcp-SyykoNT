@@ -81,6 +81,6 @@ describe("checkComponentDependencies", () => {
       { typeName: "SCR_CharacterDamageManagerComponent" },
     ];
     const warnings = checkComponentDependencies(components);
-    expect(warnings.length).toBe(3); // no RigidBody, no RplComponent, no HitZone
+    expect(warnings.length).toBe(3);
   });
 });

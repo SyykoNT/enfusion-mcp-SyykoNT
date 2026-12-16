@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_ModifyEntity.c - Modify entity properties and transform
- *
- * Actions: move, rotate, rename, setProperty, clearProperty, getProperty, listProperties,
- *          listArrayItems, addArrayItem, removeArrayItem, setObjectClass
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_ModifyEntity"
- */
-
 class EMCP_WB_ModifyEntityRequest : JsonApiStruct
 {
 	string name;
@@ -17,6 +9,7 @@ class EMCP_WB_ModifyEntityRequest : JsonApiStruct
 
 	void EMCP_WB_ModifyEntityRequest()
 	{
+		memberIndex = -1;
 		RegV("name");
 		RegV("action");
 		RegV("value");
@@ -71,7 +64,6 @@ class EMCP_WB_ModifyEntityResponse : JsonApiStruct
 
 class EMCP_WB_ModifyEntity : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
 	static vector ParseVectorString(string str)
 	{
 		vector result = "0 0 0";
@@ -89,7 +81,6 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 		return result;
 	}
 
-	//------------------------------------------------------------------------------------------------
 	static IEntitySource FindEntityByName(WorldEditorAPI api, string name)
 	{
 		int count = api.GetEditorEntityCount();
@@ -102,54 +93,24 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 		return null;
 	}
 
-	//------------------------------------------------------------------------------------------------
-	// Build a ContainerIdPathEntry array from a dot-separated path string.
-	// Supports array indices: "m_aTriggerActions[0].m_aNames" produces
-	//   ContainerIdPathEntry("m_aTriggerActions", 0) then ContainerIdPathEntry("m_aNames").
-	// Returns null if the path is empty (meaning target the entity root).
-	static array<ref ContainerIdPathEntry> BuildPathEntries(string propertyPath)
+	static array<ref ContainerIdPathEntry> BuildPathEntries(string propertyPath, out string err)
 	{
+		err = "";
 		if (propertyPath == "")
 			return null;
 
 		array<ref ContainerIdPathEntry> pathEntries = {};
-		array<string> pathParts = {};
-		propertyPath.Split(".", pathParts, true);
-		for (int p = 0; p < pathParts.Count(); p++)
-		{
-			string part = pathParts[p];
-			int bracketPos = part.IndexOf("[");
-			if (bracketPos > -1)
-			{
-				int closeBracket = part.IndexOf("]");
-				if (closeBracket <= bracketPos)
-				{
-					// Malformed bracket syntax — treat the whole part as a plain name
-					pathEntries.Insert(new ContainerIdPathEntry(part));
-					continue;
-				}
-				string name = part.Substring(0, bracketPos);
-				string idxStr = part.Substring(bracketPos + 1, closeBracket - bracketPos - 1);
-				int idx = idxStr.ToInt();
-				pathEntries.Insert(new ContainerIdPathEntry(name, idx));
-			}
-			else
-			{
-				pathEntries.Insert(new ContainerIdPathEntry(part));
-			}
-		}
+		if (!EMCP_WB_ArrayEdit.ParsePath(propertyPath, pathEntries, err))
+			return null;
 		return pathEntries;
 	}
 
-	//------------------------------------------------------------------------------------------------
-	//! "" when setProperty may go ahead. An enum property (INTEGER with enum names) given a name or number not in its list is
-	//! refused with the valid names; a path or property this cannot resolve is left to the engine, as before.
-	static string EnumRefusal(IEntitySource entSrc, string propertyPath, string key, string value)
+	static string EnumRefusal(IEntitySource entSrc, string propertyPath, string key, string value, out string note)
 	{
+		note = "";
 		BaseContainer cont = entSrc;
 		if (propertyPath != "")
 		{
-			// ReadProps.Navigate takes "@Component/Object[i]"; setProperty takes "Component.Object[i]"
 			string navPath = "@" + propertyPath;
 			navPath.Replace(".", "/");
 			string failedAt;
@@ -164,39 +125,71 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			if (cont.GetVarName(v) != key)
 				continue;
 
+			if (cont.GetDataVarType(v) == DataVarType.STRING)
+			{
+				array<string> textNames = {};
+				array<int> textValues = {};
+				cont.GetEnumValues(v, textNames, textValues);
+				if (textNames.Count() == 0)
+				{
+					note = "Stored as text without a list check: the engine gave no value list for '" + key + "'.";
+					return "";
+				}
+				if (textNames.Contains(value))
+					return "";
+
+				string textList;
+				foreach (string textName : textNames)
+				{
+					if (textList != "")
+						textList += ", ";
+					textList += textName;
+				}
+				return "'" + value + "' is not a value of text property '" + key + "'. Valid: " + textList + ". Nothing was changed.";
+			}
+
 			if (cont.GetDataVarType(v) != DataVarType.INTEGER)
 				return "";
 
-			array<string> names = {};
-			array<int> values = {};
-			cont.GetEnumValues(v, names, values);
-			if (names.Count() == 0 || names.Contains(value))
-				return "";
-
-			// shortcut: the engine may take a member's number as text; allowing it is unverified, so it is not refused
-			int number = value.ToInt();
-			if (number.ToString() == value && values.Contains(number))
-				return "";
-
-			string list;
-			foreach (string enumName : names)
-			{
-				if (list != "")
-					list += ", ";
-				list += enumName;
-			}
-			return "'" + value + "' is not a value of enum property '" + key + "'. Valid: " + list + ". Nothing was changed.";
+			return IntegerRefusal(cont, v, key, value);
 		}
 		return "";
 	}
 
-	//------------------------------------------------------------------------------------------------
+	static string IntegerRefusal(BaseContainer cont, int v, string key, string value)
+	{
+		array<string> names = {};
+		array<int> values = {};
+		cont.GetEnumValues(v, names, values);
+		if (names.Contains(value))
+			return "";
+
+		if (EMCP_WB_Prefabs.IsNumber(value, false))
+		{
+			if (names.Count() == 0)
+				return "";
+			int number = value.ToInt();
+			if (number.ToString() == value && values.Contains(number))
+				return "";
+		}
+		if (names.Count() == 0)
+			return "Value '" + value + "' is not an integer for " + key + ". Nothing was changed.";
+
+		string list;
+		foreach (string enumName : names)
+		{
+			if (list != "")
+				list += ", ";
+			list += enumName;
+		}
+		return "'" + value + "' is not a value of enum property '" + key + "'. Valid: " + list + ". Nothing was changed.";
+	}
+
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_ModifyEntityRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_ModifyEntityRequest req = EMCP_WB_ModifyEntityRequest.Cast(request);
@@ -236,6 +229,14 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 
 		resp.entityName = entSrc.GetName();
 
+		string lockedText = EMCP_WB_Layers.EntityLockedRefusal(api, entSrc);
+		if (lockedText != "" && EMCP_WB_Layers.IsEntityWriteAction(req.action))
+		{
+			resp.status = "error";
+			resp.message = lockedText;
+			return resp;
+		}
+
 		if (req.action == "move")
 		{
 			vector pos = ParseVectorString(req.value);
@@ -249,7 +250,6 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 
 			api.BeginEntityAction("Move entity via NetAPI");
 
-			// Set position via SetVariableValue on the coords property
 			BaseContainer entContainer = entSrc.ToBaseContainer();
 			if (entContainer)
 			{
@@ -262,7 +262,6 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 		}
 		else if (req.action == "rotate")
 		{
-			vector angles = ParseVectorString(req.value);
 			IEntity ent = api.SourceToEntity(entSrc);
 			if (!ent)
 			{
@@ -272,18 +271,19 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			}
 
 			api.BeginEntityAction("Rotate entity via NetAPI");
-
-			BaseContainer entContainer = entSrc.ToBaseContainer();
-			if (entContainer)
-			{
-				api.SetVariableValue(entContainer, null, "angleX", angles[0].ToString());
-				api.SetVariableValue(entContainer, null, "angleY", angles[1].ToString());
-				api.SetVariableValue(entContainer, null, "angleZ", angles[2].ToString());
-			}
-
+			bool rotated = api.SetVariableValue(entSrc, null, "angles", req.value);
 			api.EndEntityAction();
-			resp.status = "ok";
-			resp.message = "Entity rotated to " + req.value;
+
+			if (rotated)
+			{
+				resp.status = "ok";
+				resp.message = "Entity rotated to " + req.value;
+			}
+			else
+			{
+				resp.status = "error";
+				resp.message = "SetVariableValue returned false for angles: " + req.value;
+			}
 		}
 		else if (req.action == "rename")
 		{
@@ -327,7 +327,7 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			}
 
 			api.BeginEntityAction("Reparent entity via NetAPI");
-			api.ParentEntity(parentSrc, entSrc, false); // false = keep local coords (0 0 0), true would convert world pos causing offset
+			api.ParentEntity(parentSrc, entSrc, false);
 			api.EndEntityAction();
 
 			resp.status = "ok";
@@ -342,15 +342,23 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 				return resp;
 			}
 
-			string enumRefusal = EnumRefusal(entSrc, req.propertyPath, req.propertyKey, req.value);
+			string pathErr;
+			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(req.propertyPath, pathErr);
+			if (pathErr != "")
+			{
+				resp.status = "error";
+				resp.message = pathErr;
+				return resp;
+			}
+
+			string listNote;
+			string enumRefusal = EnumRefusal(entSrc, req.propertyPath, req.propertyKey, req.value, listNote);
 			if (enumRefusal != "")
 			{
 				resp.status = "error";
 				resp.message = enumRefusal;
 				return resp;
 			}
-
-			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(req.propertyPath);
 
 			api.BeginEntityAction("Set property via NetAPI");
 			bool result = api.SetVariableValue(entSrc, pathEntries, req.propertyKey, req.value);
@@ -360,6 +368,8 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			{
 				resp.status = "ok";
 				resp.message = "Property '" + req.propertyKey + "' set to '" + req.value + "'";
+				if (listNote != "")
+					resp.message = resp.message + ". " + listNote;
 			}
 			else
 			{
@@ -376,7 +386,14 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 				return resp;
 			}
 
-			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(req.propertyPath);
+			string pathErr;
+			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(req.propertyPath, pathErr);
+			if (pathErr != "")
+			{
+				resp.status = "error";
+				resp.message = pathErr;
+				return resp;
+			}
 
 			api.BeginEntityAction("Clear property via NetAPI");
 			bool result = api.ClearVariableValue(entSrc, pathEntries, req.propertyKey);
@@ -402,7 +419,6 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 				return resp;
 			}
 
-			// WorldEditorAPI has no GetVariableValue — use IEntityComponentSource.Get() instead.
 			IEntityComponentSource compSrc = null;
 			if (req.propertyPath != "")
 			{
@@ -424,14 +440,29 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 				}
 			}
 
-			string val;
+			BaseContainer getCont = entSrc;
 			if (compSrc)
-				compSrc.Get(req.propertyKey, val);
-			else
-				entSrc.Get(req.propertyKey, val);
+				getCont = compSrc;
+
+			int getIndex = getCont.GetVarIndex(req.propertyKey);
+			if (getIndex < 0)
+			{
+				resp.status = "error";
+				resp.message = "Property not found: " + req.propertyKey;
+				return resp;
+			}
 
 			resp.status = "ok";
-			resp.message = val;
+			if (EMCP_WB_ReadProps.HasTypedRead(getCont.GetDataVarType(getIndex)))
+			{
+				resp.message = EMCP_WB_GetEntity.HeldValueText(getCont, getIndex, req.propertyKey);
+			}
+			else
+			{
+				string rawVal;
+				getCont.Get(req.propertyKey, rawVal);
+				resp.message = rawVal;
+			}
 		}
 		else if (req.action == "listProperties")
 		{
@@ -467,7 +498,7 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 
 				EMCP_WB_EntityProperty prop = new EMCP_WB_EntityProperty();
 				prop.m_sName = varName;
-				prop.m_sType = "";  // type info not available via script API — leave empty
+				prop.m_sType = "";
 				prop.m_sValue = EMCP_WB_GetEntity.HeldValueText(listCont, v, varName);
 				resp.m_aProperties.Insert(prop);
 			}
@@ -477,204 +508,12 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			if (req.propertyPath != "")
 				resp.message = resp.message + " of " + req.propertyPath;
 		}
-		else if (req.action == "listArrayItems")
+		else if (req.action == "listArrayItems" || req.action == "addArrayItem" || req.action == "removeArrayItem" || req.action == "setArray")
 		{
-			// Reads an array-of-objects property and returns each item's class name and index.
-			// propertyPath = component class name (or "" for entity level)
-			// propertyKey  = array property name (e.g. "Slots", "m_aTriggerActions")
-			if (req.propertyKey == "")
-			{
-				resp.status = "error";
-				resp.message = "propertyKey (array name) required for listArrayItems";
-				return resp;
-			}
-
-			IEntityComponentSource compSrc2 = null;
-			if (req.propertyPath != "")
-			{
-				int cc2 = entSrc.GetComponentCount();
-				for (int ci2 = 0; ci2 < cc2; ci2++)
-				{
-					IEntityComponentSource c2 = entSrc.GetComponent(ci2);
-					if (c2 && c2.GetClassName() == req.propertyPath)
-					{
-						compSrc2 = c2;
-						break;
-					}
-				}
-				if (!compSrc2)
-				{
-					resp.status = "error";
-					resp.message = "Component not found: " + req.propertyPath;
-					return resp;
-				}
-			}
-
-			BaseContainerList itemList = null;
-			if (compSrc2)
-				itemList = compSrc2.GetObjectArray(req.propertyKey);
-			else
-				itemList = entSrc.GetObjectArray(req.propertyKey);
-
-			if (!itemList)
-			{
-				resp.status = "ok";
-				resp.message = "[] (empty or not an object array)";
-				return resp;
-			}
-
-			string listResult = "";
-			int itemCount = itemList.Count();
-			for (int li = 0; li < itemCount; li++)
-			{
-				BaseContainer item = itemList.Get(li);
-				string className = "";
-				if (item)
-					className = item.GetClassName();
-				else
-					className = "(null)";
-				if (listResult != "") listResult += ", ";
-				listResult += li.ToString() + ":" + className;
-			}
-
-			resp.status = "ok";
-			resp.message = "[" + listResult + "] (" + itemCount.ToString() + " items)";
-		}
-		else if (req.action == "addArrayItem")
-		{
-			// Creates a new element in an array-of-objects property (the + button in the editor).
-			// propertyPath = component class name (or "" for entity level)
-			// propertyKey  = array property name (e.g. "m_aTriggerActions")
-			// value        = class name of the new item (e.g. "SCR_ScenarioFrameworkActionSpawnObjects")
-			// memberIndex  = index to insert at (-1 = append at end)
-			if (req.propertyKey == "" || req.value == "")
-			{
-				resp.status = "error";
-				resp.message = "propertyKey (array name) and value (item class name) required for addArrayItem";
-				return resp;
-			}
-
-			// Use component as topLevel if propertyPath is a component class name.
-			// NOTE: CreateObjectArrayVariableMember requires the component as topLevel with null path —
-			// passing the entity with a path entry returns false for component arrays.
-			BaseContainer addTopLevel = entSrc;
-			array<ref ContainerIdPathEntry> pathEntries = null;
-			if (req.propertyPath != "")
-			{
-				int addCC = entSrc.GetComponentCount();
-				for (int addCI = 0; addCI < addCC; addCI++)
-				{
-					IEntityComponentSource addC = entSrc.GetComponent(addCI);
-					if (addC && addC.GetClassName() == req.propertyPath)
-					{
-						addTopLevel = addC;
-						break;
-					}
-				}
-				// If not found as component, fall back to path entries
-				if (addTopLevel == entSrc)
-					pathEntries = BuildPathEntries(req.propertyPath);
-			}
-
-			int insertIdx = req.memberIndex;
-			if (insertIdx < 0)
-				insertIdx = -1; // will be treated as append by the API
-
-			api.BeginEntityAction("Add array item via NetAPI");
-			bool result = api.CreateObjectArrayVariableMember(addTopLevel, pathEntries, req.propertyKey, req.value, insertIdx);
-			api.EndEntityAction();
-
-			if (result)
-			{
-				resp.status = "ok";
-				resp.message = "Added '" + req.value + "' to '" + req.propertyKey + "' at index " + insertIdx;
-			}
-			else
-			{
-				resp.status = "error";
-				resp.message = "CreateObjectArrayVariableMember returned false — check class name and property key";
-			}
-		}
-		else if (req.action == "removeArrayItem")
-		{
-			// Removes an element from an array-of-objects property by index.
-			// propertyPath = component class name (or "" for entity level)
-			// propertyKey  = array property name
-			// memberIndex  = 0-based index to remove
-			if (req.propertyKey == "")
-			{
-				resp.status = "error";
-				resp.message = "propertyKey (array name) required for removeArrayItem";
-				return resp;
-			}
-
-			// Use component as topLevel if propertyPath is a component class name.
-			// NOTE: RemoveObjectArrayVariableMember requires the component as topLevel with null path —
-			// passing the entity with a path entry returns false for component arrays.
-			BaseContainer removeTopLevel = entSrc;
-			array<ref ContainerIdPathEntry> removePathEntries = null;
-			if (req.propertyPath != "")
-			{
-				int removeCC = entSrc.GetComponentCount();
-				for (int removeCI = 0; removeCI < removeCC; removeCI++)
-				{
-					IEntityComponentSource removeC = entSrc.GetComponent(removeCI);
-					if (removeC && removeC.GetClassName() == req.propertyPath)
-					{
-						removeTopLevel = removeC;
-						break;
-					}
-				}
-				if (removeTopLevel == entSrc)
-					removePathEntries = BuildPathEntries(req.propertyPath);
-			}
-
-			// Safety check: if the array is only inherited (not set directly on this container),
-			// RemoveObjectArrayVariableMember will crash Workbench. Refuse with a clear error.
-			BaseContainerList removeCheckList = removeTopLevel.GetObjectArray(req.propertyKey);
-			int removeCheckCount = 0;
-			if (removeCheckList)
-				removeCheckCount = removeCheckList.Count();
-
-			BaseContainer removeAncestor = removeTopLevel.GetAncestor();
-			int ancestorCount = 0;
-			if (removeAncestor)
-			{
-				BaseContainerList ancestorList = removeAncestor.GetObjectArray(req.propertyKey);
-				if (ancestorList)
-					ancestorCount = ancestorList.Count();
-			}
-
-			if (!removeTopLevel.IsVariableSetDirectly(req.propertyKey) && removeCheckCount == ancestorCount)
-			{
-				resp.status = "error";
-				resp.message = "Cannot remove from '" + req.propertyKey + "': all items are inherited from a parent prefab. " +
-					"Edit the .et file directly and set an empty '" + req.propertyKey + " {}' block to override inherited items.";
-				return resp;
-			}
-
-			api.BeginEntityAction("Remove array item via NetAPI");
-			bool result = api.RemoveObjectArrayVariableMember(removeTopLevel, removePathEntries, req.propertyKey, req.memberIndex);
-			api.EndEntityAction();
-
-			if (result)
-			{
-				resp.status = "ok";
-				resp.message = "Removed index " + req.memberIndex + " from '" + req.propertyKey + "'";
-			}
-			else
-			{
-				resp.status = "error";
-				resp.message = "RemoveObjectArrayVariableMember returned false — check index and property key";
-			}
+			return EMCP_WB_ArrayEdit.Run(api, entSrc, req.action, req.propertyPath, req.propertyKey, req.value, req.memberIndex);
 		}
 		else if (req.action == "setObjectClass")
 		{
-			// Changes the class of an existing object property or array element (the dropdown in the editor).
-			// propertyPath = component class name (e.g. "SCR_ScenarioFrameworkArea")
-			// propertyKey  = property name of the object whose class is being changed
-			// value        = new class name
-			// The full path to the target is propertyPath + propertyKey.
 			if (req.propertyKey == "" || req.value == "")
 			{
 				resp.status = "error";
@@ -682,13 +521,19 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 				return resp;
 			}
 
-			// Build path including propertyKey so ChangeObjectClass targets the correct object
 			string fullPath = req.propertyPath;
 			if (fullPath != "")
 				fullPath += ".";
 			fullPath += req.propertyKey;
 
-			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(fullPath);
+			string pathErr;
+			array<ref ContainerIdPathEntry> pathEntries = BuildPathEntries(fullPath, pathErr);
+			if (pathErr != "")
+			{
+				resp.status = "error";
+				resp.message = pathErr;
+				return resp;
+			}
 
 			api.BeginEntityAction("Set object class via NetAPI");
 			bool result = api.ChangeObjectClass(entSrc, pathEntries, req.value);
@@ -702,19 +547,13 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			else
 			{
 				resp.status = "error";
-				resp.message = "ChangeObjectClass returned false — check class name";
+				resp.message = "ChangeObjectClass returned false: check class name";
 			}
 		}
 		else if (req.action == "getWorldTransform")
 		{
-			// Read position and rotation using known property names from the editor.
-			// "coords" = world position, "angleX/Y/Z" = euler rotation angles.
-			// These are confirmed: "move" uses "coords" for SetVariableValue, "rotate" uses angleX/Y/Z.
-			string coords, angleX, angleY, angleZ;
+			string coords;
 			entSrc.Get("coords", coords);
-			entSrc.Get("angleX", angleX);
-			entSrc.Get("angleY", angleY);
-			entSrc.Get("angleZ", angleZ);
 
 			EMCP_WB_EntityProperty posProp = new EMCP_WB_EntityProperty();
 			posProp.m_sName = "position";
@@ -725,16 +564,35 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 			EMCP_WB_EntityProperty rotProp = new EMCP_WB_EntityProperty();
 			rotProp.m_sName = "rotation";
 			rotProp.m_sType = "vector";
-			rotProp.m_sValue = angleX + " " + angleY + " " + angleZ;
+			int anglesIndex = entSrc.GetVarIndex("angles");
+			if (anglesIndex >= 0)
+				rotProp.m_sValue = EMCP_WB_GetEntity.HeldValueText(entSrc, anglesIndex, "angles");
 			resp.m_aProperties.Insert(rotProp);
+
+			EMCP_WB_EntityProperty parentProp = new EMCP_WB_EntityProperty();
+			parentProp.m_sName = "parent";
+			parentProp.m_sType = "entity";
+			parentProp.m_sValue = "(none)";
+			IEntitySource parentEnt = IEntitySource.Cast(entSrc.GetParent());
+			if (parentEnt)
+			{
+				parentProp.m_sValue = parentEnt.GetName();
+				if (parentProp.m_sValue == "")
+					parentProp.m_sValue = "(unnamed)";
+			}
+			resp.m_aProperties.Insert(parentProp);
+
+			EMCP_WB_EntityProperty childrenProp = new EMCP_WB_EntityProperty();
+			childrenProp.m_sName = "children";
+			childrenProp.m_sType = "int";
+			childrenProp.m_sValue = entSrc.GetNumChildren().ToString();
+			resp.m_aProperties.Insert(childrenProp);
 
 			resp.status = "ok";
 			resp.message = "Transform for: " + req.name;
 		}
 		else if (req.action == "makeVisible")
 		{
-			// WorldEditorAPI has no AddToEntitySelection / SetSelectedEntity in the public script API.
-			// Return entity position so the user knows where to look. The entity is confirmed to exist.
 			string coords;
 			entSrc.Get("coords", coords);
 
@@ -744,7 +602,7 @@ class EMCP_WB_ModifyEntity : NetApiHandler
 		else
 		{
 			resp.status = "error";
-			resp.message = "Unknown action: " + req.action + ". Valid: move, rotate, rename, reparent, setProperty, clearProperty, getProperty, listProperties, listArrayItems, addArrayItem, removeArrayItem, setObjectClass, getWorldTransform, makeVisible";
+			resp.message = "Unknown action: " + req.action + ". Valid: move, rotate, rename, reparent, setProperty, clearProperty, getProperty, listProperties, listArrayItems, addArrayItem, removeArrayItem, setArray, setObjectClass, getWorldTransform, makeVisible";
 		}
 
 		return resp;

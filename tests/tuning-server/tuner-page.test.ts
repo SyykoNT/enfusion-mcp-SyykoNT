@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src/tuning-server/public/tuner.html"), "utf8");
-// The page has no module split, so run its inline script against a stub DOM; top-level let/const stay reachable from later runInContext calls.
 const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)![1].replace(/^import \* as MF .*$/m, "const MF = {};");
 
 type El = Record<string, any>;
@@ -20,7 +19,7 @@ function loadPage(fetchStub: (url: string, init?: { method?: string }) => Promis
   el("allowWrite").checked = true;
   const noop = () => {};
   const listeners = new Map<string, (e: unknown) => void>();
-  const edited: El[] = []; // stand-ins for the rows the page marks as edited
+  const edited: El[] = [];
   const ctx = vm.createContext({
     document: { getElementById: el, addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), createElement: () => ({}), querySelectorAll: (sel: string) => (sel === ".sr.edited" ? edited : []) },
     window: { addEventListener: noop, location: { search: "" } },
@@ -31,8 +30,7 @@ function loadPage(fetchStub: (url: string, init?: { method?: string }) => Promis
   });
   vm.runInContext(script, ctx);
   const run = (code: string) => vm.runInContext(code, ctx);
-  run("redraw = () => {}"); // canvas drawing needs the tyre maths and a real canvas
-  // One vehicle with one edited value, so there is a change to apply
+  run("redraw = () => {}");
   run(`cur = { rel: "Prefabs/Vehicles/X.et", body: {} }; lastMtime = 1;
        rows.set("engine.MaxPower", { target: { part: "engine", key: "MaxPower" }, loaded: 100, value: 120, touched: true });`);
   return { el, run, edited, fire: (type: string, e: unknown) => listeners.get(type)!(e) };
@@ -40,7 +38,6 @@ function loadPage(fetchStub: (url: string, init?: { method?: string }) => Promis
 
 const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
 
-/** A page whose POST succeeds with `reply` and whose later GETs answer with `get`; `done` is the write. */
 function afterWrite(get: () => Promise<unknown>, reply: Record<string, unknown>) {
   let posted = false;
   const page = loadPage((url, init) => {
@@ -58,10 +55,8 @@ describe("tuner.html while a write is in flight", () => {
     expect(page.el("writeBtn").disabled).toBe(false);
     const done = page.run("writeChanges()") as Promise<void>;
     expect(page.el("writeBtn").disabled).toBe(true);
-    // The user types in a box meanwhile: the input handler ends in refreshWriteState
     page.run("refreshWriteState()");
     expect(page.el("writeBtn").disabled).toBe(true);
-    // A refusal keeps the edits, so Apply comes back
     reply({ ok: false, status: 409, json: async () => ({ status: "error", message: "no" }) });
     await done;
     expect(page.el("writeBtn").disabled).toBe(false);
@@ -75,7 +70,6 @@ describe("tuner.html while a write is in flight", () => {
     expect(page.el("banner").textContent).not.toContain("would be lost");
     reply(json({ status: "ok", written: ["a"], message: "m" }));
     await done;
-    // Outside a write the same poll still warns about unapplied edits
     page.run(`rows.set("engine.MaxPower", { target: { part: "engine", key: "MaxPower" }, loaded: 100, value: 130, touched: true }); lastMtime = 1;`);
     await page.run("pollForChanges()");
     expect(page.el("banner").textContent).toContain("would be lost");
@@ -104,7 +98,6 @@ describe("tuner.html while a write is in flight", () => {
     reply({ ok: false, status: 409, json: async () => ({ status: "error", message: "no" }) });
     await refused;
     expect(locked(page)).toEqual([false, false, false]);
-    // A good write reloads the vehicle, then lets go as well
     const written = page.run("writeChanges()") as Promise<void>;
     expect(locked(page)).toEqual([true, true, true]);
     reply(json({ status: "ok", written: ["a"], message: "m" }));
@@ -113,7 +106,7 @@ describe("tuner.html while a write is in flight", () => {
   });
 
   it("warns, and does not reject, when the reload after a good write throws", async () => {
-    let reply!: (v: unknown) => void, posted = false; // the page's own startup fetches must still succeed
+    let reply!: (v: unknown) => void, posted = false;
     const page = loadPage((url, init) => {
       if (init?.method === "POST") { posted = true; return new Promise((r) => (reply = r)); }
       return posted ? Promise.reject(new Error("down")) : Promise.resolve(json({ status: "ok", vehicles: [], mtimeMs: 1, fields: {} }));
@@ -124,7 +117,7 @@ describe("tuner.html while a write is in flight", () => {
     expect(page.el("banner").className).toBe("banner warn");
     expect(page.el("banner").textContent).toContain("Wrote a.et");
     expect(page.el("banner").textContent).toContain("could not reload");
-    expect(page.el("panels").disabled).toBe(false); // the write lock is released; Apply stays off because the edits are written
+    expect(page.el("panels").disabled).toBe(false);
   });
 
   it("keeps the server's message and the Workbench line on the warn banner when the reload after a good write fails", async () => {
@@ -156,11 +149,9 @@ describe("tuner.html while a write is in flight", () => {
     await page.done;
     const banner = page.el("banner");
     expect(banner.className).toBe("banner warn");
-    // The file now carries the write's mtime (2); neither the first poll that sees it nor the second may swap the banner
     for (let i = 0; i < 2; i++) { await page.run("pollForChanges()"); await tick(); }
     expect(banner.className).toBe("banner warn");
     expect(banner.textContent).toContain("Workbench not notified (x)");
-    // A real later change on disk reloads as before
     mtime = 3;
     await page.run("pollForChanges()");
     await tick();
@@ -177,7 +168,7 @@ describe("tuner.html while a write is in flight", () => {
     const banner = page.el("banner");
     expect(banner.className).toBe("banner warn");
     expect(banner.textContent).toContain("could not reload");
-    expect(page.run("lastMtime")).toBe(2); // the failed load had already taken the write's mtime
+    expect(page.run("lastMtime")).toBe(2);
     expect(page.run("unseenWrite")).toBe(false);
     mtime = 3;
     await page.run("pollForChanges()");
@@ -187,11 +178,9 @@ describe("tuner.html while a write is in flight", () => {
   });
 
   describe("a failed load shows a warn banner instead of an unhandled rejection", () => {
-    // Macrotask waits: a rejection that nobody awaits only surfaces after the microtask queue drains.
     const tick = () => new Promise((r) => setTimeout(r, 0));
     const down = () => Promise.reject(new Error("down"));
     const list = json({ status: "ok", vehicles: [{ path: "Prefabs/Vehicles/X.et" }] });
-    /** A page whose startup works; each vehicle GET after that takes the next function in `replies`. */
     const started = async () => {
       const replies: (() => Promise<unknown>)[] = [];
       const page = loadPage((url) => (url === "/api/vehicles" ? Promise.resolve(list) : (replies.shift() ?? (() => Promise.resolve(json({ status: "ok", mtimeMs: 1, fields: {} }))))()));
@@ -202,7 +191,7 @@ describe("tuner.html while a write is in flight", () => {
     it("the poll's reload after a Workbench save", async () => {
       const { page, replies } = await started();
       page.run("rows.clear(); lastMtime = 1");
-      replies.push(() => Promise.resolve(json({ status: "ok", mtimeMs: 2, fields: {} })), down); // the poll sees a save, the reload fails
+      replies.push(() => Promise.resolve(json({ status: "ok", mtimeMs: 2, fields: {} })), down);
       await page.run("pollForChanges()");
       await tick();
       expect(page.el("banner").className).toBe("banner warn");
@@ -232,7 +221,7 @@ describe("tuner.html while a write is in flight", () => {
       const page = loadPage(down);
       await tick();
       expect(page.el("banner").className).toBe("banner warn");
-      expect(page.el("banner").textContent).toMatch(/Could not list the vehicle prefabs: .*down/); // the page's Error is another realm's, so the text may carry "Error: "
+      expect(page.el("banner").textContent).toMatch(/Could not list the vehicle prefabs: .*down/);
     });
 
     it("the vehicle load at startup", async () => {
@@ -246,7 +235,6 @@ describe("tuner.html while a write is in flight", () => {
 });
 
 describe("tuner.html number boxes", () => {
-  /** A page plus a function that types `text` into the number box of the edited row. */
   const open = () => {
     const page = loadPage(() => Promise.resolve(json({ status: "ok", mtimeMs: 1, fields: {} })));
     page.el("banner").textContent = "";
@@ -278,12 +266,10 @@ describe("tuner.html number boxes", () => {
 
   it("writes tiny and huge values as plain decimals in the warning", () => {
     expect(type("0.12345678901234567890123").el("banner").textContent).toContain("written as 0.12345678901234568.");
-    // JavaScript prints these two as 1.2345678901234568e+21 and 1.2345678901234568e-7; the file gets plain decimals
     expect(type("1234567890123456789012").el("banner").textContent).toContain("written as 1234567890123456800000.");
     expect(type("1.23456789012345678e-7").el("banner").textContent).toContain("written as 0.00000012345678901234568.");
   });
 
-  // 17-digit shortest forms from 1e11 up to the samples below (the largest is 1.6e15) ending in a tie: toString and toPrecision(17) rounded them differently, which warned although they round-trip.
   it.each(["1600559752013866.2", "846587145912647.2", "591584520101547.2", "672029393815994.2"])("stays quiet for the 17-digit value %s", (text) => {
     expect(type(text).el("banner").textContent).toBe("");
   });
@@ -293,7 +279,7 @@ describe("tuner.html number boxes", () => {
     let seed = 1;
     for (let i = 0; i < 3000; i++) {
       seed = (seed * 1103515245 + 12345) % 2147483648;
-      const v = 1e11 + (seed / 2147483648) * 9.99e14 / (i % 3 + 1); // mostly the 1e11 to 1e15 range, where the tie cases lived
+      const v = 1e11 + (seed / 2147483648) * 9.99e14 / (i % 3 + 1);
       expect(page.run(`exact("${String(v)}", ${v})`), String(v)).toBe(true);
     }
   });
@@ -305,7 +291,6 @@ describe("tuner.html number boxes", () => {
     enter("1500");
     expect(page.el("banner").textContent).toBe("");
     expect(page.el("banner").className).not.toContain("warn");
-    // Another banner on screen stays when an exact value is typed
     page.run('showBanner("err", "something else")');
     enter("1501");
     expect(page.el("banner").textContent).toBe("something else");
@@ -313,18 +298,17 @@ describe("tuner.html number boxes", () => {
 
   it("keeps the warning for its own field: an exact entry in another field leaves it, resetting that field clears it", () => {
     const { page, enter, reset } = open();
-    enter("123456789012345678901"); // engine.MaxPower
+    enter("123456789012345678901");
     const warning = page.el("banner").textContent;
     expect(warning).toContain("cannot be stored exactly");
     enter("1500", "engine.MaxTorque");
     expect(page.el("banner").textContent).toBe(warning);
     expect(page.el("banner").className).toBe("banner warn");
-    reset("engine.MaxTorque"); // another field's reset leaves it too
+    reset("engine.MaxTorque");
     expect(page.el("banner").textContent).toBe(warning);
     reset("engine.MaxPower");
     expect(page.el("banner").textContent).toBe("");
     expect(page.run("typedWarn")).toBe(null);
-    // an exact entry in the field it is about still clears it
     enter("123456789012345678901");
     enter("1500");
     expect(page.el("banner").textContent).toBe("");

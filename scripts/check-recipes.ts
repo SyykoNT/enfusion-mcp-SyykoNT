@@ -1,11 +1,3 @@
-/**
- * Check prefab recipes against the installed game: every defaultParent must
- * exist in the game's .pak files, and every overridden component type must
- * appear in the parent's prefab ancestry or be a known API class. Properties the
- * ancestry never sets are only listed as notes (parents often leave them default).
- *
- * Usage: npx tsx scripts/check-recipes.ts
- */
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +15,6 @@ const apiClasses = new Set(
   )
 );
 
-/** Text of a prefab and all its ancestors (`ClassName : "{GUID}path.et"` headers). */
 function ancestry(path: string, depth = 0): string {
   if (depth > 15 || !vfs!.exists(path)) return "";
   const text = vfs!.readTextFile(path);

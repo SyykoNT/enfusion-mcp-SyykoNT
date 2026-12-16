@@ -1,33 +1,24 @@
-/**
- * The parts of the Script Authorization and crash handling that read or write the disk or other processes
- * (F2.8-AUTH). The decisions themselves are pure and live in signals.ts. Nothing here restores, stages or deletes a file.
- */
-
-import { appendFileSync, constants, copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Config } from "../config.js";
 import { buildStack } from "../pak/stack.js";
 import { gitFailure, gitOrNull } from "../release/git.js";
 import { realPathOf } from "../utils/safe-path.js";
 import { argValue, type ProcInfo } from "../utils/process.js";
+import { canHoldCrashFolders, classifyCrashRoot, fileChunks, HeldError, holdCrashFolder, LinkRefused, type CrashRoot, type Held } from "../utils/held-files.js";
 import { PROGRAM_METHODS, crashFiles, programCommand, type AuthDialog, type AuthLog, type CrashLog } from "./signals.js";
 
-/** The addons a Workbench loaded, as far as a Script Authorization dialog needs them. */
 export interface LoadSet {
-  /** The top layer holding the addon-relative script path: the copy Workbench runs. */
   find(path: string): { addon: string; source(): string | undefined } | undefined;
-  /** CRF and COALITION-Lobby clones among the loaded addons. */
   clones: { name: string; root: string }[];
-  /** Folders of the loose (project) addons, where a texture rebuild would show. */
   looseRoots: string[];
 }
 
-/** The addons of the Workbench with this command line: its -gproj and dependencies, resolved as the tools do, plus its own -addonsDir. Undefined when they cannot be read. */
 export function loadSetOf(config: Config, cmd: string): LoadSet | undefined {
   const gproj = argValue(cmd, "-gproj");
   if (!gproj) return undefined;
   try {
-    const addonsDir = [config.addonsDir, argValue(cmd, "-addonsDir")].filter(Boolean).join(",");
+    const addonsDir = argValue(cmd, "-addonsDir") || config.addonsDir || "";
     const { layers } = buildStack({ ...config, addonsDir }, gproj);
     const top = [...layers].reverse();
     return {
@@ -48,7 +39,6 @@ export function loadSetOf(config: Config, cmd: string): LoadSet | undefined {
 
 const GEAR_LIST = "Configs/Gearscripts/GearScriptsConfigList.json";
 
-/** Read-only `git status` and the diff stat of the gear list in each CRF or Lobby clone, as one short text. */
 export function gitReport(clones: { name: string; root: string }[]): string {
   return clones
     .map(({ name, root }) => {
@@ -59,7 +49,6 @@ export function gitReport(clones: { name: string; root: string }[]): string {
         const stat = (gitOrNull(root, ["diff", "--stat", "--", GEAR_LIST]) ?? "").trim().split("\n").pop()?.trim();
         return `${name}: ${changed} changed files, GearScriptsConfigList.json ${stat || "unchanged"}`;
       } catch (e) {
-        // gitOrNull throws "git not found on PATH" when git is missing; any other failure is named as it is. The press must still be logged.
         const why = gitFailure(e);
         return `${name}: ${/^git not found/.test(why) ? "git not available" : "git failed"} (${why})`;
       }
@@ -67,7 +56,6 @@ export function gitReport(clones: { name: string; root: string }[]): string {
     .join("; ");
 }
 
-/** How many .edds files under these folders changed in the last `windowMs` (a texture rebuild may be what repaints Workbench into a crash). */
 export function eddsChanged(roots: string[], now: number, windowMs = 300_000): number {
   let n = 0;
   const walk = (dir: string) => {
@@ -85,7 +73,6 @@ export function eddsChanged(roots: string[], now: number, windowMs = 300_000): n
         try {
           if (now - statSync(p).mtimeMs <= windowMs) n++;
         } catch {
-          // gone between listing and stat
         }
       }
     }
@@ -94,7 +81,6 @@ export function eddsChanged(roots: string[], now: number, windowMs = 300_000): n
   return n;
 }
 
-/** What an auth log line adds to the dialog text: the addon the script is in, the command of a program run, and, after an answer, the git report and the .edds count. */
 export function authDetails(set: LoadSet | undefined, parsed: AuthDialog | undefined, answered: boolean, now: number): Pick<AuthLog, "addon" | "command" | "git" | "edds"> {
   const found = parsed && set?.find(parsed.script);
   return {
@@ -105,7 +91,6 @@ export function authDetails(set: LoadSet | undefined, parsed: AuthDialog | undef
   };
 }
 
-/** Append one line to the Workbench lock file with a shared-write open. Returns why it could not, or undefined. */
 export function appendLockLine(lock: string | undefined, line: string): string | undefined {
   if (!lock) return undefined;
   try {
@@ -116,10 +101,50 @@ export function appendLockLine(lock: string | undefined, line: string): string |
   }
 }
 
-/** Copy (never move) a crashed run's log files to `<destRoot>/<name>/` (default `<stamp>_<pid>`). A missing file is reported, an existing copy is kept. */
-export function copyCrashFiles(logDir: string | undefined, destRoot: string, stamp: string, pid: number, name = `${stamp}_${pid}`): Pick<CrashLog, "dir" | "copied" | "missing"> {
+export async function copyCrashFiles(logDir: string | undefined, destRoot: string, stamp: string, pid: number, name = `${stamp}_${pid}`): Promise<Pick<CrashLog, "dir" | "copied" | "missing">> {
   if (!logDir) return { copied: [], missing: ["the log folder of this run was not found"] };
-  const dir = join(destRoot, name);
+  let root: CrashRoot;
+  try {
+    root = classifyCrashRoot(destRoot);
+  } catch (e) {
+    return { copied: [], missing: [`the crash folder cannot be made (${message(e)})`] };
+  }
+  return copyCrashRun(logDir, root, name);
+}
+
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+async function checkedCopy(held: Held, source: string, name: string): Promise<number> {
+  if (canHoldCrashFolders()) {
+    const fd = openSync(source, "r");
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new HeldError(`${source} is not a regular file`);
+      if (await held.createChunks(name, fileChunks(fd, st.size))) return st.size;
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const existing = await held.inspect(name);
+  if (!existing) throw new HeldError(canHoldCrashFolders() ? `${name} is no longer there` : `${name} cannot be published exclusively without a held Windows folder`);
+  return existing.size;
+}
+
+function outsideCopy(source: string, dest: string): number {
+  if (!lstatSync(dest, { throwIfNoEntry: false })) {
+    try {
+      copyFileSync(source, dest, constants.COPYFILE_EXCL);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+  }
+  const st = statSync(dest);
+  if (!st.isFile()) throw new HeldError(`${dest} is not a regular file`);
+  return st.size;
+}
+
+export async function copyCrashRun(logDir: string, root: CrashRoot, name: string, sweep = false): Promise<Pick<CrashLog, "dir" | "copied" | "missing">> {
+  let dir = join(root.path, name);
   let names: string[];
   try {
     names = readdirSync(logDir);
@@ -128,42 +153,69 @@ export function copyCrashFiles(logDir: string | undefined, destRoot: string, sta
   }
   const { copy, missing } = crashFiles(names);
   const copied: { name: string; size: number }[] = [];
+  let parent: Held | undefined, held: Held | undefined, made: string | undefined;
+  const outsideRun = () => {
+    const run = classifyCrashRoot(dir);
+    if (run.from) throw new HeldError(`refused: ${dir} leads into the MCP data folder`);
+    return run.path;
+  };
   try {
-    mkdirSync(dir, { recursive: true });
-  } catch (e) {
-    return { dir, copied, missing: [`the crash folder cannot be made (${e instanceof Error ? e.message : String(e)})`] };
-  }
-  for (const name of copy) {
-    try {
-      copyFileSync(join(logDir, name), join(dir, name), constants.COPYFILE_EXCL); // a copy already there is kept
-      copied.push({ name, size: statSync(join(dir, name)).size });
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") copied.push({ name, size: statSync(join(dir, name)).size });
-      else missing.push(`${name} (${e instanceof Error ? e.message : String(e)})`);
+    if (root.from) {
+      if (sweep && canHoldCrashFolders()) parent = await holdCrashFolder(root, root.path, true);
+    } else if (sweep) {
+      dir = outsideRun();
+      if (dir !== join(root.path, name)) throw new HeldError(`${dir} is not the sweep run name that was selected`);
+      mkdirSync(root.path, { recursive: true });
+      if (canHoldCrashFolders()) parent = await holdCrashFolder(root, root.path).catch(() => undefined);
     }
+    if (parent) {
+      made = await parent.make(name);
+      if (!made) throw new HeldError(`${dir} is already occupied`);
+    }
+    if (root.from) {
+      held = await holdCrashFolder(root, dir, !parent, made && `${parent!.id},${made}`);
+      if (!held) throw new HeldError(`${dir} is no longer there`);
+    } else {
+      dir = outsideRun();
+      if (!parent) mkdirSync(dir, { recursive: !sweep });
+    }
+    for (const file of copy) {
+      try {
+        const source = join(logDir, file);
+        const size = held ? await checkedCopy(held, source, file) : outsideCopy(source, join(dir, file));
+        copied.push({ name: file, size });
+      } catch (e) {
+        missing.push(`${file} (${message(e)})`);
+      }
+    }
+  } catch (e) {
+    missing.push(`the crash folder cannot be made (${e instanceof LinkRefused ? "refused: " : ""}${message(e)})`);
+  } finally {
+    await held?.release();
+    if (made && !copied.length) await parent!.remove(name, undefined, { id: made, kind: "folder" }).catch(() => {});
+    await parent?.release();
   }
   return { dir, copied, missing };
 }
 
-/**
- * End the CrashReporter processes whose parent is the crashed Workbench `pid` (started after that Workbench), without sending a report.
- * Another CrashReporter, and the Workbench itself, are never touched.
- */
-export function endCrashReporters(
+export const NOT_SHOWN = "parent not shown to be the watched Workbench";
+
+export async function endCrashReporters(
   pid: number,
   startTime: number | undefined,
   reporters: ProcInfo[],
-  kill: (pid: number) => void,
-  alive: (pid: number) => boolean
-): CrashLog["reporters"] {
+  end: (reporter: ProcInfo) => Promise<string | undefined>,
+  alive: (pid: number) => boolean,
+  shown: boolean
+): Promise<CrashLog["reporters"]> {
   const mine = reporters.filter((r) => r.ppid === pid && r.pid !== pid);
-  // Without the Workbench start time the age guard cannot hold, so nothing is ended.
+  if (!shown) return mine.map((r) => ({ pid: r.pid, ended: false, why: NOT_SHOWN }));
   if (startTime === undefined) return mine.map((r) => ({ pid: r.pid, ended: false, why: "start time unknown, left running" }));
-  return mine
-    .filter((r) => r.created >= startTime - 10_000)
-    .map((r) => {
-      kill(r.pid);
-      return alive(r.pid) ? { pid: r.pid, ended: false, why: "still running after the end request" } : { pid: r.pid, ended: true };
-    });
+  const out: CrashLog["reporters"] = [];
+  for (const r of mine.filter((x) => x.created >= startTime)) {
+    const why = await end(r);
+    if (why !== undefined) out.push({ pid: r.pid, ended: false, why });
+    else out.push(alive(r.pid) ? { pid: r.pid, ended: false, why: "still running after the end request" } : { pid: r.pid, ended: true });
+  }
+  return out;
 }

@@ -1,12 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { rmSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { alnum, branchSlug, buildNames, checkNames, dateNote, missionNames, registerMissionNames, stripDisplayPrefix, utcMmdd, type Header } from "../../src/tools/mission-names.js";
 import { CRF_PATH_HELP, LOBBY_PATH_HELP } from "../../src/utils/coalition-paths.js";
 import { makeProjects, write } from "../coalition/fixture.js";
 
-// 01:30 UTC on 2 November is still 1 November in the Americas
 const NOW = new Date(Date.UTC(2026, 10, 2, 1, 30));
 const MODES = ["TVT", "COOP", "COTVT", "SPECIAL", "CACHEHUNT"];
 

@@ -1,13 +1,13 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { describe, it, expect, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
+import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { checkConfigs, checkPrefabs } from "../../src/tools/mod.js";
 import type { SearchEngine } from "../../src/index/search-engine.js";
 
-// We test the validation logic by importing the check functions indirectly
-// through a test addon structure
-
-const TEST_DIR = resolve(import.meta.dirname, "../../tmp-test-validate");
+const ROOT = mkdtempSync(join(tmpdir(), "emcp-mod-validate-"));
+const TEST_DIR = join(ROOT, "addon");
 
 function setup(files: Record<string, string>) {
   rmSync(TEST_DIR, { recursive: true, force: true });
@@ -18,11 +18,7 @@ function setup(files: Record<string, string>) {
   }
 }
 
-function cleanup() {
-  rmSync(TEST_DIR, { recursive: true, force: true });
-}
-
-afterAll(cleanup);
+afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 describe("mod_validate test structures", () => {
   it("valid addon has .gproj, Scripts/Game, Prefabs", () => {
@@ -69,8 +65,6 @@ describe("mod_validate test structures", () => {
 }`,
     });
 
-    // BadScript.c is in the root, not in Scripts/Game/
-    // The validate tool would flag this as an error
     expect(existsSync(join(TEST_DIR, "BadScript.c"))).toBe(true);
   });
 
@@ -104,7 +98,7 @@ describe("mod_validate test structures", () => {
 
   it("reports a config with an extra '}' with its line", () => {
     setup({ "Configs/Bad.conf": "SCR_Root {\n a 1\n}\n}" });
-    expect(checkConfigs(TEST_DIR).map((i) => i.message)).toEqual([expect.stringMatching(/Configs\/Bad\.conf: Invalid config format .*line 4: '}' without a matching/)]);
+    expect(checkConfigs(TEST_DIR).map((i) => i.message)).toEqual([expect.stringMatching(/Configs\/Bad\.conf: Invalid config format: .*line 4: '}' without a matching/)]);
   });
 
   it("checks an object member by its class, not its key", () => {
@@ -125,7 +119,7 @@ describe("mod_validate test structures", () => {
 
   it("reports a prefab with two top-level objects", () => {
     setup({ "Prefabs/Two.et": "A {\n}\nB {\n}" });
-    expect(checkPrefabs(TEST_DIR).map((i) => i.message)).toEqual([expect.stringMatching(/Prefabs\/Two\.et: Invalid prefab format .*2 top-level objects/)]);
+    expect(checkPrefabs(TEST_DIR).map((i) => i.message)).toEqual([expect.stringMatching(/Prefabs\/Two\.et: Invalid prefab format: .*2 top-level objects/)]);
   });
 
   it("detects missing .gproj", () => {
@@ -133,7 +127,6 @@ describe("mod_validate test structures", () => {
       "Scripts/Game/Test.c": `class Test { }`,
     });
 
-    // No .gproj file at all
     const gprojFiles = ["TestMod.gproj", "test.gproj"].filter((f) =>
       existsSync(join(TEST_DIR, f))
     );

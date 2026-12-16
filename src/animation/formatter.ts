@@ -35,7 +35,6 @@ function renderNode(
   }
   visited.add(node.name);
 
-  // Build node line with inline properties
   let line = `${indent}${st} "${node.name}"`;
   if (node.type === "AnimSrcNodeSource" && node.properties.source) {
     line += ` -> "${node.properties.source}"`;
@@ -47,7 +46,6 @@ function renderNode(
 
   const childIndent = indent + "  ";
 
-  // StateMachine details
   if (node.type === "AnimSrcNodeStateMachine") {
     const states = (node.properties.states ?? []) as Array<Record<string, unknown>>;
     const transitions = (node.properties.transitions ?? []) as Array<Record<string, unknown>>;
@@ -77,7 +75,6 @@ function renderNode(
     }
   }
 
-  // Queue items
   if (node.type === "AnimSrcNodeQueue") {
     const items = (node.properties.queueItems ?? []) as Array<Record<string, unknown>>;
     for (const item of items) {
@@ -87,7 +84,6 @@ function renderNode(
     }
   }
 
-  // ProcTransform bones
   if (node.type === "AnimSrcNodeProcTransform") {
     const boneItems = (node.properties.boneItems ?? []) as Array<Record<string, unknown>>;
     for (const bi of boneItems) {
@@ -95,7 +91,6 @@ function renderNode(
     }
   }
 
-  // Render children (excluding those already rendered inline by StateMachine)
   const smChildNames = new Set<string>();
   if (node.type === "AnimSrcNodeStateMachine") {
     const states = (node.properties.states ?? []) as Array<Record<string, unknown>>;
@@ -133,7 +128,6 @@ export function formatAgfTree(agf: ParsedAgf): string {
       nodeMap.set(node.name, node);
     }
 
-    // Find root nodes (not referenced as children by any other node)
     const allChildRefs = new Set<string>();
     for (const node of sheet.nodes) {
       for (const child of node.children) {
@@ -147,7 +141,6 @@ export function formatAgfTree(agf: ParsedAgf): string {
       renderNode(root, nodeMap, visited, "  ", lines);
     }
 
-    // Render any nodes not yet visited (orphans or only reachable through cycles)
     for (const node of sheet.nodes) {
       if (!visited.has(node.name)) {
         renderNode(node, nodeMap, visited, "  ", lines);

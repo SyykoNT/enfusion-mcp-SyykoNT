@@ -5,16 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WorkbenchClient } from "../../src/workbench/client.js";
+import { ownWorkbench } from "../helpers/own-workbench.js";
 import { registerWbEditorTools } from "../../src/tools/wb-editor.js";
+import { formatConnectionStatus } from "../../src/workbench/status.js";
 import type { Config } from "../../src/config.js";
 import { decodeInt32LE, decodePascalString, encodePascalString } from "../../src/workbench/protocol.js";
+
+vi.mock("../../src/utils/process.js", async (orig) => ({ ...(await orig<typeof import("../../src/utils/process.js")>()), findPids: () => [] }));
 
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (args: Record<string, unknown>) => Promise<Result>;
 
-/** Fake Workbench NET API (copy of the one in wb-gate.test.ts): answers with handler(apiFunc, params); undefined means never answer. */
 function mockWorkbench(handler: (apiFunc: string, params: Record<string, unknown>) => unknown) {
-  // allowHalfOpen: an unanswered request keeps its socket open, as a Workbench stuck behind a dialog does.
   const open = new Set<Socket>();
   const server = createServer({ allowHalfOpen: true }, (socket: Socket) => {
     open.add(socket);
@@ -49,28 +51,26 @@ afterEach(async () => {
   mock = undefined;
 });
 
-/** A temp world folder, a mock answering GetState (edit), worldInfo and save, and the wb_save and wb_play handlers. */
-function setup(info: Record<string, unknown>, onSave: (folder: string) => unknown) {
+function setup(info: Record<string, unknown>, onSave: (folder: string, params: Record<string, unknown>) => unknown, config = {} as Config) {
   const folder = mkdtempSync(join(tmpdir(), "emcp-save-"));
   mkdirSync(join(folder, "W_Layers"));
   for (const f of ["W.ent", "W.ent.meta", "W_Layers/default.layer", "Other.ent"]) writeFileSync(join(folder, f), "x");
   const actions: string[] = [];
   mock = mockWorkbench((f, p) => {
-    if (f === "EMCP_WB_GetState") return { status: "ok", mode: "edit" };
+    if (f === "EMCP_WB_GetState") return { status: "ok", mode: actions.includes("play") ? "game" : "edit" };
     actions.push(String(p.action));
-    if (p.action === "worldInfo") return { status: "ok", worldPath: "$Test:Worlds/W.ent", absPath: join(folder, "W.ent"), ...info };
-    return onSave(folder);
+    if (p.action === "worldInfo") return { status: "ok", worldPath: "$Test:Worlds/W.ent", absPath: join(folder, "W.ent"), entityCount: 3, ...info };
+    return onSave(folder, p);
   });
   const client = new WorkbenchClient("127.0.0.1", mock.port);
-  // Stubbed so that no test runs netstat or reads windows (wb_play reads netstat only when a layer of ours is marked).
   client.worldProbe = { netstat: async () => "Active Connections\r\n", titles: async () => ({ unavailable: "not reached" }) };
-  client.crashProbe = { reporters: async () => [], logs: () => undefined }; // the timeout test would otherwise start PowerShell
+  ownWorkbench(client);
   const tools: Record<string, Handler> = {};
   const descriptions: Record<string, string> = {};
   registerWbEditorTools(
     { registerTool: (n: string, d: { description: string }, h: Handler) => ((tools[n] = h), (descriptions[n] = d.description)) } as unknown as McpServer,
     client,
-    {} as Config
+    config
   );
   return { folder, actions, client, descriptions, save: (args: Record<string, unknown> = {}) => tools.wb_save(args), play: () => tools.wb_play({}) };
 }
@@ -108,6 +108,38 @@ describe("wb_save", () => {
     expect(t.actions).toEqual(["worldInfo"]);
   });
 
+  it("refuses a world in a protected addon without a save call", async () => {
+    const t = setup({}, () => ({ status: "ok", saved: true }), { protectedAddons: ["ABCDEF0123456789"] } as Config);
+    writeFileSync(join(t.folder, "addon.gproj"), 'GameProject {\n GUID "ABCDEF0123456789"\n}\n');
+    const r = await t.save();
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("ENFUSION_PROTECTED_ADDONS");
+    expect(r.content[0].text).toContain("Nothing was saved");
+    expect(t.actions).toEqual(["worldInfo"]);
+  });
+
+  it("passes the checked world to the handler, which refuses another world", async () => {
+    let sent: Record<string, unknown> = {};
+    const t = setup({}, (_f, p) => {
+      sent = p;
+      return { status: "error", message: "The open world is $Test:Worlds/Other.ent, not $Test:Worlds/W.ent. Nothing was saved." };
+    });
+    const r = await t.save();
+    expect(sent).toMatchObject({ action: "save", expectedWorld: "$Test:Worlds/W.ent" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("not $Test:Worlds/W.ent. Nothing was saved.");
+    expect(r.content[0].text).not.toContain("World saved");
+  });
+
+  it("refuses without a save call when worldInfo reports no entity count, since an older save handler ignores the world check", async () => {
+    const t = setup({ entityCount: undefined }, () => ({ status: "ok", saved: true }));
+    const r = await t.save();
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("do not report the entity count");
+    expect(r.content[0].text).toContain("Nothing was saved");
+    expect(t.actions).toEqual(["worldInfo"]);
+  });
+
   it.each(["wb_save", "wb_play"])("an old handler (no worldInfo) is refused by %s and never asked to act", async (tool) => {
     const t = setup({}, () => ({ status: "ok", saved: true }));
     mock!.close();
@@ -125,11 +157,11 @@ describe("wb_save", () => {
     expect(t.actions).toEqual(["worldInfo"]);
   });
 
-  it("lists the files the save wrote", async () => {
+  it.each([1, true])("lists the files the save wrote with saved=%j", async (saved) => {
     const t = setup({}, (folder) => {
       later(folder, "W.ent");
       later(folder, "W_Layers/default.layer");
-      return { status: "ok", saved: true };
+      return { status: "ok", saved };
     });
     const r = await t.save();
     expect(r.isError).toBeUndefined();
@@ -138,26 +170,55 @@ describe("wb_save", () => {
     expect(t.actions).toEqual(["worldInfo", "save"]);
   });
 
-  it("files written but Save() false still leads with World saved, and Save() is a secondary line", async () => {
+  it.each([0, false])("files written with saved=%j still lead with World saved", async (saved) => {
     const t = setup({}, (folder) => {
       later(folder, "W.ent");
-      return { status: "ok", saved: false };
+      return { status: "ok", saved };
     });
     const r = await t.save();
     expect(r.isError).toBeUndefined();
     expect(r.content[0].text.startsWith("**World saved**\n")).toBe(true);
     expect(r.content[0].text).toContain("Written (1) under");
-    expect(r.content[0].text).toContain("\nSave() returned false; on 1.9.0.37 it also returns false when files are written");
+    expect(r.content[0].text).toContain("\nSave() returned false" + formatConnectionStatus(t.client));
   });
 
-  it("false with no change is not an error; true with no change is", async () => {
-    let r = await setup({}, () => ({ status: "ok", saved: false })).save();
+  it.each([[0, 1], [false, true]])("no change is not an error with %j but is with %j", async (off, on) => {
+    let r = await setup({}, () => ({ status: "ok", saved: off })).save();
     expect(r.isError).toBeUndefined();
     expect(r.content[0].text).toContain("Save() returned false and no file changed");
     await mock!.close();
-    r = await setup({}, () => ({ status: "ok", saved: true })).save();
+    r = await setup({}, () => ({ status: "ok", saved: on })).save();
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toContain("Save() returned true but no file under");
+  });
+
+  describe.each([true, false])("with files changed=%j", (changed) => {
+    it.each([undefined, null, "1", 2])("reports saved=%j as unread", async (saved) => {
+      const t = setup({}, (folder) => {
+        if (changed) later(folder, "W.ent");
+        return { status: "ok", saved };
+      });
+      const r = await t.save();
+      expect(r.content[0].text).toContain("Save() result unread");
+      expect(r.content[0].text).not.toContain("Save() returned false");
+      expect(r.content[0].text.includes("**World saved**")).toBe(changed);
+      expect(r.isError).toBe(changed ? undefined : true);
+    });
+  });
+
+  it("says the file list is incomplete when the world folder could not be read completely", async () => {
+    const t = setup({}, (folder) => {
+      const deep = join(folder, "W_Layers", "Buildings", "Town", "Center");
+      mkdirSync(deep, { recursive: true });
+      writeFileSync(join(deep, "Props.layer"), "x");
+      return { status: "ok", saved: true };
+    });
+    mkdirSync(join(t.folder, "W_Layers", "Buildings", "Town", "Center"), { recursive: true });
+    const r = await t.save();
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("incomplete");
+    expect(r.content[0].text).not.toContain("Check terrain files");
+    expect(r.content[0].text).not.toMatch(/no file under .* changed/);
   });
 
   it("a timeout says a dialog probably blocks every call, and lists what changed so far", async () => {
@@ -165,12 +226,11 @@ describe("wb_save", () => {
       later(folder, "W.ent");
       return undefined;
     });
-    // Shorten the tool's 30 s save timeout for the test.
     const call = t.client.call.bind(t.client);
     vi.spyOn(t.client, "call").mockImplementation((f, p, o) => call(f, p, o?.timeout ? { ...o, timeout: 300 } : o));
     const r = await t.save();
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toContain("No answer from Workbench in 30 s. A dialog is probably open and blocks every MCP call until it is answered (B-007). Files changed so far: W.ent.");
+    expect(r.content[0].text).toBe("No answer from Workbench in 30 s. A dialog is probably open and blocks every MCP call until it is answered. Files changed so far: W.ent." + formatConnectionStatus(t.client));
   });
 });
 
@@ -203,7 +263,7 @@ describe("wb_play", () => {
     const r = await t.play();
     expect(r.isError).toBeUndefined();
     expect(r.content[0].text).toContain("**Play Mode Started**");
-    expect(t.actions).toEqual(["worldInfo", "play"]);
+    expect(t.actions).toEqual(["worldInfo", "worldInfo", "play"]);
   });
 
   it("the description states the refusal", () => {

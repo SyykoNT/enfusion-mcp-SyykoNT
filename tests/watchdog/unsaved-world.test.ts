@@ -4,7 +4,7 @@ import { TITLES_SCRIPT, probeTitles, type PsRunner } from "../../src/watchdog/pr
 
 const wins = (...texts: string[]) => texts.map((text) => ({ text }));
 
-describe("unsavedWorld (titles from the B-089 T1 record, Workbench 1.9.0.37)", () => {
+describe("unsavedWorld (Workbench 1.9.0.37 titles)", () => {
   it("the dirty title returns the world", () => {
     expect(unsavedWorld(wins("World Editor - MCPParity/Worlds/MCPParity.ent*"))).toEqual({ state: "unsaved", world: "MCPParity/Worlds/MCPParity.ent" });
   });
@@ -17,8 +17,8 @@ describe("unsavedWorld (titles from the B-089 T1 record, Workbench 1.9.0.37)", (
     "World Editor - Playing in Fullscreen",
     "Loading world",
     "Script Authorization Required",
-    "Script Editor - Scripts/Game/MyScript.c*", // another module's * is not an unsaved world
-    "World Editor - A*B/Worlds/X.ent", // a * in the middle
+    "Script Editor - Scripts/Game/MyScript.c*",
+    "World Editor - A*B/Worlds/X.ent",
     "Arma Reforger Workbench",
   ])("%s is clean", (title) => {
     expect(unsavedWorld(wins(title))).toEqual({ state: "clean" });

@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { mergeSummaries, parseLogTime, parseScriptErrors, scriptErrorParser } from "../../src/workbench/script-errors.js";
 
-// Block shapes from 1.8 Workbench, client and server logs; vanilla names, test strings.
 const HEADER = ["---------------------------------------------", "Log C:\\TestKit\\logs\\logs_2026-10-24_15-00-36\\console.log started at 2026-10-24 15:00:36 (2026-10-24 19:00:36 UTC)", ""];
 
 const CLASS_BLOCK = (time: string, fn = "RefreshTooltip", prefix = "Scripts") => [
@@ -63,12 +62,20 @@ describe("scriptErrorParser", () => {
     expect(s.groups[0].frames[0].file).toBe("Scripts/Game/Test/TST_LoggingHelper.c");
   });
 
+  it("merges VMEs differing only in the top-frame function instance suffix", () => {
+    const block = (instance: number) => CLASS_BLOCK("15:04:01.964").map((line) =>
+      line.replace("Function RefreshTooltip", `Function RefreshTooltip#${instance}`));
+    const s = parse([...HEADER, ...block(1), ...block(2)]);
+    expect(s.groups).toHaveLength(1);
+    expect(s.groups[0]).toMatchObject({ count: 2, key: expect.stringMatching(/\|RefreshTooltip$/) });
+  });
+
   it("merges Scripts/ and scripts/ spellings and ends a server stack at the next timestamped line", () => {
     const server = CLASS_BLOCK("13:36:10.000", "RefreshTooltip", "scripts").filter((l) => l !== "");
     const s = parse([...server, "13:36:10.050   SCRIPT       : next line", ...CLASS_BLOCK("13:36:11.000")]);
     expect(s.vme).toBe(2);
     expect(s.groups).toHaveLength(1);
-    expect(s.groups[0].frames).toHaveLength(2); // the timestamped line is not a frame
+    expect(s.groups[0].frames).toHaveLength(2);
   });
 
   it("masks runtime errors with up to 3 examples and never counts compile errors", () => {
@@ -101,7 +108,7 @@ describe("scriptErrorParser", () => {
     expect(new Date(s.groups.find((g) => g.message === "out of order")!.first)).toEqual(new Date(2026, 9, 24, 23, 59, 59, 999));
     const after = parse(lines, { since: "00:00" });
     expect(after.vme).toBe(0);
-    expect(after.errors).toBe(2); // 00:00 is the day after the 23:50 start, so both 23:59 lines are before it
+    expect(after.errors).toBe(2);
   });
 
   it("keeps times on the start day when lines or since are more than 12 h after the start", () => {
@@ -110,7 +117,7 @@ describe("scriptErrorParser", () => {
     const s = parse(lines);
     expect(new Date(s.groups.find((g) => g.message === "late")!.first)).toEqual(new Date(2026, 9, 24, 21, 30));
     expect(parse(lines, { since: "21:00" }).groups.map((g) => g.message)).toEqual(["late"]);
-    expect(parse(lines, { since: "06:00" }).errors).toBe(0); // over 1 h before the start, so 06:00 the next day
+    expect(parse(lines, { since: "06:00" }).errors).toBe(0);
   });
 
   it("keeps a 1 h backward jump (DST fall-back) on the same day", () => {

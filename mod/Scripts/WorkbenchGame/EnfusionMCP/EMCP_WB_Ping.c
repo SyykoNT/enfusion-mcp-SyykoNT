@@ -1,15 +1,7 @@
-/**
- * EMCP_WB_Ping.c - Health check handler for EnfusionMCP Workbench bridge
- *
- * Returns status and current editor mode (edit vs game).
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Ping"
- */
-
 class EMCP_WB_PingRequest : JsonApiStruct
 {
 	void EMCP_WB_PingRequest()
 	{
-		// No request parameters needed for ping
 	}
 }
 
@@ -50,7 +42,6 @@ class EMCP_WB_Ping : NetApiHandler
 		WorldEditorAPI api = worldEditor.GetApi();
 		if (api && api.IsGameMode())
 		{
-			// WorldEditorAPI stays valid during Play in 1.8 (fixed the same way in GetState).
 			resp.status = "ok";
 			resp.mode = "game";
 			resp.message = "EnfusionMCP Workbench bridge active (game mode)";
@@ -63,7 +54,6 @@ class EMCP_WB_Ping : NetApiHandler
 		}
 		else if (!GetGame() || !GetGame().GetWorld())
 		{
-			// No WorldEditorAPI and no running game world: nothing is open yet
 			resp.status = "ok";
 			resp.mode = "no_world";
 			resp.message = "EnfusionMCP Workbench bridge active (no world open)";

@@ -7,6 +7,7 @@ export interface PatternScript {
   scriptType: string;
   parentClass: string;
   methods: string[];
+  newMethods?: string[];
   description: string;
 }
 
@@ -76,7 +77,6 @@ export class PatternLibrary {
     return [...this.patterns.values()];
   }
 
-  /** Get a summary of all patterns for tool descriptions */
   getSummary(): string {
     if (this.patterns.size === 0) return "No patterns loaded.";
     const lines: string[] = [];

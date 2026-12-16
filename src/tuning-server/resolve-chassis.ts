@@ -21,7 +21,6 @@ import {
 const seq = (prefix: string, from: number, to: number): string[] =>
   Array.from({ length: to - from + 1 }, (_, i) => `${prefix}${from + i}`);
 
-/** Key sets per TyreModel class and group (T1 record, section 2). An unknown class has no groups. */
 export const TYRE_MODEL_GROUPS: Record<string, Record<string, readonly string[]>> = {
   Pacejka2002: {
     top: ["NominalLoad", "NominalRadius"],
@@ -29,7 +28,6 @@ export const TYRE_MODEL_GROUPS: Record<string, Record<string, readonly string[]>
     Lateral: "PCY1 PDY1 PDY2 PDY3 PEY1 PEY2 PEY3 PEY4 PKY1 PKY2 PKY3 PHY1 PHY2 PHY3 PVY1 PVY2 PVY3 PVY4".split(" "),
     CombinedLongitudinal: "RBX1 RBX2 RCX1 REX1 REX2 RHX1".split(" "),
     CombinedLateral: "RBY1 RBY2 RBY3 RCY1 REY1 REY2 RHY1 RVY1 RVY2 RVY3 RVY4 RVY5 RVY6".split(" "),
-    // No QDZ5 in 1.9 data.
     Aligning: [
       ...seq("QBZ", 1, 10), "QCZ1", ...seq("QDZ", 1, 4), ...seq("QDZ", 6, 11),
       ...seq("QEZ", 1, 5), ...seq("QHZ", 1, 4), ...seq("QSSZ", 1, 4),
@@ -38,7 +36,6 @@ export const TYRE_MODEL_GROUPS: Record<string, Record<string, readonly string[]>
   Pacejka94: {
     Longitudinal: seq("b", 0, 10),
     Lateral: seq("a", 0, 14),
-    // No c15 in 1.9 data.
     Aligning: [...seq("c", 0, 14), "c16", "c17"],
   },
 };
@@ -58,11 +55,9 @@ const TORQUE_SHARE_NOTE = "present in 1.9 data, unverified whether read";
 
 export interface ChassisResolveOptions extends ReadSources {
   modText: string;
-  /** Addon-relative path, used to find the same-path vanilla prefab. */
   relPath: string;
 }
 
-/** A block's group of fields, with the ID the block carries in the nearest file that has it. */
 export interface BlockGroup {
   id: string | null;
   fields: ResolvedGroup;
@@ -71,13 +66,11 @@ export interface BlockGroup {
 export interface ResolvedTyreModel {
   class: string;
   id: string | null;
-  /** Path of the nearest conf reference found on a TyreModel block. */
   conf: string | null;
   groups: Record<string, ResolvedGroup>;
 }
 
 export interface ResolvedAxle {
-  /** The axle's header ID, which is what identifies it; `index` is for display only. */
   id: string;
   index: number;
   torqueShare: ResolvedField & { note: string };
@@ -90,7 +83,6 @@ export interface ResolvedAxle {
 
 export interface ResolvedDifferential {
   name: string;
-  /** "centre", or the ID of the axle that holds it. */
   location: string;
   type: ResolvedField;
   parent: ResolvedField;
@@ -112,27 +104,18 @@ interface Named {
   range: BlockRange;
 }
 
-/** Names in first-seen order, walking the sources farthest first so the base defines the order. */
 function orderedUnion(perSource: string[][]): string[] {
   const out: string[] = [];
   for (const names of [...perSource].reverse()) for (const n of names) if (!out.includes(n)) out.push(n);
   return out;
 }
 
-/**
- * Tyre model, axles, differentials, gearbox and aerodynamics for a vehicle.
- *
- * Matching (decision D-063): axles by header ID; Suspension, Wheel, Steering, Tyre and
- * Swaybar by property name inside the matched axle (a child often gives them a different
- * block ID); TyreModel by property name plus its header class; differentials by name.
- */
 export function resolveChassis(args: ChassisResolveOptions): ResolvedChassis {
   const reader = makeReader(args);
   const sources = collectSources(reader, args.modText, args.relPath);
   const sim = (s: PrefabSource, ...path: string[]) => findBlockByPath(s.text, [...s.simPath, ...path]);
   const group = (locate: (s: PrefabSource, i: number) => BlockRange | null, keys: readonly string[], subBlock?: string) =>
     resolveGroup(reader, sources, locate, keys, subBlock);
-  /** The block's ID in the nearest source that has it. */
   const idOf = (locate: (s: PrefabSource, i: number) => BlockRange | null): string | null => {
     for (let i = 0; i < sources.length; i++) {
       const r = locate(sources[i], i);
@@ -141,7 +124,6 @@ export function resolveChassis(args: ChassisResolveOptions): ResolvedChassis {
     return null;
   };
 
-  // --- TyreModel: one object beside Axles. Only sources whose class equals the nearest one are read.
   const tyreAt = (s: PrefabSource) => sim(s, "TyreModel");
   const firstTyre = sources.findIndex((s) => tyreAt(s));
   let tyreModel: ResolvedTyreModel | null = null;
@@ -165,7 +147,6 @@ export function resolveChassis(args: ChassisResolveOptions): ResolvedChassis {
     };
   }
 
-  // --- Axles, matched by header ID.
   const axlesIn: { id: string; range: BlockRange }[][] = sources.map((s) => {
     const parent = sim(s, "Axles");
     if (!parent) return [];
@@ -199,7 +180,6 @@ export function resolveChassis(args: ChassisResolveOptions): ResolvedChassis {
     };
   });
 
-  // --- Differentials, matched by name: the centre ones under Differentials, then each axle's own.
   const diffsIn = (list: (s: PrefabSource, i: number) => BlockRange | null): Named[][] =>
     sources.map((s, i) => {
       const parent = list(s, i);

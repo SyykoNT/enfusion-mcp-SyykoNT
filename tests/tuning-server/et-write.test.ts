@@ -6,10 +6,6 @@ import { resolveEngineFields } from "../../src/tuning-server/resolve-engine.js";
 const FRONT = "4D8B26DF957A8E1C";
 const REAR = "4D8B26DF8CF2F3D8";
 
-// A hand-written 1.9 vehicle override (made-up numbers): an Engine, a gearbox with a
-// `+{` append array, a centre differential, a front axle holding every part and a
-// per-axle differential, a rear axle with only a Tyre, and a Pacejka2002 TyreModel
-// with one sub-group.
 const VEHICLE = `Vehicle : "{11110000AAAA000A}Prefabs/Vehicles/Wheeled/Fix/Fix_base.et" {
  ID "11110000AAAA0010"
  components {
@@ -89,7 +85,6 @@ const P94 = `Vehicle : "{11110000AAAA0001}Prefabs/Vehicles/Core/Wheeled_Base.et"
 }
 `;
 
-/** Apply exact one-off replacements, each of which must match exactly once. */
 function edit(text: string, pairs: [string, string][]): string {
   for (const [from, to] of pairs) {
     expect(text.split(from).length, `exactly one ${JSON.stringify(from)}`).toBe(2);
@@ -103,7 +98,6 @@ function written(plan: WritePlan): string {
   return plan.text;
 }
 
-// One change in every writable block, mixing replaced keys and inserted keys.
 const ALL_CHANGES = {
   engine: { MaxPower: 120, RpmIdle: 800 },
   tyreModel: { top: { NominalLoad: 5000, NominalRadius: 0.4 }, Longitudinal: { PCX1: 1.65 } },

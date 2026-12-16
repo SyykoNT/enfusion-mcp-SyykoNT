@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_Clipboard.c - Clipboard operations handler
- *
- * Actions: copy, cut, paste, pasteAtCursor, duplicate, hasCopied
- * All operate on the current editor selection.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Clipboard"
- */
-
 class EMCP_WB_ClipboardRequest : JsonApiStruct
 {
 	string action;

@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { actionArg } from "../utils/action-arg.js";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve, join } from "node:path";
 import type { Config } from "../config.js";
 import { generateLayoutTree } from "../templates/layout.js";
@@ -14,19 +15,14 @@ import {
   type MenuHint,
   type MenuBaseClass,
 } from "../templates/menu.js";
-import { validateFilename, validateEnforceIdentifier } from "../utils/safe-path.js";
+import { isContained, validateFilename, validateEnforceIdentifier } from "../utils/safe-path.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
+import { writeNewFiles } from "../utils/write-new-files.js";
 
 const SCRIPT_SUBDIR = "scripts/Game/UI";
 const LAYOUT_SUBDIR = "UI/layouts/Menus";
 const CONF_RELPATH = "Configs/System/chimeraMenus.conf";
 
-/**
- * The layout's real resource GUID lives in its generated .meta file, which only
- * Workbench can mint — so the preset block ships a placeholder the user must replace.
- * Making this loud is the point: a wrong ref here is one of the ways a menu silently
- * never opens.
- */
 const GUID_PLACEHOLDER = "REPLACE_WITH_LAYOUT_GUID";
 
 export function registerMenuCreate(server: McpServer, config: Config): void {
@@ -34,14 +30,12 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
     "menu_create",
     {
       description:
-        "Scaffold a complete custom Arma Reforger menu: the Enforce class (.c) with the modded ChimeraMenuPreset enum entry and every input-context/debounce guard pre-wired, a root .layout with a footer hint bar whose buttons carry SCR_InputButtonComponent, and the MenuPreset block for chimeraMenus.conf. " +
+        "Default action: list. Scaffold a complete custom Arma Reforger menu: the Enforce class (.c) with the modded ChimeraMenuPreset enum entry and every input-context/debounce guard pre-wired, a root .layout with a footer hint bar whose buttons carry SCR_InputButtonComponent, and the MenuPreset block for chimeraMenus.conf. " +
         "Encodes the non-obvious requirements that otherwise fail silently: input contexts must be re-activated every frame or only mouse clicks work; MenuUp/MenuDown are not in MenuContext; action listeners do not fire in this menu family so actions are polled; one physical press arrives twice (hint invoker + poll) and needs a time-based debounce; hint actions must be tap not hold. " +
         "Use action='list' to see base classes and defaults. Prefer this over script_create + layout_create when building a menu.",
       inputSchema: {
-        action: z
-          .enum(["list", "create"])
-          .optional()
-          .describe("'list' shows base classes and hint defaults; 'create' (default) writes the files."),
+        action: actionArg(["list", "create"], "list")
+          .describe("'list' (default) shows base classes and hint defaults; 'create' writes the files."),
         className: z
           .string()
           .optional()
@@ -62,7 +56,7 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
           .enum(["ChimeraMenuBase", "MenuRootBase"])
           .optional()
           .describe(
-            "Menu base class (default 'ChimeraMenuBase'). 'MenuRootBase' adds menu-root events, dynamic footer and chat handling. SCR_SuperMenuBase is deliberately not offered — without an SCR_SuperMenuComponent in the layout root it errors on every open while doing nothing."
+            "Menu base class (default 'ChimeraMenuBase'). 'MenuRootBase' adds menu-root events, dynamic footer and chat handling. SCR_SuperMenuBase is deliberately not offered: without an SCR_SuperMenuComponent in the layout root it errors on every open while doing nothing."
           ),
         actionContext: z
           .string()
@@ -73,7 +67,7 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
             z.object({
               widget: z.string().describe("Widget name, e.g. 'HintBack'."),
               label: z.string().describe("Visible label, e.g. 'Back'."),
-              action: z.string().describe("Input action — MUST be a tap action (MenuBack, MenuSelect, MenuRefresh, MenuFavourite). A hold action crashes the hint's hold animation."),
+              action: z.string().describe("Input action: MUST be a tap action (MenuBack, MenuSelect, MenuRefresh, MenuFavourite). A hold action crashes the hint's hold animation."),
               handler: z.string().describe("Generated handler method name, e.g. 'OnBack'."),
             })
           )
@@ -91,7 +85,7 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
     },
     async ({ action, className, presetName, layoutName, title, baseClass, actionContext, hints, projectPath, modName }) => {
       try {
-        if ((action ?? "create") === "list") {
+        if (action === "list") {
           return {
             content: [{
               type: "text",
@@ -99,8 +93,8 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
                 `Menu base classes:`,
                 ...MENU_BASE_CLASSES.map((b) =>
                   b === "ChimeraMenuBase"
-                    ? `- ChimeraMenuBase — plain custom menu (default).`
-                    : `- MenuRootBase — adds menu-root events, dynamic footer, chat handling; all null-guarded.`
+                    ? `- ChimeraMenuBase: plain custom menu (default).`
+                    : `- MenuRootBase: adds menu-root events, dynamic footer, chat handling; all null-guarded.`
                 ),
                 ``,
                 `Not offered: SCR_SuperMenuBase. Its only job is forwarding lifecycle to an`,
@@ -136,13 +130,9 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
         const base: MenuBaseClass = baseClass ?? "ChimeraMenuBase";
         const hintList: MenuHint[] = hints && hints.length > 0 ? hints : DEFAULT_HINTS;
 
-        // Every hint field below is interpolated into generated Enforce source, so each one
-        // is validated before it can reach a file in the user's project.
         const seenWidgets = new Set<string>();
         const seenActions = new Set<string>();
         for (const h of hintList) {
-          // Duplicate widget names would make the script's second lookup resolve to the
-          // first button, silently binding two handlers to one control.
           if (seenWidgets.has(h.widget)) {
             return {
               content: [{ type: "text", text: `Error: duplicate hint widget name '${h.widget}'. Each hint needs a unique widget name.` }],
@@ -151,13 +141,11 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
           }
           seenWidgets.add(h.widget);
 
-          // Two hints on one action means the first handler always wins and the second is
-          // permanently dead — silently, since both still wire up and both still compile.
           if (seenActions.has(h.action)) {
             return {
               content: [{
                 type: "text",
-                text: `Error: two hints share the action '${h.action}'. Only the first would ever fire — give each hint a distinct action.`,
+                text: `Error: two hints share the action '${h.action}'. Only the first would ever fire: give each hint a distinct action.`,
               }],
               isError: true,
             };
@@ -228,46 +216,21 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
           };
         }
 
-        const basePath = target.dir;
-        const scriptDir = resolve(basePath, SCRIPT_SUBDIR);
-        const layoutDir = resolve(basePath, LAYOUT_SUBDIR);
-        const scriptPath = join(scriptDir, `${className}.c`);
-        const layoutPath = join(layoutDir, `${layout}.layout`);
-
-        const existing: string[] = [];
-        if (existsSync(scriptPath)) existing.push(`${SCRIPT_SUBDIR}/${className}.c`);
-        if (existsSync(layoutPath)) existing.push(`${LAYOUT_SUBDIR}/${layout}.layout`);
-        if (existing.length > 0) {
+        try {
+          await writeNewFiles(config, target.dir, [
+            { path: resolve(target.dir, SCRIPT_SUBDIR, `${className}.c`), content: scriptContent },
+            { path: resolve(target.dir, LAYOUT_SUBDIR, `${layout}.layout`), content: layoutContent },
+          ]);
+        } catch (e) {
+          if (!(e instanceof Error) || !e.message.startsWith("File already exists: ")) throw e;
           return {
             content: [{
               type: "text",
-              text:
-                `File(s) already exist — nothing written:\n${existing.map((e) => `  ${e}`).join("\n")}\n\n` +
-                `Generated content:\n\n**${className}.c**\n\`\`\`c\n${scriptContent}\n\`\`\`\n\n` +
+              text: `${e.message}\n\nGenerated content (not written):\n\n**${className}.c**\n\`\`\`c\n${scriptContent}\n\`\`\`\n\n` +
                 `**${layout}.layout**\n\`\`\`\n${layoutContent}\n\`\`\``,
             }],
+            isError: true,
           };
-        }
-
-        mkdirSync(scriptDir, { recursive: true });
-        mkdirSync(layoutDir, { recursive: true });
-
-        const written: string[] = [];
-        try {
-          writeFileSync(scriptPath, scriptContent, "utf-8");
-          written.push(scriptPath);
-          writeFileSync(layoutPath, layoutContent, "utf-8");
-          written.push(layoutPath);
-        } catch (writeErr) {
-          // Roll back so a half-written menu never ships.
-          for (const p of written) {
-            try {
-              if (existsSync(p)) writeFileSync(p, "", "utf-8");
-            } catch {
-              /* best effort */
-            }
-          }
-          throw writeErr;
         }
 
         return {
@@ -282,7 +245,7 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
               scriptContent,
               "```",
               ``,
-              ...presetInstructions(presetBlock, basePath),
+              ...presetInstructions(presetBlock, target.dir, config.profile !== undefined),
               ``,
               `Follow-up:`,
               `[ ] Open the layout in Workbench once so its .meta is generated, then copy its resource`,
@@ -301,12 +264,7 @@ export function registerMenuCreate(server: McpServer, config: Config): void {
   );
 }
 
-/**
- * chimeraMenus.conf is a FULL override of the vanilla file — hundreds of presets.
- * Writing a stub containing only the new entry would delete every vanilla menu, so the
- * tool never creates or edits it; it tells the user exactly where to paste instead.
- */
-function presetInstructions(presetBlock: string, basePath: string | undefined): string[] {
+function presetInstructions(presetBlock: string, basePath: string | undefined, profiled = false): string[] {
   const confPath = basePath ? join(basePath, CONF_RELPATH) : null;
   const hasOverride = confPath ? existsSync(confPath) : false;
 
@@ -315,9 +273,10 @@ function presetInstructions(presetBlock: string, basePath: string | undefined): 
   if (hasOverride) {
     let presetCount = 0;
     try {
-      presetCount = (readFileSync(confPath!, "utf-8").match(/^\s*MenuPreset\s/gm) ?? []).length;
+      const path = profiled ? realpathSync.native(confPath!) : confPath!;
+      if (!profiled || isContained(realpathSync.native(basePath!), path))
+        presetCount = (readFileSync(path, "utf-8").match(/^\s*MenuPreset\s/gm) ?? []).length;
     } catch {
-      /* count is cosmetic */
     }
     lines.push(
       `You already override ${CONF_RELPATH}${presetCount > 0 ? ` (${presetCount} presets)` : ""}.`,
@@ -329,7 +288,7 @@ function presetInstructions(presetBlock: string, basePath: string | undefined): 
     lines.push(
       `You do NOT yet override ${CONF_RELPATH}.`,
       `Copy the VANILLA file from the extracted game data to that path first, then paste the block`,
-      `above into its \`MenuPresets { ... }\` block. Do not create a file containing only this entry —`,
+      `above into its \`MenuPresets { ... }\` block. Do not create a file containing only this entry:`,
       `the override replaces the vanilla file wholesale, so a stub would remove every other menu.`
     );
   }

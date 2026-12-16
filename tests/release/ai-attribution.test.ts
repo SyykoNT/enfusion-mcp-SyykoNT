@@ -7,7 +7,7 @@ describe("the AI attribution list", () => {
     for (const l of AI_LINES) {
       expect(() => new RegExp(l.pattern, "i"), l.id).not.toThrow();
       expect(l.pattern, l.id).not.toMatch(/['%]|\{|\(\?/);
-      expect(l.pattern.replace(/\\[.[\]()+?*\\|]/g, ""), l.id).not.toMatch(/\\/); // no \s \d \w \b \t
+      expect(l.pattern.replace(/\\[.[\]()+?*\\|]/g, ""), l.id).not.toMatch(/\\/);
     }
     expect(SED_PROGRAM).not.toContain("%");
     expect(new Set(AI_LINES.map((l) => l.id)).size).toBe(AI_LINES.length);

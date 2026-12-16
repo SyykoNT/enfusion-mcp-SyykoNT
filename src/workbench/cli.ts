@@ -1,35 +1,18 @@
-/**
- * Headless Workbench runs (no GUI, no NET API): script compilation and addon packing.
- *
- * Verified against Arma Reforger Tools 1.8:
- *  - `-gproj X -wbSilent` compiles every script module incl. the addon's and exits;
- *    exit code -1 + `Can't compile "Game" script module!` on failure, 0 on success.
- *  - `-gproj X -wbModule=ResourceManager -packAddon -packAddonDir D` writes
- *    <D>/{data.pak, <Name>.gproj, resourceDatabase.rdb}, the layout the game and
- *    the dedicated server load through -addonsDir, and logs "Packaging project successful".
- *  - `-buildData` (what the old `mod build` used) leaves the GUI open and never exits.
- * Results are read from the newest folder in <Workbench profile>/logs.
- */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import type { Config } from "../config.js";
-import { findWorkbenchExe, myGamesDir } from "../utils/game-paths.js";
-import { newestDir } from "../utils/process.js";
-import { forbiddenRoot, isContained, realPathOf } from "../utils/safe-path.js";
+import { findWorkbenchExe, myGamesDir, protectedAddonOf } from "../utils/game-paths.js";
+import { newestDir, processInfo } from "../utils/process.js";
+import { STOCK_WORKBENCH_EXE } from "../utils/workbench-image.js";
+import { forbiddenReason, forbiddenRoot, isContained, realPathOf } from "../utils/safe-path.js";
 import { parsePakIndex, type PakDirEntry } from "../pak/reader.js";
-import { probeDialogs } from "../watchdog/probe.js";
-import { dialogKind, dialogText, type WinInfo } from "../watchdog/signals.js";
-
-/** A Workbench run (headless or wb_launch) looks for a blocking dialog from this long after the start, then at most this often. */
-export const DIALOG_CHECK_AFTER_MS = 30_000;
-export const DIALOG_CHECK_EVERY_MS = 15_000;
+import { resolveAddonTarget } from "../pak/stack.js";
 
 export interface ScriptIssue {
   file: string;
   line: number;
   message: string;
-  /** true when the file belongs to the addon being compiled */
   inAddon: boolean;
 }
 
@@ -39,18 +22,13 @@ export interface WorkbenchRun {
   seconds: number;
   logDir: string | null;
   console: string;
-  /** The crash-folder line from the sweep before the start (B-044): what was saved, or why nothing could be. */
+  args: string[];
+  newLogs: string[];
   savedCrashes?: string;
-  /** The dialog that stayed open and ended the run, or the Script Authorization dialog that was open when it timed out. */
   dialog?: string;
-  /** The run was ended on the diag leak assert: judge it from console.log, not from the exit code. */
   leakAssertEnded?: boolean;
 }
 
-/**
- * Workbench profile dir (holds logs/, addons/): ENFUSION_WORKBENCH_PROFILE, the parent of the
- * project path, or the default "My Games" profile. First one with logs/ wins.
- */
 export function workbenchProfileDir(config: Config): string {
   const candidates = [
     process.env.ENFUSION_WORKBENCH_PROFILE,
@@ -62,14 +40,23 @@ export function workbenchProfileDir(config: Config): string {
 
 export interface CrashLogsFolder {
   dir?: string;
-  /** the setting was refused: it lies inside this forbidden root */
   refused?: { setting: string; root: string };
 }
 
-/**
- * Where a crashed Workbench's log files are copied: the setting, else "Workbench Crash Logs" beside the profile folder
- * (a new Workbench start deletes older log folders). A folder inside a forbidden root (game, Tools, Workshop cache) is never used; none is left when both are refused.
- */
+export const laneWorkbenchLogs = (config: Config): string => config.laneLogs?.root ?? join(workbenchProfileDir(config), "logs");
+
+export function checkLaneLogRoot(logs: NonNullable<Config["laneLogs"]>): void {
+  const root = resolve(logs.root);
+  const chain = [root];
+  while (dirname(chain[0]) !== chain[0]) chain.unshift(dirname(chain[0]));
+  const refused = () => new Error(`Workbench logsDir is missing, unsafe or replaced: ${logs.root}`);
+  for (const dir of chain) {
+    const s = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (!s?.isDirectory() || (dir === root && `${s.dev}:${s.ino}` !== logs.id)) throw refused();
+  }
+  if (realPathOf(root) !== (process.platform === "win32" ? root.toLowerCase() : root)) throw refused();
+}
+
 export function crashLogsFolder(config: Config): CrashLogsFolder {
   const setting = config.crashLogsDir;
   const root = setting ? forbiddenRoot(config, setting) : null;
@@ -80,75 +67,82 @@ export function crashLogsFolder(config: Config): CrashLogsFolder {
 
 export const crashLogsDir = (config: Config): string | undefined => crashLogsFolder(config).dir;
 
-/** cwd is the game folder, so without these Steam counts Workbench as the game (its steam_appid.txt says 1874880). */
 export const workbenchEnv = (): NodeJS.ProcessEnv => ({ ...process.env, SteamAppId: "1874910", SteamGameId: "1874910" });
 
-/** addonsDirs (one call's folders) replace the configured -addonsDir for that run; an empty list means the configured one. */
-export async function runWorkbench(config: Config, args: string[], timeoutMs: number, addonsDirs?: string[]): Promise<WorkbenchRun> {
-  const exe = findWorkbenchExe(config.workbenchPath);
-  if (!exe) throw new Error(`Workbench not found under ${config.workbenchPath} (need Workbench/ArmaReforgerWorkbenchSteamDiag.exe)`);
+function logFolders(logsDir: string): string[] | null {
+  try {
+    return readdirSync(logsDir).filter((n) => n.startsWith("logs_"));
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+}
+
+export async function runWorkbench(config: Config, args: string[], timeoutMs: number, addonsDirs?: string[], check?: { identify?: import("./client.js").WorkbenchClient["ownExe"]; nonce: string }): Promise<WorkbenchRun> {
+  const identify = check?.identify;
+  const lane = identify?.();
+  if (lane?.why !== undefined) throw new Error(`this lane's Workbench exe could not be told (${lane.why}); nothing was started`);
+  const exe = lane?.exe ?? findWorkbenchExe(config.workbenchPath);
+  if (!exe) throw new Error(`Workbench not found under ${config.workbenchPath} (need Workbench/${STOCK_WORKBENCH_EXE})`);
   const logsDir = join(workbenchProfileDir(config), "logs");
-  // Loaded here, not at the top: wb-watch reads the config at load, and the config loads this module through game-paths.
-  const savedCrashes = (await import("../watchdog/wb-watch.js")).sweepForStart(config);
+  const savedCrashes = lane ? undefined : await (await import("../watchdog/wb-watch.js")).sweepForStart(config, logsDir);
+  const { isAddonError, isScriptErrorWindow, LaunchWatchdogError, missingAddonStep, sharedLaunchLog, watchLaunch } = await import("../watchdog/launch.js");
   const start = Date.now();
-  return new Promise((done) => {
-    // CWD = game dir so ./addons/data and ./addons/core resolve (same as wb_launch)
-    const cwd = existsSync(config.gamePath) ? config.gamePath : dirname(exe);
+  return new Promise((done, fail) => {
+    if (lane && !statSync(config.gamePath, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`the game folder ${config.gamePath} is missing; nothing was started`);
+    const cwd = lane || existsSync(config.gamePath) ? config.gamePath : dirname(exe);
     const dirs = addonsDirs?.length ? addonsDirs.join(",") : config.addonsDir;
-    const fullArgs = dirs ? [...args, "-addonsDir", dirs] : args;
+    const fullArgs = [...args, ...(check ? ["-emcpRun", check.nonce] : []), ...(dirs ? ["-addonsDir", dirs] : [])];
+    const before = logFolders(logsDir);
+    const ownLog = sharedLaunchLog(logsDir, start, fullArgs);
+    if (identify && identify().id !== lane?.id) throw new Error("this lane's Workbench exe changed before the start; nothing was started");
     const proc = spawn(exe, fullArgs, { cwd, windowsHide: true, stdio: "ignore", env: workbenchEnv() });
+    const info = proc.pid === undefined ? undefined : processInfo(proc.pid) ?? processInfo(proc.pid);
+    const watch = info && info.pid === proc.pid ? watchLaunch({ pid: info.pid, created: info.created, exe }, { headless: true, log: ownLog }) : undefined;
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; proc.kill(); }, timeoutMs);
-    // A dialog that stays open across two checks never closes by itself: end our own child and name it.
-    // Script Authorization is never ended here (it only gets named if the run times out); the leak assert ends the run but is not a failure.
-    let dialog: string | undefined;
-    let waitingDialog: string | undefined;
-    let leakEnded = false;
-    let ending = false;
-    let lastOpen = new Set<number>();
-    const describe = (w: WinInfo) => `"${w.text}"${dialogText(w) ? ` (${dialogText(w)})` : ""}`;
-    const watcher = setInterval(async () => {
-      if (ending || !proc.pid || Date.now() - start < DIALOG_CHECK_AFTER_MS) return;
-      const wins = (await probeDialogs([proc.pid])).flatMap((p) => ("dialogs" in p ? p.dialogs : []));
-      if (ending) return;
-      // Script Authorization and "Validating ..." progress windows never end the run; the signals module counts the latter as a dialog but keeps its prefix private.
-      const waits = (w: WinInfo) => dialogKind(w) === "script_authorization" || w.text.startsWith("Validating ");
-      const waiting = wins.find(waits);
-      if (waiting) waitingDialog = describe(waiting);
-      const open = wins.filter((w) => !waits(w));
-      const persisted = open.filter((w) => lastOpen.has(w.hwnd));
-      lastOpen = new Set(open.map((w) => w.hwnd));
-      const stop = persisted.find((w) => dialogKind(w) !== "leak_assert") ?? persisted[0];
-      if (!stop) return;
-      ending = true;
-      if (dialogKind(stop) === "leak_assert") leakEnded = true;
-      else dialog = describe(stop);
-      proc.kill();
-    }, DIALOG_CHECK_EVERY_MS);
-    const finish = (code: number | null) => {
+    const exited = new Promise<number | null>(resolveExit => {
+      proc.once("close", resolveExit);
+      proc.once("error", () => resolveExit(-1));
+    });
+    const finish = (code: number | null, dialog?: string, leakAssertEnded = false) => {
       clearTimeout(timer);
-      clearInterval(watcher);
-      ending = true;
-      const shown = dialog ?? (timedOut ? waitingDialog : undefined);
-      const logDir = newestDir(logsDir, start - 5000);
+      const own = ownLog();
+      const logDir = own ? dirname(own) : newestDir(logsDir, start - 5000);
       const consolePath = logDir ? join(logDir, "console.log") : "";
+      const consoleText = consolePath && existsSync(consolePath) ? readFileSync(consolePath, "utf-8") : "";
+      const missing = own && !dialog ? consoleText.split(/\r?\n/).find(isAddonError) : undefined;
+      const problem = missing ? `${missing}\n${missingAddonStep(missing)}` : own && isScriptErrorWindow(dialog, consoleText) ? undefined : dialog;
       done({
         exitCode: code ?? -1,
         timedOut,
         seconds: Math.round((Date.now() - start) / 1000),
         logDir,
-        console: consolePath && existsSync(consolePath) ? readFileSync(consolePath, "utf-8") : "",
+        console: consoleText,
+        args: fullArgs,
+        newLogs: before ? (logFolders(logsDir) ?? []).filter((n) => !before.includes(n)).map((n) => join(logsDir, n)) : [],
         ...(savedCrashes ? { savedCrashes } : {}),
-        ...(shown ? { dialog: shown } : {}),
-        ...(leakEnded ? { leakAssertEnded: true } : {}),
+        ...(problem ? { dialog: problem } : {}),
+        ...(leakAssertEnded ? { leakAssertEnded } : {}),
       });
     };
-    proc.on("close", finish);
-    proc.on("error", () => finish(-1));
+    void (async () => {
+      try {
+        const code = await (watch?.race(exited) ?? exited);
+        await watch?.finish();
+        finish(code, timedOut ? watch?.openWindow() : undefined);
+      } catch (e) {
+        if (!(e instanceof LaunchWatchdogError)) throw e;
+        timedOut = false;
+        if (e.leakAssert) finish(-1, undefined, true);
+        else finish(-1, e.message);
+      } finally {
+        clearTimeout(timer);
+        watch?.stop();
+      }
+    })().catch(fail);
   });
 }
 
-/** Parse `SCRIPT (E): @"path,line": message` lines (errors or warnings), deduplicated. */
 export function parseScriptIssues(consoleText: string, addonDir: string | null, level: "E" | "W" = "E"): ScriptIssue[] {
   const seen = new Set<string>();
   const out: ScriptIssue[] = [];
@@ -172,15 +166,23 @@ export interface CompileResult {
   run: WorkbenchRun;
   errors: ScriptIssue[];
   warnings: ScriptIssue[];
+  unsure?: string;
 }
 
-export async function compileAddon(config: Config, gprojPath: string, timeoutMs = 10 * 60_000, addonsDirs?: string[]): Promise<CompileResult> {
-  const run = await runWorkbench(config, ["-gproj", gprojPath, "-wbSilent", "-noThrow"], timeoutMs, addonsDirs);
+export const compileRun = (config: Config, gprojPath: string, timeoutMs = 10 * 60_000, addonsDirs?: string[], check?: Parameters<typeof runWorkbench>[4]) =>
+  runWorkbench(config, ["-gproj", gprojPath, "-wbSilent", "-noThrow"], timeoutMs, addonsDirs, check);
+
+export async function compileAddon(config: Config, gprojPath: string, timeoutMs?: number, addonsDirs?: string[]): Promise<CompileResult> {
+  const run = await compileRun(config, gprojPath, timeoutMs, addonsDirs);
   const addonDir = dirname(gprojPath);
   const errors = parseScriptIssues(run.console, addonDir, "E");
   const warnings = parseScriptIssues(run.console, addonDir, "W").filter((w) => w.inAddon);
-  const failed = run.timedOut || !!run.dialog || (run.exitCode !== 0 && !run.leakAssertEnded) || /Can't compile ".+" script module/.test(run.console);
-  return { ok: !failed, run, errors, warnings };
+  const unsure = run.leakAssertEnded && run.newLogs.length > 1
+    ? `the result could not be established: ${run.newLogs.length} new log folders appeared during this run, so its own log is unknown`
+    : undefined;
+  const failed = !!unsure || run.timedOut || !!run.dialog || (run.exitCode !== 0 && !run.leakAssertEnded) || /Can't compile ".+" script module/.test(run.console) ||
+    (!!run.leakAssertEnded && (!run.logDir || !run.newLogs.includes(run.logDir) || !/Compiling Game scripts took:/.test(run.console) || /^\S+\s+SCRIPT\s+\(E\)/m.test(run.console)));
+  return { ok: !failed, run, errors, warnings, ...(unsure ? { unsure } : {}) };
 }
 
 export interface PackResult {
@@ -188,12 +190,11 @@ export interface PackResult {
   run: WorkbenchRun;
   outDir: string;
   files: string[];
-  /** "(E)" lines logged while packaging */
   errors: string[];
 }
 
 export async function packAddon(config: Config, gprojPath: string, outDir: string, timeoutMs = 30 * 60_000, addonsDirs?: string[]): Promise<PackResult> {
-  mkdirSync(outDir, { recursive: true }); // Workbench does not create missing parents
+  mkdirSync(outDir, { recursive: true });
   const run = await runWorkbench(
     config,
     ["-gproj", gprojPath, "-wbModule=ResourceManager", "-packAddon", "-packAddonDir", outDir, "-noThrow"],
@@ -207,20 +208,43 @@ export async function packAddon(config: Config, gprojPath: string, outDir: strin
   return { ok, run, outDir, files, errors };
 }
 
-/** Why a list of -addonsDir folders is unusable (each goes into a process argument), or null. */
 export function addonsDirsError(dirs: string[]): string | null {
-  const bad = dirs.find((d) => !isAbsolute(d) || /[",\r\n]/.test(d) || !existsSync(d));
-  return bad ? `addonsDirs must be existing absolute folders without quotes or commas: ${bad}` : null;
+  const checked = resolveAddonsDirs(dirs);
+  return "error" in checked ? checked.error : null;
 }
 
-/** Read ID / GUID / TITLE from a .gproj. */
+export function resolveAddonsDirs(dirs: string[]): { dirs: string[] } | { error: string } {
+  const checked: string[] = [];
+  for (const d of dirs) {
+    const real = checkedAddonsDir(d);
+    if (real === null) return { error: `addonsDirs must be existing absolute folders (not a drive root; on Windows with a drive letter, such as C:\\Mods) without quotes or commas: ${d}` };
+    checked.push(real);
+  }
+  return { dirs: checked };
+}
+
+function checkedAddonsDir(d: string): string | null {
+  if (d !== d.trim() || /[",\r\n*?<>|]/.test(d)) return null;
+  const windows = process.platform === "win32";
+  if (!(windows ? /^[A-Za-z]:[\\/][^:]*$/.test(d) : isAbsolute(d))) return null;
+  if (windows && win32.resolve(d) === win32.parse(win32.resolve(d)).root) return null;
+  if (windows && d.split(/[\\/]/).some((s) => /[. ]$/.test(s) && s !== "." && s !== "..")) return null;
+  try {
+    const real = realpathSync.native(d);
+    const key = (p: string) => win32.normalize(p).replace(/\\$/, "").toLowerCase();
+    if (windows && key(real) === key(realpathSync.native(`${d.slice(0, 2)}\\`))) return null;
+    return dirname(real) !== real && statSync(real).isDirectory() ? real : null;
+  } catch {
+    return null;
+  }
+}
+
 export function readGproj(gprojPath: string): { id: string; guid: string; title: string } {
   const t = readFileSync(gprojPath, "utf-8");
   const get = (k: string) => t.match(new RegExp(`^\\s*${k}\\s+"?([^"\\r\\n]+?)"?\\s*$`, "m"))?.[1] ?? "";
   return { id: get("ID"), guid: get("GUID"), title: get("TITLE") };
 }
 
-/** The MCP's Workbench handler files inside an addon (relative paths); they must not ship in a pack. */
 export function handlerFiles(addonDir: string): string[] {
   const rel = "Scripts/WorkbenchGame/EnfusionMCP";
   const dir = join(addonDir, rel);
@@ -233,14 +257,11 @@ export function handlerFiles(addonDir: string): string[] {
   return files;
 }
 
-/**
- * Why outDir is not a safe pack folder, or null. The pack folder is what a Workshop update
- * uploads and what -addonsDir loads, so it must not be an install or Workshop cache, the addon
- * itself, inside an addons dir (a second addon with the same GUID), or hold someone else's files.
- */
 export function checkPackOutput(config: Config, addonDir: string, guid: string, outDir: string, cleanOutput = false, addonsDirs: string[] = []): string | null {
   const root = forbiddenRoot(config, outDir);
-  if (root) return `outputPath is inside ${root} (Workshop cache / install). Choose a folder outside it.`;
+  if (root) return `outputPath ${forbiddenReason(outDir, root, " (Workshop cache / install)")}. Choose a folder outside it.`;
+  const prot = protectedAddonOf(config, join(outDir, "data.pak"));
+  if (prot) return `outputPath is inside the protected addon ${prot} (ENFUSION_PROTECTED_ADDONS). Choose a folder outside it.`;
   const out = realPathOf(outDir);
   if (isContained(realPathOf(addonDir), out)) return "outputPath is inside the addon itself; BI: do not pack or publish into the addon folder.";
   const listed = [config.projectPath, ...(config.addonsDir ?? "").split(","), ...addonsDirs].map((d) => d.trim()).filter(Boolean);
@@ -266,7 +287,6 @@ export interface PakSummary {
   handlerEntries: number;
 }
 
-/** What a data.pak holds, from its index only (nothing is decompressed). */
 export function pakSummary(pakPath: string): PakSummary {
   const s: PakSummary = { entries: 0, bytes: 0, byTopFolder: {}, largest: [], handlerEntries: 0 };
   const files: [string, number][] = [];
@@ -278,7 +298,7 @@ export function pakSummary(pakPath: string): PakSummary {
       s.bytes += e.decompressedLen;
       const top = path.includes("/") ? path.slice(0, path.indexOf("/")) : "(root)";
       s.byTopFolder[top] = (s.byTopFolder[top] ?? 0) + 1;
-      if (path.includes("EnfusionMCP")) s.handlerEntries++;
+      if (/(^|\/)WorkbenchGame\/EnfusionMCP\//i.test(path)) s.handlerEntries++;
       files.push([path, e.decompressedLen]);
     }
   };
@@ -287,12 +307,21 @@ export function pakSummary(pakPath: string): PakSummary {
   return s;
 }
 
-/** Find an addon's .gproj by addon folder name (under projectPath) or return the given path. */
+export const ownRun = (config: Config, dirs?: string[]): Config => ({
+  ...config, launchedGproj: undefined, launchedAddonsDirs: undefined, addonsDir: dirs?.length ? dirs.join(",") : config.addonsDir,
+});
+
+export function defaultAddon(config: Config): string | undefined {
+  const opened = config.launchedGproj;
+  return opened && basename(dirname(opened)) === config.defaultMod ? opened : config.defaultMod;
+}
+
 export function resolveGproj(config: Config, addonName?: string, gprojPath?: string): string | null {
-  if (gprojPath) return existsSync(gprojPath) ? resolve(gprojPath) : null;
-  if (!addonName) return null;
-  const dir = join(config.projectPath, addonName);
-  if (!existsSync(dir)) return null;
-  const g = readdirSync(dir).find((f) => f.endsWith(".gproj"));
-  return g ? join(dir, g) : null;
+  const target = gprojPath === undefined ? addonName : resolve(gprojPath);
+  if (!target || gprojPath === "") return null;
+  try {
+    return resolveAddonTarget(config, target).gproj;
+  } catch {
+    return null;
+  }
 }

@@ -5,7 +5,6 @@ import { loadConfig } from "../src/config.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// Parse CLI args
 const args = process.argv.slice(2);
 let source: "local" | "remote" = "local";
 let workbenchPath: string | undefined;

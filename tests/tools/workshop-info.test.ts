@@ -28,7 +28,7 @@ registerWorkshopInfo({ registerTool: (_n: string, _d: unknown, h: Handler) => { 
 const text = async (args: Record<string, unknown>) => (await call(args)).content[0].text;
 
 describe("workshop_info: finding the addon", () => {
-  it("projectPath = the addon folder itself (the F0.5 case)", async () => {
+  it("projectPath = the addon folder itself", async () => {
     expect(await text({ projectPath: join(projects, "Alpha") })).toContain("AAAA000000000001");
   });
 
@@ -41,7 +41,6 @@ describe("workshop_info: finding the addon", () => {
   });
 
   it("refuses traversal and reports not found as an error", async () => {
-    // Off Windows a backslash is an ordinary file name character, so "..\Outside" is not a traversal there.
     for (const modName of process.platform === "win32" ? ["..\\Outside", "../Outside"] : ["../Outside"]) {
       const r = await call({ modName });
       expect(r.isError).toBe(true);
@@ -60,7 +59,6 @@ describe("workshop_info: finding the addon", () => {
 });
 
 describe("workshop_info: dependencies", () => {
-  // Loose dep -> Workshop dep -> base game, plus one GUID found nowhere
   addon(join(root, "game", "addons"), "data", "58D0FB3206B6F859");
   addon(join(root, "workshop"), "WsDep_BBBB000000000001", "BBBB000000000001", ["58D0FB3206B6F859"]);
   addon(projects, "LocalDep", "CCCC000000000001", ["BBBB000000000001"]);
@@ -171,7 +169,6 @@ describe("workshop_info: published state", () => {
     expect(t).toContain('name "Boat Test"; version 1.1.1 (approved); gameVersion 1.8.0.13; size 6254; licence Custom license');
     expect(t).toContain("- tags: VEHICLES; preview 1920x1080");
     expect(t).toContain("- published dependencies (2): Ws Dep BBBB000000000001 2.0.0; Extra 9999000000000001 1.0.0");
-    // local closure minus vanilla: BBBB (workshop), CCCC (local), FFFF (missing)
     expect(t).toContain("- dependencies vs local closure: only published: 9999000000000001; only local: CCCC000000000001, FFFF000000000001");
     expect(t).toContain("- next version: 1.1.2");
   });

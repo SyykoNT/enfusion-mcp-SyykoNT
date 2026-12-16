@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus, ensureMode } from "../workbench/status.js";
 
@@ -10,10 +11,9 @@ export function registerWbClipboard(server: McpServer, client: WorkbenchClient):
     "wb_clipboard",
     {
       description:
-        "Clipboard operations in the World Editor. Copy, cut, paste, paste at cursor, duplicate selected entities, or check if clipboard has content. Paste/cut/duplicate only work in edit mode.",
+        "Default action: hasCopied. Clipboard operations in the World Editor. Copy, cut, paste, paste at cursor, duplicate selected entities, or check if clipboard has content. Paste/cut/duplicate only work in edit mode.",
       inputSchema: {
-        action: z
-          .enum(["copy", "cut", "paste", "pasteAtCursor", "duplicate", "hasCopied"])
+        action: actionArg(["copy", "cut", "paste", "pasteAtCursor", "duplicate", "hasCopied"], "hasCopied")
           .describe(
             "Clipboard action: copy/cut (selected entities to clipboard), paste (at original position), pasteAtCursor (at cursor position), duplicate (copy+paste in place), hasCopied (check clipboard)"
           ),
@@ -40,6 +40,13 @@ export function registerWbClipboard(server: McpServer, client: WorkbenchClient):
                 text: `**Clipboard:** ${hasCopied ? "Has content" : "Empty"}${formatConnectionStatus(client)}`,
               },
             ],
+          };
+        }
+
+        if (result.result === false) {
+          return {
+            content: [{ type: "text" as const, text: `**Nothing done (${action})**\n${result.message ?? "Workbench returned false."}${formatConnectionStatus(client)}` }],
+            isError: true,
           };
         }
 

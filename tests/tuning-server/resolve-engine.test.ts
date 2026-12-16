@@ -29,20 +29,16 @@ describe("resolveEngineFields", () => {
     expect(r.MaxPower).toEqual({ value: 75, source: "own", file: MOD });
     expect(r.MaxTorque).toEqual({ value: 190, source: "inherited", file: `${CFG}Engine_Fix.conf` });
     expect(r.InertiaCoupled.value).toBe(0.3);
-    // Two confs up, and nearer than the template's own default (6000).
     expect(r.RpmRedline).toEqual({ value: 5800, source: "inherited", file: `${CFG}Engine_Base.conf` });
     expect(r.RpmIdle.value).toBe(800);
     expect(r.Inertia.value).toBe(0.4);
     expect(r.Friction.value).toBe(70);
-    // In no prefab or conf: only the component template has it.
     expect(r.RpmMax).toEqual({ value: 7000, source: "template", file: `${P}Core/Components/VehicleWheeledSimulation_Base.ct` });
   });
 
   it("ranks the same-path vanilla prefab right after the override, before its own parents", () => {
-    // Workbench writes the original's own parent line into the override copy, which holds no values.
     const shadow = `${P}Wheeled/Fix/Fix_shadow.et`;
     const r = resolve(leaf("Wheeled/Fix/Fix_base.et"), shadow);
-    // Fix_shadow.et says 90; its parent Fix_base.et would give 60 from Engine_Fix.conf.
     expect(r.MaxPower).toEqual({ value: 90, source: "inherited", file: shadow });
     expect(r.MaxTorque).toEqual({ value: 190, source: "inherited", file: `${CFG}Engine_Fix.conf` });
   });
@@ -55,7 +51,6 @@ describe("resolveEngineFields", () => {
 });
 
 describe("resolveEngineFields, parent chain", () => {
-  // join() gives OS-native separators; normalise back to the map's posix keys.
   const norm = (p: string) => p.split("\\").join("/").replace("/addon/", "");
   const et = (parent: string | null, fields: string) =>
     `Vehicle${parent ? ` : "${parent}"` : ""} {\n${engine(fields)}}\n`;

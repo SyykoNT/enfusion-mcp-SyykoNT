@@ -1,12 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { join, resolve } from "node:path";
 import {
-  parseLogChunk, parseCrashLog, loadedProjects, likelyTrigger, leakAssertButton, lockHeldBy, portOwner, decide, newCarry,
+  parseLogChunk, parseCrashLog, loadedProjects, likelyTrigger, leakAssertButton, portOwner, decide, newCarry,
   isDialog, dialogKind, formatDialogs,
   type Signals, type Ctx, type LogCarry, type WinInfo,
 } from "../../src/watchdog/signals.js";
 
-// Lines copied from logs_2026-10-31_06-12-43 (Workbench PID 19524, started 06:12:43), unless noted.
 const L2215 = "06:13:27.050 DEFAULT      : Pending workshop invites request done (1)";
 const L2216 = "09:32:52.901  SCRIPT       : SCRIPT       : Reloading game scripts";
 const L2380 = "09:32:54.550  PROFILING    : Script validation took: 1568.574200 ms";
@@ -14,12 +13,11 @@ const L2381 = "09:32:55.739  RESOURCES    : ThermalProfile system/thermal/therma
 const L2431 = "12:01:28.636  ENGINE       : Game destroyed.";
 const L2730 = "12:01:38.153 PROFILING    : Reloading game scripts took: 8925251.756100 ms";
 const L2735 = "12:02:41.716 ENGINE    (W): Application hangs (generated dump and waiting) 63 s";
-// logs_2026-10-31_01-20-00 console.log:2322-2323: a headless run that hung 60 s and went on logging.
 const H2322 = "01:21:16.119 ENGINE    (W): Application hangs (generated dump and waiting) 60 s";
 const H2323 = "01:21:16.124  SCRIPT    (W): Scripts/Game/NightVisionThermalComponent.c(1194): warning: No need to use 'Cast' for up-casting";
 const CRASH = [
   "---------------------------------------------",
-  "Log C:\\Users\\donmu\\OneDrive\\Documents\\My Games\\ArmaReforgerWorkbench\\logs\\logs_2026-10-31_06-12-43\\crash.log started at 2026-10-31 09:32:55 (2026-10-31 13:32:55 UTC)",
+  "Log C:\\Users\\Example\\Sync\\Documents\\My Games\\ArmaReforgerWorkbench\\logs\\logs_2026-10-31_06-12-43\\crash.log started at 2026-10-31 09:32:55 (2026-10-31 13:32:55 UTC)",
   "", "", "",
   "------------------------------------",
   "31.10 2026 09:32:55",
@@ -35,7 +33,6 @@ const CRASH = [
 const at = (hms: string) => new Date(`2026-10-31T${hms}`).getTime();
 const START = at("06:12:43.000");
 
-/** Feed lines one tick at a time, as the watcher does, and keep what decide() needs. */
 function replay(chunks: string[]) {
   let carry: LogCarry = newCarry(START);
   const s: Partial<Signals> = {};
@@ -52,7 +49,7 @@ function replay(chunks: string[]) {
   }
   return s;
 }
-const ctx = (over: Partial<Ctx> = {}): Ctx => ({ owned: false, dismiss: "watched", autoRecover: false, lockHeld: false, recoverAfterMs: 300_000, ...over });
+const ctx = (over: Partial<Ctx> = {}): Ctx => ({ owned: false, dismiss: "watched", ...over });
 
 describe("parseLogChunk", () => {
   it("keeps a half-written line for the next chunk and stamps lines with the log day", () => {
@@ -81,27 +78,26 @@ describe("parseCrashLog", () => {
 });
 
 describe("loadedProjects", () => {
-  // Windows only: the log holds C:\ paths, which node's path functions read as relative paths off Windows.
   it.skipIf(process.platform !== "win32")("follows Dependencies from the CLI -gproj, not every gproj line", () => {
     const head = [
-      "06:12:44.479   ENGINE       : CLI Params: -gproj C:\\Arma Reforger Modding\\test-addons\\SYK_AMTest\\addon.gproj -addonsDir C:\\Arma Reforger Modding\\projects -wbModule WorldEditor",
-      "06:12:44.794    ENGINE       : gproj: 'C:/Arma Reforger Modding/test-addons/SYK_AMTest/addon.gproj' guid: '4833511065131B41'",
-      "06:12:44.794    ENGINE       : gproj: 'C:/Arma Reforger Modding/projects/Server-Hop/addon.gproj' guid: 'A08A4D2609C9E981'",
-      "06:12:44.794    ENGINE       : gproj: 'C:/Arma Reforger Modding/projects/SyykoNT-VinDrinDop-Navmesh/addon.gproj' guid: '761C2D648D80BA76'",
+      "06:12:44.479   ENGINE       : CLI Params: -gproj D:\\example\\Mod Projects\\test-addons\\ExampleMission\\addon.gproj -addonsDir D:\\example\\Mod Projects\\projects -wbModule WorldEditor",
+      "06:12:44.794    ENGINE       : gproj: 'D:/example/Mod Projects/test-addons/ExampleMission/addon.gproj' guid: 'A000000000000001'",
+      "06:12:44.794    ENGINE       : gproj: 'D:/example/Mod Projects/projects/OtherAddon/addon.gproj' guid: 'A000000000000002'",
+      "06:12:44.794    ENGINE       : gproj: 'D:/example/Mod Projects/projects/ExampleNavmesh/addon.gproj' guid: 'A000000000000003'",
     ].join("\n");
     const gproj: Record<string, string> = {
-      [resolve("C:/Arma Reforger Modding/test-addons/SYK_AMTest/addon.gproj")]: 'GameProject {\n Dependencies {\n  "58D0FB3206B6F859" "761C2D648D80BA76"\n }\n}',
-      [resolve("C:/Arma Reforger Modding/projects/SyykoNT-VinDrinDop-Navmesh/addon.gproj")]: 'GameProject {\n Dependencies {\n  "58D0FB3206B6F859" "4833511065131B41"\n }\n}',
+      [resolve("D:/example/Mod Projects/test-addons/ExampleMission/addon.gproj")]: 'GameProject {\n Dependencies {\n  "58D0FB3206B6F859" "A000000000000003"\n }\n}',
+      [resolve("D:/example/Mod Projects/projects/ExampleNavmesh/addon.gproj")]: 'GameProject {\n Dependencies {\n  "58D0FB3206B6F859" "A000000000000001"\n }\n}',
     };
     expect(loadedProjects(head, (p) => gproj[p])).toEqual([
-      resolve("C:/Arma Reforger Modding/test-addons/SYK_AMTest"),
-      resolve("C:/Arma Reforger Modding/projects/SyykoNT-VinDrinDop-Navmesh"),
+      resolve("D:/example/Mod Projects/test-addons/ExampleMission"),
+      resolve("D:/example/Mod Projects/projects/ExampleNavmesh"),
     ]);
   });
 });
 
 describe("replay of 2026-10-31", () => {
-  const trigger = join("C:/Arma Reforger Modding/projects/SyykoNT-VinDrinDop-Navmesh/Scripts/Game/SYK_VDD", "SYK_VDD_BoatRouteData.c");
+  const trigger = join("D:/example/Mod Projects/projects/ExampleNavmesh/Scripts/Game/ExampleNav", "Example_BoatRouteData.c");
   const files = [
     { path: trigger, mtimeMs: at("09:32:52.635") },
     { path: "C:/elsewhere/Old.c", mtimeMs: at("09:20:00.000") },
@@ -164,7 +160,7 @@ describe("decide: who may be clicked or killed", () => {
     expect(decide({ now, alive: true, dialog: leak, clicked: 11 }, ctx({ owned: true })).actions).toEqual([]);
   });
 
-  it("clicks the leak assert in a Workbench it did not start (D-031, the default); owned and never do not", () => {
+  it("clicks the leak assert in a Workbench it did not start (the default); owned and never do not", () => {
     expect(clicks(ctx({ owned: false }))).toEqual([{ type: "click", hwnd: 11, button: 12 }]);
     expect(clicks(ctx({ owned: false, dismiss: "owned" }))).toEqual([]);
     expect(clicks(ctx({ owned: false, dismiss: "never" }))).toEqual([]);
@@ -175,38 +171,16 @@ describe("decide: who may be clicked or killed", () => {
     const other = { hwnd: 11, kind: "other" as const, since: now - 60_000 };
     expect(clicks(ctx({ owned: false }), other)).toEqual([]);
     expect(clicks(ctx({ owned: true }), other)).toEqual([]);
-    // A leak assert seen without its &Ignore button is not clicked either.
     expect(clicks(ctx({ owned: false }), { ...leak, button: undefined })).toEqual([]);
   });
 
   it("never kills or recovers a Workbench it did not start, even with the Ignore click allowed", () => {
     const hungNow = { now, alive: true, hungSince: now - 400_000, dialog: leak };
-    expect(decide(hungNow, ctx({ owned: false, autoRecover: true, lockHeld: true, badSince: now - 400_000 })).actions.map((a) => a.type)).toEqual(["click"]);
-  });
-
-  const hung = { now, alive: true, hungSince: now - 400_000 };
-  const recover = (c: Partial<Ctx>) => decide(hung, ctx({ badSince: now - 340_000, autoRecover: true, ...c })).actions;
-
-  it("recovers only an owned Workbench whose lock this session holds, after recoverAfterMin", () => {
-    expect(recover({ owned: true, lockHeld: true })).toEqual([{ type: "recover" }]);
-    expect(recover({ owned: false, lockHeld: true })).toEqual([]);
-    expect(recover({ owned: true, lockHeld: false })).toEqual([]);
-    expect(recover({ owned: true, lockHeld: true, autoRecover: false })).toEqual([]);
-    expect(recover({ owned: true, lockHeld: true, recovered: true })).toEqual([]);
-    expect(recover({ owned: true, lockHeld: true, badSince: now - 10_000 })).toEqual([]);
-  });
-
-  it("a lock held by a person is never ours: only a session line naming this session counts", () => {
-    const lock = "owner: Don (AM test)\npid: 19524\nsince: 2026-10-31 06:12\n";
-    expect(lockHeldBy(lock, { session: "s1" })).toBe(false);
-    expect(lockHeldBy(lock, {})).toBe(false);
-    expect(lockHeldBy("owner: overnight-boats\nsession: s1\n", { session: "s1" })).toBe(true);
-    expect(lockHeldBy("owner: overnight-boats\nsession: s2\n", { session: "s1" })).toBe(false);
-    expect(lockHeldBy(undefined, { session: "s1" })).toBe(false);
+    expect(decide(hungNow, ctx({ owned: false })).actions.map((a) => a.type)).toEqual(["click"]);
+    expect(decide({ ...hungNow, dialog: undefined }, ctx({ owned: true }))).toEqual({ state: "not_responding", actions: [] });
   });
 });
 
-// Title and text as SCN-STUB / P-SUB-1 read them from the live modal; hwnds and owner are made up.
 const OBSOLETE = "File data structure of the world is obsolete and needs to be changed. Do you want to change it now?";
 const validating = (over: Partial<WinInfo> = {}): WinInfo => ({
   hwnd: 5, cls: "Qt683QWindowIcon", text: "Validating $MCPParity:Worlds/ScnStub_V1.ent", visible: true,
@@ -272,6 +246,10 @@ describe("formatDialogs", () => {
 });
 
 describe("leakAssertButton and portOwner", () => {
+  it("gives no button handle for a classic box whose children were not read", () => {
+    expect(leakAssertButton({ hwnd: 1, cls: "#32770", text: "x", visible: true })).toBeUndefined();
+  });
+
   const box = (text: string, button: string) => ({
     hwnd: 1, cls: "#32770", text: "Assertion", visible: true,
     children: [{ hwnd: 2, cls: "Static", text: `Reason: ${text}` }, { hwnd: 3, cls: "Button", text: button }],
@@ -288,7 +266,6 @@ describe("leakAssertButton and portOwner", () => {
     expect(portOwner(out, 5776)).toBeUndefined();
   });
   it("finds the listener by its empty foreign address, whatever the state word is", () => {
-    // ABHOEREN stands in for the German state word (forum netstat dumps show it as ABHÖREN; not from Microsoft docs).
     const de = "  TCP    0.0.0.0:5775    0.0.0.0:0    ABHOEREN    111\r\n";
     expect(portOwner(de, 5775)).toBe(111);
     expect(portOwner("  TCP    [::]:5775    [::]:0    ABHÖREN    222\r\n", 5775)).toBe(222);
@@ -306,16 +283,14 @@ describe("leakAssertButton and portOwner", () => {
   });
 });
 
-describe("portOwner row parsing (B-101 item 2)", () => {
+describe("portOwner row parsing", () => {
   it("takes the last number on the row, so a state word with a digit does not pick the wrong one", () => {
     expect(portOwner("  TCP    0.0.0.0:5775    0.0.0.0:0    LISTEN2D    4321\r\n", 5775)).toBe(4321);
     expect(portOwner("  TCP    0.0.0.0:5775    0.0.0.0:0    ECOUTE3   4321  \r\n", 5775)).toBe(4321);
   });
   it("a row without its PID does not borrow a number from the next row", () => {
-    // Ends right after the foreign address: the old \s+ crossed the line break into the next row.
     expect(portOwner("  TCP    0.0.0.0:5775    0.0.0.0:0\r\n  TCP    0.0.0.0:6000    0.0.0.0:0    LISTENING    777\r\n", 5775)).toBeUndefined();
     expect(portOwner("  TCP    0.0.0.0:5775    0.0.0.0:0    \r\n  TCP    0.0.0.0:6000    0.0.0.0:0    LISTENING    777\r\n", 5775)).toBeUndefined();
-    // A bare row (no PID) followed by a valid row for the same port: the valid one wins.
     expect(portOwner("  TCP    0.0.0.0:5775    0.0.0.0:0    LISTENING\r\n  TCP    [::]:5775    [::]:0    LISTENING    555\r\n", 5775)).toBe(555);
   });
 });

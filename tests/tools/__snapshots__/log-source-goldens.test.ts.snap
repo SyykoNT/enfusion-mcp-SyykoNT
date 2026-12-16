@@ -1,0 +1,224 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`keeps the complete other-source replies without consulting ownership > log_read game 1`] = `
+"<root>/ArmaReforger/logs/logs_2026-12-01_10-00-00/console.log
+from the start
+1 lines in this page (lines 1 to 1)
+end of log
+
+\`\`\`
+1: 10:00:00.000 SCRIPT    (E): ArmaReforger sentinel
+\`\`\`
+
+\`\`\`json
+{
+  "file": "<root>/ArmaReforger/logs/logs_2026-12-01_10-00-00/console.log",
+  "reload": null,
+  "matched": 1,
+  "partial": false,
+  "end": true,
+  "cursor": null
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_read path 1`] = `
+"<root>/custom/logs/logs_2026-12-01_10-00-00/console.log
+from the start
+1 lines in this page (lines 1 to 1)
+end of log
+
+\`\`\`
+1: 10:00:00.000 SCRIPT    (E): custom sentinel
+\`\`\`
+
+\`\`\`json
+{
+  "file": "<root>/custom/logs/logs_2026-12-01_10-00-00/console.log",
+  "reload": null,
+  "matched": 1,
+  "partial": false,
+  "end": true,
+  "cursor": null
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_read root 1`] = `
+"<root>/custom/logs/logs_2026-12-01_10-00-00/console.log
+from the start
+1 lines in this page (lines 1 to 1)
+end of log
+
+\`\`\`
+1: 10:00:00.000 SCRIPT    (E): custom sentinel
+\`\`\`
+
+\`\`\`json
+{
+  "file": "<root>/custom/logs/logs_2026-12-01_10-00-00/console.log",
+  "reload": null,
+  "matched": 1,
+  "partial": false,
+  "end": true,
+  "cursor": null
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_read server 1`] = `
+"<root>/server/logs/logs_2026-12-01_10-00-00/console.log
+from the start
+1 lines in this page (lines 1 to 1)
+end of log
+
+\`\`\`
+1: 10:00:00.000 SCRIPT    (E): server sentinel
+\`\`\`
+
+\`\`\`json
+{
+  "file": "<root>/server/logs/logs_2026-12-01_10-00-00/console.log",
+  "reload": null,
+  "matched": 1,
+  "partial": false,
+  "end": true,
+  "cursor": null
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_watch client 1`] = `
+"scan: 1 lines, 0 rows, E 1 W 0 F 0
+
+\`\`\`json
+{
+  "file": "<root>/ArmaReforger/logs/logs_2026-12-01_10-00-00/console.log",
+  "rows": [],
+  "rowsTotal": 0,
+  "counts": {
+    "E": 1,
+    "W": 0,
+    "F": 0
+  },
+  "assertions": [],
+  "cursor": 50,
+  "linesRead": 1
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_watch dstPeers 1`] = `
+"scan: 1 lines, 0 rows, E 1 W 0 F 0
+
+\`\`\`json
+{
+  "file": "<root>/peer1/logs/logs_2026-12-01_10-00-00/console.log",
+  "rows": [],
+  "rowsTotal": 0,
+  "counts": {
+    "E": 1,
+    "W": 0,
+    "F": 0
+  },
+  "assertions": [],
+  "cursor": 43,
+  "linesRead": 1
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_watch dstServer 1`] = `
+"scan: 1 lines, 0 rows, E 1 W 0 F 0
+
+\`\`\`json
+{
+  "file": "<root>/dst/logs/logs_2026-12-01_10-00-00/console.log",
+  "rows": [],
+  "rowsTotal": 0,
+  "counts": {
+    "E": 1,
+    "W": 0,
+    "F": 0
+  },
+  "assertions": [],
+  "cursor": 41,
+  "linesRead": 1
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_watch path 1`] = `
+"scan: 1 lines, 0 rows, E 1 W 0 F 0
+
+\`\`\`json
+{
+  "file": "<root>/custom/logs/logs_2026-12-01_10-00-00/console.log",
+  "rows": [],
+  "rowsTotal": 0,
+  "counts": {
+    "E": 1,
+    "W": 0,
+    "F": 0
+  },
+  "assertions": [],
+  "cursor": 44,
+  "linesRead": 1
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > log_watch server 1`] = `
+"scan: 1 lines, 0 rows, E 1 W 0 F 0
+
+\`\`\`json
+{
+  "file": "<root>/server/logs/logs_2026-12-01_10-00-00/console.log",
+  "rows": [],
+  "rowsTotal": 0,
+  "counts": {
+    "E": 1,
+    "W": 0,
+    "F": 0
+  },
+  "assertions": [],
+  "cursor": 44,
+  "linesRead": 1
+}
+\`\`\`"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > script_errors dstPeers 1`] = `
+"## Script runtime errors: dstPeers, 1 session (peer1/logs_2026-12-01_10-00-00, console.log, 0.0 MB, 0.0 s)
+0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.
+
+1. 1x  10:00:00.000 to 10:00:00.000  peer1 sentinel"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > script_errors dstServer 1`] = `
+"## Script runtime errors: dstServer, 1 session (dst/logs_2026-12-01_10-00-00, console.log, 0.0 MB, 0.0 s)
+0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.
+
+1. 1x  10:00:00.000 to 10:00:00.000  dst sentinel"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > script_errors game 1`] = `
+"## Script runtime errors: game, 1 session (logs_2026-12-01_10-00-00, console.log, 0.0 MB, 0.0 s)
+0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.
+
+1. 1x  10:00:00.000 to 10:00:00.000  ArmaReforger sentinel"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > script_errors logPath 1`] = `
+"## Script runtime errors: <root>/custom/logs/logs_2026-12-01_10-00-00/console.log, 1 session (logs_2026-12-01_10-00-00, console.log, 0.0 MB, 0.0 s)
+0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.
+
+1. 1x  10:00:00.000 to 10:00:00.000  custom sentinel"
+`;
+
+exports[`keeps the complete other-source replies without consulting ownership > script_errors server 1`] = `
+"## Script runtime errors: server, 1 session (logs_2026-12-01_10-00-00, console.log, 0.0 MB, 0.0 s)
+0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.
+
+1. 1x  10:00:00.000 to 10:00:00.000  server sentinel"
+`;

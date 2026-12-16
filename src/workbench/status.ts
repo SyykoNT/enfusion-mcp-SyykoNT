@@ -1,76 +1,104 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { WORLD_STALE, type WorkbenchClient } from "./client.js";
-import { WATCH_DIR, alertLine, isAlert, readStates } from "../watchdog/wb-watch.js";
+import { WORLD_STALE, WorkbenchError, isUndefinedHandler, laneGate, namesDialog, pinRefusal, type WorkbenchClient } from "./client.js";
+import { WATCH_DIR, alertLine, attributed, isAlert, readWatchDisplay, verifiedRun, type EventCursor } from "../watchdog/wb-watch.js";
 import { isAlive } from "../utils/process.js";
+import { diagnosticRecordAllows } from "../utils/instances.js";
 
-/**
- * Build a status footer line showing current Workbench connection state.
- * Appended to all wb_* tool responses so the LLM always knows the mode.
- */
 export function formatConnectionStatus(client: WorkbenchClient, watchDir = WATCH_DIR): string {
-  return connectionLine(client) + watchAlerts(watchDir) + portOwnerLines(watchDir, client.port) + watchEvents(watchDir);
+  const scope = client.watchScope;
+  if (!scope) return connectionLine(client);
+  return connectionLine(client) + watchAlerts(scope, watchDir) + portOwnerLines(scope, watchDir) + watchEvents(client, watchDir);
 }
 
-/** One footer line per watched Workbench (live state, watcher alive) that does not hold the NET API port: another process answers it. Reads the state files only. */
-export function portOwnerLines(dir: string, port: number, alive = isAlive): string {
-  return readStates(dir).states
-    .filter((s) => s.state !== "exited" && s.state !== "crashed" && alive(s.watcherPid) && s.portOwner && s.portOwner !== s.pid)
-    .map((s) => `\n\`Watchdog: Workbench PID ${s.pid} does not hold NET API port ${port}; PID ${s.portOwner} answers it.\``)
+type Scope = WorkbenchClient["watchScope"];
+
+export function scopedWatchRun(states: ReturnType<typeof readWatchDisplay>, scope: Scope, run = verifiedRun(states, scope)) {
+  if (scope.configuredPort !== undefined && scope.configuredPort !== scope.port) return undefined;
+  if (!run || !scope.stockOnly) return run;
+  return states.some((s) => attributed(s, scope, run) && s.stockImage === true) &&
+    diagnosticRecordAllows(run.pid, run.started, scope.port, scope.recordRoot) ? run : undefined;
+}
+
+const sessionStates = (scope: Scope, dir: string) => {
+  const states = readWatchDisplay(dir);
+  const run = scopedWatchRun(states, scope);
+  return states.filter((s) => attributed(s, scope, run)).map((s) => s.report()).filter((s) => s !== undefined);
+};
+
+export function portOwnerLines(scope: Scope, dir = WATCH_DIR, alive = isAlive): string {
+  return sessionStates(scope, dir)
+    .filter((s) => s.state !== "exited" && s.state !== "crashed" && s.portOwner && s.portOwner !== s.pid)
+    .filter((s) => alive(s.watcherPid))
+    .map((s) => `\n\`Watchdog: Workbench PID ${s.pid} does not hold NET API port ${scope.port}.\``)
     .join("");
 }
 
-/** Events from before this MCP process started are not repeated in its tool results. */
-let eventsSeen = Date.now();
-
-/** One footer line per Script Authorization answer, crash, dialog press or automatic attach a watcher logged since the last call, then "". */
-export function watchEvents(dir = WATCH_DIR): string {
-  const { lines, last } = eventLines(dir, eventsSeen);
-  eventsSeen = Math.max(eventsSeen, last);
-  return lines.map((l) => `\n\`Watchdog: ${l}\``).join("");
+export function watchEvents(client: Pick<WorkbenchClient, "events" | "watchScope">, dir = WATCH_DIR): string {
+  const scope = client.watchScope;
+  let read: { run: ReturnType<typeof scopedWatchRun> } | undefined;
+  const mine = (e: object) => attributed(e, scope, (read ??= { run: scopedWatchRun(readWatchDisplay(dir), scope) }).run);
+  return eventLines(dir, client.events, mine)
+    .filter((l) => typeof l === "string" && !l.startsWith("CRASH "))
+    .map((l) => `\n\`Watchdog: ${l}\``).join("");
 }
 
-/** The auth, crash, dialog, watch and settings lines in events.jsonl (its last 256 KB) with a time after `since`, and the newest time among them. */
-export function eventLines(dir: string, since: number): { lines: string[]; last: number } {
+export function eventLines(dir: string, cursor: EventCursor, keep: (event: object) => boolean = () => true): string[] {
+  const next = { ...cursor };
   let text = "";
+  let timed: boolean;
+  let torn: boolean | undefined;
   try {
-    const file = join(dir, "events.jsonl");
-    const size = statSync(file).size;
-    const fd = openSync(file, "r");
+    const fd = openSync(join(dir, "events.jsonl"), "r");
     try {
-      const len = Math.min(size, 262_144);
-      const buf = Buffer.alloc(len);
-      readSync(fd, buf, 0, len, size - len);
-      text = buf.toString("utf-8");
+      const { dev, ino, size: big } = fstatSync(fd, { bigint: true });
+      const size = Number(big);
+      const file = `${dev}:${ino}`;
+      const moved = next.file !== undefined && (file !== next.file || size < next.offset);
+      const offset = moved ? 0 : next.offset;
+      timed = moved || !next.positioned;
+      torn = next.torn;
+      const from = Math.max(offset, size - 262_144);
+      const buf = Buffer.alloc(size - from);
+      for (let got = 0; got < buf.length; ) {
+        const n = readSync(fd, buf, got, buf.length - got, from + got);
+        if (!n) return [];
+        got += n;
+      }
+      const end = buf.lastIndexOf(10) + 1;
+      Object.assign(next, { file, offset: from + end, positioned: true, torn: end < buf.length && (timed || (!!torn && !end)) });
+      text = buf.toString("utf-8", 0, end);
     } finally {
       closeSync(fd);
     }
   } catch {
-    return { lines: [], last: since };
+    return [];
   }
+  Object.assign(cursor, next);
   const lines: string[] = [];
-  let last = since;
-  for (const raw of text.split("\n")) {
+  for (const [i, raw] of text.split("\n").entries()) {
     try {
       const e = JSON.parse(raw) as { t: number; kind?: string; action?: string };
-      if (e.kind && ["auth", "crash", "dialog", "watch", "settings"].includes(e.kind) && e.action && e.t > since) {
-        lines.push(e.action);
-        last = Math.max(last, e.t);
+      if (e.kind && ["auth", "crash", "dialog", "watch", "settings"].includes(e.kind) && e.action && (e.t > cursor.since || !(timed || (i === 0 && torn)))) {
+        if (keep(e)) lines.push(e.action);
       }
     } catch {
-      // a partial first line of the tail, or a line that is not JSON
     }
   }
-  return { lines, last };
+  return lines;
 }
 
-/** One footer line naming every watched Workbench in trouble, or "" when all are fine. */
-export function watchAlerts(dir = WATCH_DIR, now = Date.now()): string {
-  const lines = readStates(dir).states.filter((s) => isAlert(s, now)).map((s) => alertLine(s, now));
+export function watchAlerts(scope: Scope, dir = WATCH_DIR, now = Date.now()): string {
+  const lines = sessionStates(scope, dir).filter((s) => s.state !== "crashed" && isAlert(s, now)).map((s) => alertLine(s, now));
   return lines.length ? `\n\`Watchdog: ${lines.join("; ")}. Run wb_watch status.\`` : "";
 }
 
 function connectionLine(client: WorkbenchClient): string {
+  const pending = client.pendingNote?.();
+  return modeLine(client) + (pending ? `\n\`Pending: ${pending}\`` : "");
+}
+
+function modeLine(client: WorkbenchClient): string {
   const { connected, mode } = client.state;
   if (!connected) return "\n\n---\n`Workbench: disconnected`";
   if (mode === "play") return "\n\n---\n`Workbench: play mode`";
@@ -79,18 +107,39 @@ function connectionLine(client: WorkbenchClient): string {
   return "\n\n---\n`Workbench: connected (mode unknown)`";
 }
 
-/**
- * Gate for mutating tools: reads the live mode right before the action and never launches Workbench.
- * Returns null to go ahead, or the refusal text (callers return it with isError).
- * allowNoWorld also accepts "no_world" for actions that need no open world.
- */
-export async function ensureMode(client: WorkbenchClient, want: "edit" | "play", action: string, allowNoWorld = false): Promise<string | null> {
-  const mode = await client.probeMode();
+export async function ensureMode(client: WorkbenchClient, want: "edit" | "play", action: string, allowNoWorld = false, staleWayOut = false): Promise<string | null> {
+  const held = await laneGate(client);
+  if (held) return held;
+  let mode = await client.probeMode();
+  if (mode === "stale" && staleWayOut) {
+    const unverified = await client.pingUnverified();
+    if (unverified) {
+      return `Cannot ${action}: a refused open left the world unstable, so only Ping can read the mode, and ${unverified}. Restart Workbench instead. Nothing was sent.`;
+    }
+    mode = await client.probeMode(undefined, "EMCP_WB_Ping");
+  }
   if (mode === want || (allowNoWorld && mode === "no_world")) return null;
+  return modeRefusal(client, mode, action);
+}
+
+export const NO_HANDLERS = "the MCP handlers are not loaded in this Workbench";
+
+export async function modeRefusal(
+  client: WorkbenchClient,
+  mode: Awaited<ReturnType<WorkbenchClient["probeMode"]>>,
+  action: string
+): Promise<string> {
+  const refused = pinRefusal(client);
+  if (refused) return refused;
   switch (mode) {
-    case "not_running":
+    case "not_running": {
+      const d = await client.blockingDialog(true);
+      if (d) return `Cannot ${action}: nothing listens on ${client.endpoint}. ${d.text}`;
       return `Cannot ${action}: Workbench is not running on ${client.endpoint}. Start it with wb_launch (gprojPath) after checking that nobody else is using Workbench.`;
+    }
     case "timeout": {
+      const dialog = client.recentDialog;
+      if (dialog) return `Cannot ${action}: Workbench did not answer: ${dialog}`;
       const watch = await client.watchNote();
       return (
         `Cannot ${action}: Workbench did not answer within 3 s, most likely because a dialog is open in it.` +
@@ -99,7 +148,7 @@ export async function ensureMode(client: WorkbenchClient, want: "edit" | "play",
       );
     }
     case "no_handlers":
-      return `Cannot ${action}: the MCP handlers are not loaded in this Workbench; run wb_diagnose.`;
+      return `Cannot ${action}: ${client.handlersHeld ?? `${NO_HANDLERS}; run wb_diagnose.`}`;
     case "stale":
       return WORLD_STALE;
     case "unknown":
@@ -111,4 +160,22 @@ export async function ensureMode(client: WorkbenchClient, want: "edit" | "play",
     case "edit":
       return `Cannot ${action}: Workbench is in edit mode (read just now). Call wb_play first to enter play mode.`;
   }
+}
+
+export async function readBuiltinStatus(client: WorkbenchClient): Promise<{ base?: { compiled?: boolean; worldEditor?: boolean }; blocked?: string; refused?: string }> {
+  try {
+    return { base: await client.builtinStatus() };
+  } catch (e) {
+    if (namesDialog(e)) return { blocked: e.message };
+    return e instanceof WorkbenchError && e.code === "CONNECTION_REFUSED" ? { refused: e.message } : {};
+  }
+}
+
+export const handlersMissing = (e: unknown) => e instanceof WorkbenchError && (e.code === "HANDLERS_ABSENT" || isUndefinedHandler(e));
+
+export function builtinStatusLines(base: { compiled?: boolean; worldEditor?: boolean } | undefined): string[] {
+  return [
+    ...(base?.compiled !== undefined ? [`- **Scripts compiled:** ${base.compiled ? "yes" : "no"}`] : []),
+    ...(base?.worldEditor !== undefined ? [`- **World Editor:** ${base.worldEditor ? "running" : "not running"}`] : []),
+  ];
 }

@@ -54,7 +54,7 @@ describe("protocol", () => {
   describe("encodePascalString / decodePascalString", () => {
     it("encodes empty string", () => {
       const buf = encodePascalString("");
-      expect(buf.length).toBe(4); // just the length prefix
+      expect(buf.length).toBe(4);
       const { value } = decodePascalString(buf, 0);
       expect(value).toBe("");
     });
@@ -91,7 +91,7 @@ describe("protocol", () => {
 
     it("throws if buffer too short for content", () => {
       const buf = Buffer.alloc(5);
-      buf.writeInt32LE(100, 0); // claims 100 bytes but only 1 available
+      buf.writeInt32LE(100, 0);
       expect(() => decodePascalString(buf, 0)).toThrow("Buffer too short");
     });
   });
@@ -100,27 +100,23 @@ describe("protocol", () => {
     it("produces correct wire format", () => {
       const buf = encodeRequest("TestClient", "ReloadScripts");
 
-      // Protocol version = 1
       expect(buf.readInt32LE(0)).toBe(1);
 
-      // Client ID
       let offset = 4;
       const clientIdLen = buf.readInt32LE(offset);
-      expect(clientIdLen).toBe(10); // "TestClient"
+      expect(clientIdLen).toBe(10);
       offset += 4;
       const clientId = buf.toString("utf-8", offset, offset + clientIdLen);
       expect(clientId).toBe("TestClient");
       offset += clientIdLen;
 
-      // Content type
       const contentTypeLen = buf.readInt32LE(offset);
-      expect(contentTypeLen).toBe(7); // "JsonRPC"
+      expect(contentTypeLen).toBe(7);
       offset += 4;
       const contentType = buf.toString("utf-8", offset, offset + contentTypeLen);
       expect(contentType).toBe("JsonRPC");
       offset += contentTypeLen;
 
-      // Payload
       const payloadLen = buf.readInt32LE(offset);
       offset += 4;
       const payload = buf.toString("utf-8", offset, offset + payloadLen);
@@ -131,7 +127,6 @@ describe("protocol", () => {
     it("includes params in payload", () => {
       const buf = encodeRequest("C", "EMCP_WB_Ping", { foo: "bar", n: 42 });
 
-      // Find payload (skip version + clientId + contentType)
       let offset = 4;
       const { bytesRead: b1 } = decodePascalString(buf, offset);
       offset += b1;
@@ -175,7 +170,6 @@ describe("protocol", () => {
 
   describe("decodeResponse edge cases", () => {
     it("should throw when status is Ok but no payload follows", () => {
-      // Encode just "Ok" status with no payload
       const buf = encodePascalString("Ok");
       expect(() => decodeResponse(buf)).toThrow(/no payload/i);
     });

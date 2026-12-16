@@ -1,17 +1,24 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { rewriteFile } from "../utils/rewrite-file.js";
+import { dirname, join, relative, resolve } from "node:path";
 import type { Config } from "../config.js";
+import { packedVfs } from "../pak/stack.js";
 import { PakVirtualFS } from "../pak/vfs.js";
 import { gameGuidMap } from "../pak/rdb.js";
-import { resolveAddonDir, resolveWriteAddon } from "../utils/game-paths.js";
+import { findGproj, resolveWriteAddon } from "../utils/game-paths.js";
+import { defaultAddon, resolveGproj } from "../workbench/cli.js";
+import { assertWritable } from "../utils/safe-path.js";
 import {
-  resolveEffective, buildDelta, mergeOverride, overrideMeta, flatten, describe, lookup, scaleNumber, stripGuid,
+  resolveEffective, buildDelta, mergeNode, mergeOverride, overrideMeta, flatten, describe, lookup, scaleNumber, stripGuid,
   type Edit, type Change, type FlatObject,
 } from "../formats/config-override.js";
+import { hasComment, parse } from "../formats/enfusion-text.js";
+import { userRegex } from "../utils/user-regex.js";
+import { guardedTest, regexAll } from "../utils/guarded-regex.js";
 
-/** Read base-game text files out of the .pak archives. */
 export function baseReader(config: Config): (p: string) => string | null {
   const vfs = PakVirtualFS.get(config.gamePath);
   return (p) => (vfs && vfs.exists(p) ? vfs.readTextFile(p) : null);
@@ -24,34 +31,32 @@ export interface OverrideResult {
   chain: string[];
 }
 
-/**
- * Write (or extend) an override of a base-game resource inside an addon: same path,
- * .meta with the base GUID, content = minimal delta. Values are compared with the
- * base game's effective values, so re-running only records real differences.
- */
-export function writeOverride(config: Config, addonDir: string, path: string, edits: Edit[]): OverrideResult {
+export function writeOverride(config: Config, addonDir: string, path: string, edits: Edit[], fromCurrent = false): OverrideResult {
   const bare = stripGuid(path).replace(/\\/g, "/");
   const entry = gameGuidMap(config.gamePath).get(bare.toLowerCase());
   if (!entry) throw new Error(`"${bare}" is not a base-game resource (no GUID in resourceDatabase.rdb)`);
   const eff = resolveEffective(baseReader(config), entry.path);
   if (!eff) throw new Error(`Cannot read ${entry.path} from the game .pak files`);
-  const { delta, changes } = buildDelta(eff.root, edits);
   const file = join(addonDir, ...entry.path.split("/"));
+  const existing = existsSync(file) ? readFileSync(file, "utf-8") : null;
+  const { delta, changes } = buildDelta(fromCurrent && existing ? mergeNode(eff.root, parse(existing)) : eff.root, edits);
   if (changes.length) {
-    // An existing .meta (often Workbench's full form) is kept; one with another GUID would not override the base.
     const meta = existsSync(file + ".meta") ? readFileSync(file + ".meta", "utf-8") : null;
     const metaGuid = meta?.match(/\{([0-9A-Fa-f]{16})\}/)?.[1];
     if (meta !== null && metaGuid?.toUpperCase() !== entry.guid.toUpperCase()) {
       throw new Error(`${file}.meta has GUID {${metaGuid ?? "none"}}, not the base GUID {${entry.guid}}: it is not an override of ${entry.path}. Nothing written.`);
     }
+    assertWritable(config, addonDir, file, file + ".meta");
+    if (existing !== null && hasComment(existing)) {
+      throw new Error(`${file} contains comments, and rewriting it would delete them. Nothing written. Edit the file by hand instead, or remove the comments and run set again.`);
+    }
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, mergeOverride(existsSync(file) ? readFileSync(file, "utf-8") : null, delta), "utf-8");
-    if (meta === null) writeFileSync(file + ".meta", overrideMeta(entry.guid, entry.path), "utf-8");
+    rewriteFile(file, mergeOverride(existing, delta));
+    if (meta === null) writeFileSync(file + ".meta", overrideMeta(entry.guid, entry.path), { encoding: "utf-8", flag: "wx" });
   }
   return { file, guid: entry.guid, changes, chain: eff.chain };
 }
 
-/** Effective objects of a base resource. */
 export function inspectBase(config: Config, path: string): { objects: FlatObject[]; chain: string[]; guid?: string; path: string } {
   const bare = stripGuid(path).replace(/\\/g, "/");
   const entry = gameGuidMap(config.gamePath).get(bare.toLowerCase());
@@ -81,15 +86,16 @@ const editSchema = z.object({
 });
 
 export function toEdit(e: z.infer<typeof editSchema>): Edit {
-  const where = Object.entries(e.where ?? {}).map(([k, v]) => [k, new RegExp(v, "i")] as const);
+  const where = Object.entries(e.where ?? {}).map(([k, v]) => [k, guardedTest(userRegex(v, "i"))] as const);
   return {
     property: e.property,
+    prime: (objects) => {
+      for (const [k, test] of where) test.prime(objects.flatMap((o) => { const v = lookup(o, k); return v === undefined ? [] : [stripGuid(v)]; }));
+    },
     match: (o) =>
       (!e.id || o.node.id?.toUpperCase() === e.id.toUpperCase()) &&
       (!e.className || (o.node.className ?? o.node.type) === e.className) &&
-      where.every(([k, re]) => { const v = lookup(o, k); return v !== undefined && re.test(stripGuid(v)); }) &&
-      // a bare property edit with no selector must not hit every object in the file
-      // (only the root object, which has no {ID}, is targeted then)
+      where.every(([k, test]) => { const v = lookup(o, k); return v !== undefined && test(stripGuid(v)); }) &&
       (!!e.id || !!e.className || where.length > 0 || !o.node.id),
     value: (cur) =>
       e.value !== undefined ? e.value
@@ -104,13 +110,13 @@ export function registerConfigOverride(server: McpServer, config: Config): void 
     "config_override",
     {
       description:
-        "Override any base-game config or prefab (.conf/.et/.layout) from your mod, the same thing Workbench's " +
+        "Default action: inspect. Override any base-game config or prefab (.conf/.et/.layout) from your mod, the same thing Workbench's " +
         "'Override in addon' does, without Workbench. 'inspect' shows the effective objects/values of a base file " +
         "(inheritance resolved, with object IDs); 'set' writes a minimal delta file at the same path with a .meta " +
-        "carrying the base GUID (re-running merges with the existing override); 'list' shows the overrides a mod has. " +
+        "carrying the base GUID (re-running merges with the existing override; an override file with comments is refused, edit it by hand); 'list' shows the overrides a mod has. " +
         "Use it for XP, ranks, supply costs, AI limits, spawn timers, loadouts, faction settings… (see also `economy`).",
       inputSchema: {
-        action: z.enum(["inspect", "set", "list"]),
+        action: actionArg(["inspect", "set", "list"], "inspect"),
         path: z.string().optional().describe("Base resource path, e.g. 'Configs/Campaign/XPRewards.conf' (GUID prefix allowed)"),
         filter: z.string().optional().describe("(inspect) Regex on object label / class / property names+values"),
         maxResults: z.number().int().min(1).max(2000).default(150).describe("(inspect) Max objects listed"),
@@ -122,8 +128,10 @@ export function registerConfigOverride(server: McpServer, config: Config): void 
     async ({ action, path, filter, maxResults, edits, modName, projectPath }) => {
       try {
         if (action === "list") {
-          const addonDir = resolveAddonDir(config.projectPath, modName ?? config.defaultMod);
-          if (!addonDir) return { content: [{ type: "text", text: "Addon not found: pass modName." }], isError: true };
+          const gproj = projectPath ? findGproj(resolve(projectPath)) : resolveGproj(config, modName ?? defaultAddon(config));
+          if (!gproj) return { content: [{ type: "text", text: `Addon not found: ${projectPath ?? modName ?? config.defaultMod}. Pass modName or projectPath.` }], isError: true };
+          const addonDir = dirname(gproj);
+          if (packedVfs(addonDir)) return { content: [{ type: "text", text: `${addonDir} is packed and list reads loose files only. Use asset_search with stack, or resource_resolve action=providers with a path.` }], isError: true };
           const guids = gameGuidMap(config.gamePath);
           const found: string[] = [];
           const walk = (d: string) => {
@@ -144,12 +152,12 @@ export function registerConfigOverride(server: McpServer, config: Config): void 
 
         if (action === "inspect") {
           const r = inspectBase(config, path);
-          const re = filter ? new RegExp(filter, "i") : null;
+          const re = filter ? userRegex(filter, "i") : null;
           const rows: string[] = [];
-          for (const o of r.objects) {
-            const label = describe(o);
-            const props = Object.entries(o.props).map(([k, v]) => `${k}=${v}`).join("  ");
-            if (re && !re.test(label) && !re.test(props)) continue;
+          const shown = r.objects.map((o) => [describe(o), Object.entries(o.props).map(([k, v]) => `${k}=${v}`).join("  ")] as const);
+          const hits = re ? regexAll(re, shown.flat()) : [];
+          for (const [i, [label, props]] of shown.entries()) {
+            if (re && !hits[2 * i] && !hits[2 * i + 1]) continue;
             rows.push(`- ${label}${props ? `\n    ${props}` : ""}`);
             if (rows.length >= maxResults) break;
           }
@@ -163,12 +171,11 @@ export function registerConfigOverride(server: McpServer, config: Config): void 
           };
         }
 
-        // set
         if (!edits?.length) return { content: [{ type: "text", text: "edits are required for set" }], isError: true };
         const target = resolveWriteAddon(config, { projectPath, modName });
         if ("error" in target) return { content: [{ type: "text", text: target.error }], isError: true };
         const addonDir = target.dir;
-        const r = writeOverride(config, addonDir, path, edits.map(toEdit));
+        const r = writeOverride(config, addonDir, path, edits.map(toEdit), true);
         return {
           content: [{
             type: "text",

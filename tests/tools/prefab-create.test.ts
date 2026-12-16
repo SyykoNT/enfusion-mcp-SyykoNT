@@ -56,7 +56,6 @@ describe("entityTemplateMeta", () => {
     expect(node.type).toBe("MetaFileClass");
     expect(getProperty(node, "Name")).toBe("{0123456789ABCDEF}Prefabs/X.et");
     expect(node.children.find((c) => c.type === "Configurations")!.children).toHaveLength(7);
-    // the current parser reads "X : PC {" blocks by their parent name, so count the class in the text
     expect(text.match(/^ {2}EntityTemplateResourceClass \w+( : PC)? \{$/gm)).toHaveLength(7);
   });
 });

@@ -1,0 +1,89 @@
+AudioClass {
+ sounds {
+  SoundClass "1033" {
+   id 1033
+   name "Two Words"
+   outState 3083
+   outStatePort 20
+   ins {
+    ConnectionsClass "con:2" {
+     id 2
+     links {
+      ConnectionClass connection {
+       id 2061
+       port 7
+      }
+     }
+    }
+   }
+  }
+  SoundClass "5129" : "Defs/Name.conf" {
+   id 5129
+  }
+ }
+ signals {
+  SignalClass "2061" {
+   id 2061
+   name "Level"
+   res "Defs/Level.sig"
+   conns {
+    IOPConnectionClass iopConnection {
+     port 3
+     conn {
+      ConnectionsClass connections {
+       id 8
+       links {
+        ConnectionClass connection {
+         id 4100
+         port 65
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+ mixers {
+  MixerClass "3083" {
+   id 3083
+   res "Defs/Mix.afm"
+   ins {
+    ConnectionsClass "con:20" {
+     id 20
+     links {
+      ConnectionClass "1033:65" {
+       id 1033
+       port 65
+      }
+     }
+    }
+   }
+  }
+ }
+ banks_local {
+  BankLocalClass "4100" {
+   id 4100
+   Samples {
+    AudioBankSampleClass "a.wav" {
+     Filename "{0000000000000001}Samples/a.wav"
+     Index 0
+    }
+    AudioBankSampleClass "b.wav" {
+     Filename "{0000000000000002}"
+     Index 1
+    }
+    AudioBankSampleClass "c.wav" {
+     Filename "Samples/c.wav"
+    }
+   }
+  }
+ }
+ vars {
+  VariableClass "6174" {
+   id 6174
+   varName "Speed"
+   varResource "Defs/Vars.conf"
+  }
+ }
+}

@@ -1,16 +1,10 @@
-/**
- * EMCP_WB_EditorControl.c - Editor mode control handler
- *
- * Supports actions: play, stop, save, worldInfo, undo, redo, openResource (saveAs only returns an error)
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_EditorControl"
- */
-
 class EMCP_WB_EditorControlRequest : JsonApiStruct
 {
 	string action;
 	bool debugMode;
 	bool fullScreen;
 	string path;
+	string expectedWorld;
 
 	void EMCP_WB_EditorControlRequest()
 	{
@@ -18,6 +12,7 @@ class EMCP_WB_EditorControlRequest : JsonApiStruct
 		RegV("debugMode");
 		RegV("fullScreen");
 		RegV("path");
+		RegV("expectedWorld");
 	}
 }
 
@@ -31,6 +26,8 @@ class EMCP_WB_EditorControlResponse : JsonApiStruct
 	string absPath;
 	bool prefabEditMode;
 	bool gameMode;
+	int entityCount;
+	int guards;
 
 	void EMCP_WB_EditorControlResponse()
 	{
@@ -42,13 +39,13 @@ class EMCP_WB_EditorControlResponse : JsonApiStruct
 		RegV("absPath");
 		RegV("prefabEditMode");
 		RegV("gameMode");
+		RegV("entityCount");
+		RegV("guards");
 	}
 }
 
-//! The one save guard (EditorControl save, Exit): Save() opens a blocking 'Save world as' dialog for an unnamed world or in prefab edit mode; no save during Play.
 class EMCP_SaveGuard
 {
-	//! Why Save() must not be called now, or "" when it is safe.
 	static string Refusal(WorldEditor worldEditor)
 	{
 		if (worldEditor.IsPrefabEditMode())
@@ -62,6 +59,17 @@ class EMCP_SaveGuard
 		if (api.IsGameMode())
 			return "Play mode: stop it with wb_stop before saving.";
 		return "";
+	}
+
+	static string OtherWorld(WorldEditor worldEditor, string expectedWorld)
+	{
+		string worldPath;
+		WorldEditorAPI api = worldEditor.GetApi();
+		if (api)
+			api.GetWorldPath(worldPath);
+		if (worldPath == expectedWorld)
+			return "";
+		return "The open world is " + worldPath + ", not " + expectedWorld + ". Nothing was saved.";
 	}
 }
 
@@ -79,7 +87,7 @@ class EMCP_WB_EditorControl : NetApiHandler
 		resp.action = req.action;
 
 		WorldEditor worldEditor = Workbench.GetModule(WorldEditor);
-		if (!worldEditor)
+		if (!worldEditor && req.action != "worldInfo")
 		{
 			resp.status = "error";
 			resp.message = "WorldEditor module not available";
@@ -100,24 +108,32 @@ class EMCP_WB_EditorControl : NetApiHandler
 		}
 		else if (req.action == "worldInfo")
 		{
-			WorldEditorAPI infoApi = worldEditor.GetApi();
+			WorldEditorAPI infoApi;
+			if (worldEditor)
+				infoApi = worldEditor.GetApi();
 			string infoPath;
 			string infoAbs;
 			if (infoApi)
 			{
 				infoApi.GetWorldPath(infoPath);
 				resp.gameMode = infoApi.IsGameMode();
+				resp.entityCount = infoApi.GetEditorEntityCount();
 			}
+			else if (GetGame() && GetGame().GetWorld())
+				resp.gameMode = true;
 			if (infoPath != "" && !Workbench.GetAbsolutePath(infoPath, infoAbs, true))
 				infoAbs = "";
 			resp.worldPath = infoPath;
 			resp.absPath = infoAbs;
-			resp.prefabEditMode = worldEditor.IsPrefabEditMode();
+			resp.prefabEditMode = worldEditor && worldEditor.IsPrefabEditMode();
+			resp.guards = 1;
 			resp.status = "ok";
 		}
 		else if (req.action == "save")
 		{
 			string refusal = EMCP_SaveGuard.Refusal(worldEditor);
+			if (refusal == "")
+				refusal = EMCP_SaveGuard.OtherWorld(worldEditor, req.expectedWorld);
 			if (refusal != "")
 			{
 				resp.status = "error";
@@ -125,7 +141,6 @@ class EMCP_WB_EditorControl : NetApiHandler
 			}
 			else
 			{
-				// The TS side words a false result: its meaning is not documented.
 				resp.saved = worldEditor.Save();
 				resp.status = "ok";
 				resp.message = "Save() returned " + resp.saved.ToString();
@@ -141,8 +156,6 @@ class EMCP_WB_EditorControl : NetApiHandler
 			WorldEditorAPI api = worldEditor.GetApi();
 			if (api)
 			{
-				// Undo is available via GameWorldEditor or WorldEditorIngame
-				// Use ExecuteAction as a safe fallback
 				array<string> menuPath = {};
 				menuPath.Insert("Edit");
 				menuPath.Insert("Undo");
@@ -174,7 +187,6 @@ class EMCP_WB_EditorControl : NetApiHandler
 			}
 			else
 			{
-				// Workbench.OpenResource picks the right editor (.c -> Script Editor, .et -> Prefab, .ent -> World)
 				bool opened = Workbench.OpenResource(req.path);
 				if (!opened)
 					opened = worldEditor.SetOpenedResource(req.path);

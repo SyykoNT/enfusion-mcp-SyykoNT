@@ -29,6 +29,23 @@ export function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function matchesPattern(name: string, pattern: string): boolean {
+  const text = name.toLowerCase();
+  const parts = (/^\.[^*]*$/.test(pattern) ? `*${pattern}` : pattern).toLowerCase().split("*");
+  if (parts.length === 1) return text === parts[0];
+  const last = parts.pop()!;
+  const first = parts.shift()!;
+  if (!text.startsWith(first) || !text.endsWith(last) || text.length < first.length + last.length) return false;
+  const middle = text.slice(first.length, text.length - last.length);
+  let at = 0;
+  for (const part of parts) {
+    const found = middle.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return true;
+}
+
 export interface DirEntry {
   name: string;
   isDirectory: boolean;
@@ -46,17 +63,13 @@ export function listDirectory(dirPath: string, pattern?: string): DirEntry[] {
     if (entry.isDirectory()) {
       results.push({ name: entry.name, isDirectory: true, size: 0, type: "" });
     } else {
-      if (pattern) {
-        const ext = extname(entry.name).toLowerCase();
-        const patternExt = pattern.startsWith("*") ? pattern.slice(1) : pattern;
-        if (ext !== patternExt.toLowerCase()) continue;
-      }
+      if (pattern && !matchesPattern(entry.name, pattern)) continue;
 
       const fullPath = join(dirPath, entry.name);
       let size = 0;
       try {
         size = statSync(fullPath).size;
-      } catch { /* skip */ }
+      } catch {}
 
       results.push({
         name: entry.name,

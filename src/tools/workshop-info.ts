@@ -1,10 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "../config.js";
 import { parse, type EnfusionNode } from "../formats/enfusion-text.js";
 import { findGproj, resolveAddonDir } from "../utils/game-paths.js";
+import { defaultAddon, resolveGproj } from "../workbench/cli.js";
 import { isContained } from "../utils/safe-path.js";
 import { buildStack, type LayerKind } from "../pak/stack.js";
 import { readPngJpegSize } from "../release/scan.js";
@@ -55,12 +56,12 @@ export function registerWorkshopInfo(server: McpServer, config: Config): void {
             isError: true,
           };
         }
-        // projectPath may be the addon folder itself; otherwise look under it by name (any .gproj name)
         const addonName = modName ?? config.defaultMod;
-        if (addonName && !isContained(resolve(basePath), resolve(basePath, addonName))) {
+        if (addonName && !isAbsolute(addonName) && !isContained(resolve(basePath), resolve(basePath, addonName))) {
           return { content: [{ type: "text", text: `Refused: modName "${addonName}" is outside ${basePath}.` }], isError: true };
         }
-        const gprojPath = (projectPath && findGproj(projectPath)) || findGproj(resolveAddonDir(basePath, addonName) ?? "");
+        const gprojPath = (!modName && !projectPath && resolveGproj(config, defaultAddon(config))) || (projectPath && (/\.gproj$/i.test(projectPath) ? projectPath : findGproj(projectPath))) || findGproj(resolveAddonDir(basePath, addonName) ?? "")
+          || (modName && !projectPath ? resolveGproj(config, modName) : null);
 
         if (!gprojPath) {
           return {
@@ -81,7 +82,6 @@ export function registerWorkshopInfo(server: McpServer, config: Config): void {
         const guid = getProperty(root, "GUID") || "(unknown)";
         const title = getProperty(root, "TITLE") || id;
 
-        // Extract dependencies
         const deps: string[] = [];
         const depNode = findChild(root, "Dependencies");
         if (depNode) {
@@ -90,7 +90,6 @@ export function registerWorkshopInfo(server: McpServer, config: Config): void {
           }
         }
 
-        // Extract configurations
         const configs: string[] = [];
         const configsNode = findChild(root, "Configurations");
         if (configsNode) {
@@ -145,7 +144,6 @@ export function registerWorkshopInfo(server: McpServer, config: Config): void {
 type TextField = "summary" | "description" | "changeNotes";
 const TEXT_MAX: Record<TextField, number> = { summary: SUMMARY_MAX, description: DESCRIPTION_MAX, changeNotes: CHANGE_NOTES_MAX };
 
-/** One line per Workshop field given (the name always), plus the licence file and credits reminder. */
 function lintLines(addonDir: string, title: string, name: string, text: Partial<Record<TextField, string>>, files: Partial<Record<TextField, string>>): string[] {
   const nameIssues = workshopNameIssues(name);
   const lines = [`- name: ${nameIssues.length ? nameIssues.join("; ") : `ok (${[...name].length}/${NAME_MAX})`}${name !== title ? ` (info: .gproj TITLE is "${title}")` : ""}`];
@@ -153,7 +151,7 @@ function lintLines(addonDir: string, title: string, name: string, text: Partial<
     let t = text[f];
     if (t === undefined && files[f]) {
       try {
-        t = readFileSync(files[f]!, "utf-8").replace(/^\uFEFF/, "").replace(/\r?\n$/, ""); // the dialog gets the text, not the file's last newline
+        t = readFileSync(files[f]!, "utf-8").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
       } catch (e) {
         lines.push(`- ${f}: cannot read ${files[f]}: ${(e as Error).message}`);
         continue;
@@ -166,7 +164,6 @@ function lintLines(addonDir: string, title: string, name: string, text: Partial<
     lines.push(`- ${f}: ${issues.length ? issues.join("; ") : `ok (${n}/${TEXT_MAX[f]})`}${note}`);
   }
   lines.push(`- licence: license.txt ${existsSync(join(addonDir, "license.txt")) ? "present" : "absent"} (needed only for a Custom licence)`);
-  // README and CREDITS are not packed, so credits they carry must go in the description
   const credits = readdirSync(addonDir, { withFileTypes: true })
     .filter((e) => e.isFile() && /^(readme|credits)/i.test(e.name) && /credit|licen[cs]e/i.test(readFileSync(join(addonDir, e.name), "utf-8")))
     .map((e) => e.name);
@@ -194,14 +191,12 @@ function previewLine(path: string): string {
 
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf-8").replace(/^\uFEFF/, ""));
 
-/** What the local Workshop cache (a subscribed copy) says about this GUID. */
 function cacheLine(config: Config, guid: string): string {
   const root = config.workshopPath;
   let dir: string | undefined;
   try {
     dir = root ? readdirSync(root).find((d) => d.toUpperCase().endsWith(`_${guid.toUpperCase()}`)) : undefined;
   } catch {
-    // no cache folder: same as not subscribed
   }
   if (!root || !dir) return `- Workshop cache: no folder for ${guid} in ${root ?? "(no Workshop path)"} (not subscribed or not published)`;
   try {
@@ -214,10 +209,8 @@ function cacheLine(config: Config, guid: string): string {
   }
 }
 
-// The base game addons are implied, the Workshop page does not list them
 const VANILLA = new Set(["58D0FB3206B6F859", "5614BBCCBB55ED1C"]);
 
-/** Next patch version (each part at most 32000 per BI), or why there is none. */
 export function nextVersion(v: string): string {
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v);
   if (!m) return `none (version "${v}" is not x.y.z)`;
@@ -238,14 +231,13 @@ interface PageAsset {
   dependencyTree?: { deletedAt?: string | null };
 }
 
-/** The public Workshop page's state for this GUID (anonymous GET; undocumented page JSON, so every failure is one line). */
 async function onlineLines(guid: string, closure: string[]): Promise<string[]> {
   const id = guid.toUpperCase();
   if (!/^[0-9A-F]{16}$/.test(id)) return [`- online check failed: GUID "${guid}" is not 16 hex digits`];
   const url = `https://reforger.armaplatform.com/workshop/${id}`;
   let asset: PageAsset | undefined;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: "error" }); // never follow the GET off the Workshop site
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: "error" });
     if (res.status === 404) return [`- online (${url}): not published yet (HTTP 404)`];
     if (!res.ok) return [`- online check failed: HTTP ${res.status} from ${url}`];
     const m = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(await res.text());
@@ -278,13 +270,11 @@ async function onlineLines(guid: string, closure: string[]): Promise<string[]> {
 
 const SOURCE: Record<LayerKind, string> = { loose: "local", workshop: "workshop", vanilla: "game" };
 
-/** Direct dependencies named from the addon stack, and the closure's GUIDs (missing ones included). Raw GUIDs when the stack cannot be built. */
 function dependencyLines(config: Config, gproj: string, deps: string[]): { lines: string[]; closure: string[] } {
   try {
     const stack = buildStack(config, gproj);
-    const layers = stack.layers.slice(0, -1); // the last layer is the addon itself
+    const layers = stack.layers.slice(0, -1);
     const byGuid = new Map(layers.map((l) => [l.guid, l]));
-    // RL-N3 (addon_deps) adds installed versions to these lines
     const lines = deps.map((d) => {
       const l = byGuid.get(d.toUpperCase());
       return l ? `- ${d} ${l.title || l.id} (${SOURCE[l.kind]})` : `- ${d} (missing: not in a local project, the Workshop cache or the base game)`;

@@ -5,24 +5,24 @@ import { z } from "zod";
 import type { Config } from "../config.js";
 import { parseAll, type EnfusionNode } from "../formats/enfusion-text.js";
 import { attributeDefaults, progress, replacements, SAFE_NAMES, settings, standards, worldChecks, zoneChecks } from "../coalition/mission-checks.js";
-import { chainOf, components, loadMission, slotRoles, SIDES, textOf, type Mission, type MissionEntity, type Side } from "../coalition/mission-model.js";
+import { chainOf, components, loadMission, slotRoles, SIDES, textOf, type Mission, type MissionEntity, type MissionReader, type Side } from "../coalition/mission-model.js";
 import { PakVirtualFS } from "../pak/vfs.js";
 import { prefabClassifier, type Classified, type PrefabKind } from "../coalition/mission-prefabs.js";
 import { collectNameRefs, gamemodeNames, nameDefaults, resolveNames, taskEntries, type NameRef } from "../coalition/name-refs.js";
-import type { Layer } from "../pak/stack.js";
+import { buildStack, type Layer } from "../pak/stack.js";
 import {
-  cloneCopy, CRF_PATH_HELP, guideProjectsDir, LOBBY_PATH_HELP, LOBBY_PREFAB, pathInside, resolveCoalitionRoots, SOURCE_HELP, type CoalitionCopy, type CoalitionRoots,
+  cloneCopy, copyLabels, CRF_GUID, CRF_READ_PATH_HELP, guideProjectsDir, LOBBY_READ_PATH_HELP, LOBBY_PREFAB, pathInside, resolveCoalitionReadRoots, SOURCE_HELP, type CoalitionCopy, type CoalitionRoots,
 } from "../utils/coalition-paths.js";
 import { enumDefault, loadLobbyEnums } from "../utils/lobby-enums.js";
 import { stripGuid } from "../utils/prefab-ancestry.js";
+import { addonForm } from "../utils/path-forms.js";
+import { worldFile } from "./server-params.js";
 
 const SECTIONS = ["summary", "sides", "names", "tasks", "rules", "progress", "settings", "standards"] as const;
 type Section = (typeof SECTIONS)[number];
-// progress, settings and standards are asked for by name, so the default report stays the same size
 const DEFAULT_SECTIONS: Section[] = ["summary", "sides", "names", "tasks", "rules"];
 type SideKind = Exclude<PrefabKind, "gameBorder" | "taskAnchor">;
 
-// Side table rows, in the order of the official guide's layer table
 const ROWS: [SideKind, string][] = [
   ["spawn", "Spawn points"],
   ["groupSpawn", "Initial group spawns"],
@@ -34,31 +34,37 @@ const ROWS: [SideKind, string][] = [
   ["vehicleSpawner", "Vehicle spawners"],
   ["depot", "CRF vehicle depots"],
 ];
-// Layer each family belongs on, from the official guide's layer table (reference 05, section 4)
 const LAYER: Partial<Record<PrefabKind, string>> = {
   spawn: "SPAWNPOINTS", msp: "SPAWNPOINTS", vehicleSpawner: "SPAWNPOINTS", groupSpawn: "SPAWNPOINTSGROUPS",
   gameBorder: "GameBorderS", safestart: "GameBorderS", forwardDeploy: "GameBorderS",
   objectiveMarker: "MARKERS", spawnMarker: "MARKERS", depot: "VEHICLES",
 };
-// Guide's avoid list (D-035) as vanilla slotted names; "_" after the category spares the guide-safe CheckpointUnderConstruction
-const AVOID = /\/Compositions\/Slotted\/(?:\w+\/)?(?:E_)?(Barricade|Checkpoint|LivingArea|Helipad|FieldHospital|VehicleMaintenance|FiringRange|AmmoStorage)_[^/]*\.et$/;
+export const AVOID = /\/Compositions\/Slotted\/(?:\w+\/)?(?:E_)?(Barricade|Checkpoint|LivingArea|Helipad|FieldHospital|VehicleMaintenance|FiringRange|AmmoStorage)_[^/]*\.et$/;
 
 interface Rule { level: "error" | "warning" | "info"; text: string }
 interface Params { world: string; sections?: Section[]; crfPath?: string; lobbyPath?: string; source?: "clone" | "workshop"; format: "markdown" | "json" }
 
 const label = (e: MissionEntity) => e.name ?? `${e.className} in ${e.layer}`;
 
-/** The copy holding a world and its path in it: CRF (clone or Workshop) first, else a folder under the project path or the guide's Projects folder. */
-function locateWorld(config: Config, crf: CoalitionCopy, world: string): { copy: Layer; rel: string } {
+function locateWorld(config: Config, crf: CoalitionCopy, asked: string): { copy: Layer; rel: string } {
+  const named = addonForm(stripGuid(asked));
+  const isCrf = (a: string) => {
+    if (a.toUpperCase() === CRF_GUID) return true;
+    try {
+      return buildStack(config, a).layers.at(-1)?.guid?.toUpperCase() === CRF_GUID;
+    } catch {
+      return false;
+    }
+  };
+  const inCrf = !!named.addon && ([crf.id, basename(crf.root)].some((n) => n.toLowerCase() === named.addon!.toLowerCase()) || isCrf(named.addon));
+  const world = !named.addon || inCrf ? named.path : worldFile(`$${named.addon}:${named.path}`, config);
   const slashed = world.replace(/\\/g, "/");
   if (!isAbsolute(world) && crf.exists(slashed)) return { copy: crf, rel: slashed };
+  if (inCrf) throw new Error(`World not found: ${slashed} is not in CRF ${crf.label}.`);
   const abs = isAbsolute(world) ? world : join(config.projectPath, world);
-  // An accepted CRF clone or worktree may sit outside the two folders, so its own root counts too
   const file = pathInside([config.projectPath, guideProjectsDir(), ...(crf.kind === "loose" ? [crf.root] : [])], abs);
   if (!file) throw new Error(`World must be inside the project path ${config.projectPath}.`);
-  // A relative world was looked for in CRF first, so name both places
   if (!isAbsolute(world) && !existsSync(file)) throw new Error(`World not found: ${slashed} is not in CRF ${crf.label} nor under ${config.projectPath}.`);
-  // The addon is the folder holding the nearest Worlds folder
   let root = dirname(file);
   for (let d = dirname(file); dirname(d) !== d; d = dirname(d)) {
     if (basename(d) === "Worlds") {
@@ -70,7 +76,6 @@ function locateWorld(config: Config, crf: CoalitionCopy, world: string): { copy:
   return { copy, rel: relative(root, file).replace(/\\/g, "/") };
 }
 
-/** A mission world (CRF-relative, project-relative or absolute) that has a COA_Lobby entity, with its prefabs read from the CRF and Lobby copies. */
 export function loadLobbyMission(config: Config, roots: CoalitionRoots, world: string): Mission & { lobby: MissionEntity } {
   const { copy, rel } = locateWorld(config, roots.crf, world);
   const m = loadMission(config, copy, rel, [...new Set([copy, roots.crf, roots.lobby])]);
@@ -80,19 +85,13 @@ export function loadLobbyMission(config: Config, roots: CoalitionRoots, world: s
   return m as Mission & { lobby: MissionEntity };
 }
 
-/**
- * The mission's COA_Lobby entity, then its prefab chain, then the Lobby's own COA_Lobby.et chain, newest first.
- * Missions place COA_Lobby.et by GUID through CRF's override (Prefabs/Modded Overrides/...) or an old path that no
- * longer exists; either way the Lobby's own prefab sits under it.
- */
-export function lobbyNodes(config: Config, roots: CoalitionRoots, m: Mission & { lobby: MissionEntity }): EnfusionNode[] {
+export function lobbyNodes(config: Config, roots: { crf: Layer; lobby: Layer }, m: Mission & { lobby: MissionEntity }, reader?: MissionReader): EnfusionNode[] {
   const copies = [...new Set([m.copy, roots.crf, roots.lobby])];
-  const chain = [...chainOf(m.lobby.prefab!, copies, config), ...chainOf(LOBBY_PREFAB, [roots.lobby], config)];
+  const chain = [...chainOf(m.lobby.prefab!, copies, config, reader), ...chainOf(LOBBY_PREFAB, [roots.lobby], config, reader)];
   return [m.lobby.node, ...chain.map((l) => parseAll(l.text)[0])];
 }
 
-function missionInspect(config: Config, p: Params): string {
-  const roots = resolveCoalitionRoots(config, p.crfPath, p.lobbyPath, p.source);
+function missionInspect(config: Config, p: Params, roots: CoalitionRoots): string {
   const { crf, lobby: lobbyCopy } = roots;
   const m = loadLobbyMission(config, roots, p.world);
   const want = new Set<Section>(p.sections?.length ? p.sections : DEFAULT_SECTIONS);
@@ -101,7 +100,6 @@ function missionInspect(config: Config, p: Params): string {
   const classes = new Map<MissionEntity, Classified | undefined>(m.entities.map((e) => [e, classify(e.prefab, e.className)]));
   const names = new Set(m.entities.flatMap((e) => (e.name ? [e.name] : [])));
 
-  // ── sides ──
   const slotted = SIDES.filter((s) => m.slots[s]);
   const sides = Object.fromEntries(
     slotted.map((s) => [s, {
@@ -127,12 +125,10 @@ function missionInspect(config: Config, p: Params): string {
   }
   const sideWarnings = slotted.filter((s) => !sides[s].safestart.length).map((s) => `${s} has no safestart zone`);
 
-  // ── names and tasks ──
   const gm = gamemodeNames(m.entities, names);
   const refs = resolveNames([...collectNameRefs(m.entities, nameDefaults([lobbyCopy, crf])), ...gm.refs], names);
   const byName = new Map(m.entities.filter((e) => e.name).map((e) => [e.name!, e]));
   const entries = taskEntries(m.entities);
-  // Unset enum fields read as the member with value 0 (CRF_TaskCreatorComponent.c:83-87, Attribute "0")
   const enums = entries.length || want.has("settings") ? loadLobbyEnums([lobbyCopy, crf]) : new Map();
   const unset = (name: string) => `${enumDefault(enums, name) ?? "?"} (default)`;
   const tasks = entries.map((t) => {
@@ -140,9 +136,7 @@ function missionInspect(config: Config, p: Params): string {
     return { ...t, type: t.type ?? unset("CRF_EObjectiveTaskType"), side: t.side ?? unset("CRF_EObjectiveNotifySide"), found: !!anchor, anchorPrefab: anchor?.prefab, emptyAnchor: anchor ? classes.get(anchor)?.kind === "taskAnchor" : undefined };
   });
 
-  // ── rules ──
   const rules: Rule[] = [];
-  // Plugins, QA and CI find the gamemode by this name (Lobby COA_MissionConfigurationPlugin.c:158-161)
   rules.push(lobby.name === "COA_Lobby"
     ? { level: "info", text: "COA_Lobby entity is named COA_Lobby" }
     : { level: "error", text: `The COA_Lobby entity is named ${lobby.name ?? "(no name)"}; it must be exactly COA_Lobby` });
@@ -158,19 +152,17 @@ function missionInspect(config: Config, p: Params): string {
   const count = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
   for (const e of m.entities) {
     const path = e.prefab ? stripGuid(e.prefab) : "";
-    // CRF's and the Lobby's own compositions are never flagged (D-035)
     if (!path.includes("/Compositions/") || [crf, lobbyCopy].some((c) => c.exists(path))) continue;
     if (AVOID.test(path)) count(comps, path);
     else if (e.layer.toUpperCase() === "PROPS" && !SAFE_NAMES.some((n) => basename(path).startsWith(n))) count(offList, path);
   }
-  // D-039: name the guide's replacement only where its file exists: COAL_ ones in the CRF copy read, the rest in the game
   let vanilla: string[] | undefined;
   const fileOf = (name: string) =>
     (name.startsWith("COAL_") ? crf.list("Prefabs/Compositions") : (vanilla ??= PakVirtualFS.get(config.gamePath)?.allFilePaths().filter((f) => f.startsWith("Prefabs/Compositions/")) ?? []))
       .find((f) => f.endsWith(".et") && (basename(f).startsWith(`${name}_`) || basename(f) === `${name}.et`));
   for (const [path, n] of comps) {
     const found = replacements(path).flatMap((name) => fileOf(name) ?? []);
-    const instead = found.length ? `; use ${found.join(" or ")}` : replacements(path).length ? `; the guide's replacement for it was not found in CRF ${crf.label} or the game files` : "";
+    const instead = found.length ? `; use ${found.join(" or ")}` : replacements(path).length ? "; the guide's replacement for it was not found in the CRF copy or the game files" : "";
     rules.push({ level: "warning", text: `Vanilla composition on the guide's avoid list (suspected server crashes): ${path}${n > 1 ? ` x${n}` : ""}${instead}` });
   }
   if (offList.size) {
@@ -190,10 +182,8 @@ function missionInspect(config: Config, p: Params): string {
 
   const lobbyInfo = { name: lobby.name, layer: lobby.layer, prefab: lobby.prefab, components: components(lobby).map((c) => c.type) };
 
-  // ── progress, settings, standards ──
   const nodes = want.has("progress") || want.has("settings") ? lobbyNodes(config, roots, m) : [];
   const steps = want.has("progress") ? progress(m, nodes) : undefined;
-  // [Attribute] defaults (last declaration per field wins): the gamemode's fields, then the dialog's COA_SimplifiedGearScriptContainer (CRF adds m_bEnableShareableMarkers)
   const defaultsOf = (copy: Layer, file: string) => {
     const f = copy.list("Scripts/Game").find((x) => x.endsWith(`/${file}`));
     return f ? attributeDefaults(textOf(copy, f) ?? "") : new Map<string, string>();
@@ -307,16 +297,18 @@ export function registerMissionInspect(server: McpServer, config: Config): void 
         world: z.string().min(1).describe("Mission world .ent, CRF-relative (e.g. 'Worlds/Arland/MyMission.ent'; also a published mission in the Workshop CRF), project-path-relative or absolute. Must be inside the project path, the guide's Projects folder or the CRF clone or git worktree in use."),
         sections: z.array(z.enum(SECTIONS)).optional().describe("Limit or extend the report. Default: summary, sides, names, tasks, rules. Also: progress, settings, standards."),
         format: z.enum(["markdown", "json"]).default("markdown").describe("json returns the same data with entity names per row."),
-        crfPath: z.string().optional().describe(CRF_PATH_HELP),
-        lobbyPath: z.string().optional().describe(LOBBY_PATH_HELP),
+        crfPath: z.string().optional().describe(CRF_READ_PATH_HELP),
+        lobbyPath: z.string().optional().describe(LOBBY_READ_PATH_HELP),
         source: z.enum(["clone", "workshop"]).optional().describe(SOURCE_HELP),
       },
     },
     async (params) => {
+      let roots: CoalitionRoots | undefined;
       try {
-        return { content: [{ type: "text" as const, text: missionInspect(config, params) }] };
+        roots = resolveCoalitionReadRoots(config, params.crfPath, params.lobbyPath, params.source);
+        return { content: [{ type: "text" as const, text: missionInspect(config, params, roots) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: errorText(e) }], isError: true };
+        return { content: [{ type: "text" as const, text: errorText(e) + (roots ? `\n${copyLabels(roots)}` : "") }], isError: true };
       }
     }
   );

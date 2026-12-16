@@ -2,17 +2,12 @@ import { execFileSync } from "node:child_process";
 
 export interface PythonCommand {
   cmd: string;
-  /** Arguments that select the interpreter (e.g. ["-3"] for the py launcher). */
   args: string[];
   version: string;
 }
 
 let cached: PythonCommand | null | undefined;
 
-/**
- * First Python 3.11 or newer (the version CRF's CI runs): ENFUSION_PYTHON, then `py -3` on
- * Windows, then `python`, then `python3`. Cached per process; null when none is found.
- */
 export function findPython(): PythonCommand | null {
   if (cached !== undefined) return cached;
   const candidates: [string, string[]][] = [];
@@ -33,7 +28,6 @@ export function findPython(): PythonCommand | null {
         return (cached = { cmd, args, version: `${m[1]}.${m[2]}.${m[3]}` });
       }
     } catch {
-      // not installed or not runnable: try the next one
     }
   }
   return (cached = null);

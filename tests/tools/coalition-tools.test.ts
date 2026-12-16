@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,7 +9,6 @@ import { registerTools } from "../../src/server.js";
 import { loadConfig } from "../../src/config.js";
 import { serverInstructions } from "../../src/server-instructions.js";
 
-// loadConfig reads ~/.enfusion-mcp/config.json: point it at an empty folder so a real config cannot change the results.
 const home = vi.hoisted(() => ({ dir: "" }));
 vi.mock("node:os", async (orig) => {
   const actual = await orig<typeof import("node:os")>();
@@ -16,13 +16,12 @@ vi.mock("node:os", async (orig) => {
   return { ...actual, homedir: () => home.dir };
 });
 
-const NINE = [
-  "coalition_doctor", "mission_inspect", "mission_validate", "gearscript_inspect", "mission_names",
-  "mission_git", "mission_pr_draft", "mission_preflight", "server_params",
+const COALITION = [
+  "coalition_doctor", "coalition_pr_synopsis", "mission_border", "mission_inspect", "mission_validate", "gearscript_inspect", "mission_names",
+  "mission_git", "mission_pr_draft", "mission_preflight", "mission_qa_lint", "mission_test_addon", "server_params",
 ];
 const OFF_SENTENCE = "COALITION mission-making tools are off. If the user asks to enable them, set ENFUSION_COALITION_TOOLS=on";
 
-// Builds the server the way src/index.ts does, with ENFUSION_COALITION_TOOLS set to `setting` (unset when undefined).
 async function connect(setting?: string): Promise<{ names: string[]; instructions: string }> {
   const saved = process.env.ENFUSION_COALITION_TOOLS;
   if (setting === undefined) delete process.env.ENFUSION_COALITION_TOOLS;
@@ -45,15 +44,15 @@ async function connect(setting?: string): Promise<{ names: string[]; instruction
 }
 
 describe("ENFUSION_COALITION_TOOLS", () => {
-  it.each(["on", "ON", "1", "true"])("%s registers the nine COALITION tools", async (value) => {
+  it.each(["on", "ON", "1", "true"])("%s registers the COALITION tools", async (value) => {
     const { names } = await connect(value);
-    for (const n of NINE) expect(names, n).toContain(n);
+    for (const n of COALITION) expect(names, n).toContain(n);
   });
 
-  it.each([undefined, "", "off", "0", "false", "yes"])("%s leaves the nine off and every other tool as it is", async (value) => {
+  it.each([undefined, "", "off", "0", "false", "yes"])("%s leaves the opt-in tools off and every other tool as it is", async (value) => {
     const on = (await connect("on")).names;
     const off = (await connect(value)).names;
-    expect(off).toEqual(on.filter((n) => !NINE.includes(n)));
+    expect(off).toEqual(on.filter((n) => !COALITION.includes(n)));
     expect(off).toContain("log_watch");
     expect(off).toContain("script_errors");
     expect(off).toContain("mission_server");
@@ -89,4 +88,18 @@ describe("coalitionTools in the config file", () => {
     process.env.ENFUSION_COALITION_TOOLS = "on";
     expect(loadConfig().coalitionTools).toBe(true);
   });
+});
+
+it("README states the registered tool counts", async () => {
+  vi.stubEnv("ENFUSION_TOOLSET", "");
+  vi.stubEnv("ENFUSION_TOOLS", "");
+  vi.stubEnv("ENFUSION_RUNTIME_CALLS", "");
+  try {
+    const off = (await connect("off")).names;
+    const on = (await connect("on")).names;
+    const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+    expect(readme).toContain(`| ${off.length}, plus ${on.length - off.length} optional COALITION tools |`);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

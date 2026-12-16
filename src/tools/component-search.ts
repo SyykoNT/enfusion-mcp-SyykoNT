@@ -22,12 +22,10 @@ function formatComponentResult(result: ComponentSearchResult, verbose: boolean):
     lines.push(cls.description);
   }
 
-  // Event handlers
   if (eventHandlers.length > 0) {
     lines.push("");
     lines.push(`### Event Handlers (${eventHandlers.length})`);
     for (const handler of eventHandlers) {
-      // Find the full signature for this handler
       const allMethods = [...(cls.methods || []), ...(cls.protectedMethods || [])];
       const method = allMethods.find((m) => m.name === handler);
       if (method) {
@@ -40,7 +38,6 @@ function formatComponentResult(result: ComponentSearchResult, verbose: boolean):
   }
 
   if (verbose) {
-    // Non-event public methods
     const nonEventMethods = (cls.methods || []).filter((m) => !/^(EOn|On)[A-Z]/.test(m.name));
     if (nonEventMethods.length > 0) {
       const shown = nonEventMethods.slice(0, 10);
@@ -55,7 +52,6 @@ function formatComponentResult(result: ComponentSearchResult, verbose: boolean):
       }
     }
 
-    // Protected methods (non-event)
     const nonEventProtected = (cls.protectedMethods || []).filter((m) => !/^(EOn|On)[A-Z]/.test(m.name));
     if (nonEventProtected.length > 0) {
       const shown = nonEventProtected.slice(0, 10);
@@ -70,7 +66,6 @@ function formatComponentResult(result: ComponentSearchResult, verbose: boolean):
       }
     }
 
-    // Properties
     const properties = cls.properties || [];
     if (properties.length > 0) {
       const shown = properties.slice(0, 10);
@@ -85,7 +80,6 @@ function formatComponentResult(result: ComponentSearchResult, verbose: boolean):
       }
     }
 
-    // Children
     if (cls.children.length > 0) {
       const shown = cls.children.slice(0, 10);
       const suffix = cls.children.length > 10 ? ` ... and ${cls.children.length - 10} more` : "";
@@ -107,10 +101,11 @@ export function registerComponentSearch(server: McpServer, searchEngine: SearchE
     "component_search",
     {
       description:
-        "Search for Enfusion ScriptComponent descendants — the building blocks you attach to entities in prefabs. Filter by category (character, vehicle, weapon, damage, inventory, ai, ui, editor, camera, sound, general) and/or by event handler name (e.g., 'OnPlayerConnected', 'EOnFrame', 'OnDamage'). Use this when you need to find what component to attach to an entity to achieve specific functionality.",
+        "Search for Enfusion ScriptComponent descendants: the building blocks you attach to entities in prefabs. Filter by category (character, vehicle, weapon, damage, inventory, ai, ui, editor, camera, sound, general) and/or by event handler name (e.g., 'OnPlayerConnected', 'EOnFrame', 'OnDamage'). Use this when you need to find what component to attach to an entity to achieve specific functionality.",
       inputSchema: {
         query: z
           .string()
+          .max(512)
           .optional()
           .describe("Component name or keyword to search for"),
         category: z
@@ -167,7 +162,7 @@ export function registerComponentSearch(server: McpServer, searchEngine: SearchE
           content: [
             {
               type: "text",
-              text: `No components found${filterDesc}. Try broadening your search — use a shorter query, remove the category filter, or search without an event filter.`,
+              text: `No components found${filterDesc}. Try broadening your search: use a shorter query, remove the category filter, or search without an event filter.`,
             },
           ],
         };

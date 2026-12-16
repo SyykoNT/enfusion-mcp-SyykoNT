@@ -1,12 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { existsSync } from "node:fs";
-import { relative, extname } from "node:path";
+import { relative } from "node:path";
 import type { Config } from "../config.js";
 import { validateProjectPath } from "../utils/safe-path.js";
 import { PakVirtualFS } from "../pak/vfs.js";
 import { resolveGameDataPath } from "../utils/game-paths.js";
-import { listDirectory, getFileType, formatSize } from "../utils/dir-listing.js";
+import { listDirectory, matchesPattern, getFileType, formatSize } from "../utils/dir-listing.js";
 import { logger } from "../utils/logger.js";
 
 export function registerGameBrowse(server: McpServer, config: Config): void {
@@ -26,8 +26,9 @@ export function registerGameBrowse(server: McpServer, config: Config): void {
           ),
         pattern: z
           .string()
+          .max(256)
           .optional()
-          .describe("File extension filter (e.g., '*.et', '*.xob', '*.c')"),
+          .describe("File name filter, * matches anything (e.g., '*.et', '*Arland*', 'BTR*.et')"),
       },
     },
     async ({ path: subPath, pattern }) => {
@@ -53,21 +54,16 @@ export function registerGameBrowse(server: McpServer, config: Config): void {
           ? listDirectory(targetPath, pattern)
           : [];
 
-        // Merge entries from .pak archives
         try {
           const pakVfs = PakVirtualFS.get(config.gamePath);
           if (pakVfs) {
-            const virtualPath = subPath || "";
+            const virtualPath = relative(basePath, targetPath);
             const pakEntries = pakVfs.listDir(virtualPath);
             const existing = new Set(entries.map((e) => e.name.toLowerCase()));
 
             for (const pe of pakEntries) {
               if (existing.has(pe.name.toLowerCase())) continue;
-              if (pattern && !pe.isDirectory) {
-                const ext = extname(pe.name).toLowerCase();
-                const patternExt = pattern.startsWith("*") ? pattern.slice(1) : pattern;
-                if (ext !== patternExt.toLowerCase()) continue;
-              }
+              if (pattern && !pe.isDirectory && !matchesPattern(pe.name, pattern)) continue;
               entries.push({
                 name: pe.name,
                 isDirectory: pe.isDirectory,
@@ -80,7 +76,6 @@ export function registerGameBrowse(server: McpServer, config: Config): void {
           logger.debug(`PAK VFS unavailable for game_browse: ${e}`);
         }
 
-        // Re-sort after merging
         entries.sort((a, b) => {
           if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
           return a.name.localeCompare(b.name);

@@ -1,18 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, cpSync, readdirSync, statSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, cpSync, readdirSync, statSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { createTuningServer } from "../../src/tuning-server/server.js";
+import type { Config } from "../../src/config.js";
 
-// Every path the server hands to writeFileSync, so a test can prove the vehicle .et is the only one.
+const config = { projectPath: tmpdir(), gamePath: join(tmpdir(), "no-game"), workbenchPath: join(tmpdir(), "no-tools") } as Config;
+
 const fsWrites = vi.hoisted(() => ({
   paths: [] as string[],
   renames: [] as string[][],
   renameError: null as (Error & { code?: string }) | null,
-  /** Thrown once by the next read of this exact path. */
   readError: null as { path: string; error: Error & { code?: string } } | null,
+  rmError: null as { path: string; error: Error & { code?: string } } | null,
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
@@ -27,8 +30,20 @@ vi.mock("node:fs", async (importOriginal) => {
       return fs.readFileSync(...args);
     }) as typeof fs.readFileSync,
     writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
-      fsWrites.paths.push(String(args[0]));
+      if (typeof args[0] !== "number") fsWrites.paths.push(String(args[0]));
       return fs.writeFileSync(...args);
+    },
+    rmSync: (...args: Parameters<typeof fs.rmSync>) => {
+      const fail = fsWrites.rmError;
+      if (fail && String(args[0]) === fail.path) {
+        fsWrites.rmError = null;
+        throw fail.error;
+      }
+      return fs.rmSync(...args);
+    },
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      if (args[1] !== undefined && args[1] !== "r") fsWrites.paths.push(String(args[0]));
+      return fs.openSync(...args);
     },
     renameSync: (from: string, to: string) => {
       fsWrites.renames.push([String(from), String(to)]);
@@ -44,10 +59,8 @@ const P94_REL = "Prefabs/Vehicles/Wheeled/P94/P94.et";
 const FRONT = "4D8B26DF957A8E1C";
 const REAR = "4D8B26DF8CF2F3D8";
 
-/** The sibling the server writes first and then renames over the target. */
 const tmpOf = (p: string) => join(dirname(p), `.${basename(p)}.tuning-tmp`);
 
-/** Every file under a folder with its bytes. */
 function snapshot(root: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
   for (const rel of readdirSync(root, { recursive: true }) as string[]) {
@@ -62,25 +75,25 @@ describe("tuning server POST writes the 1.9 blocks", () => {
   let etPath: string;
   let baseUrl: string;
   let server: ReturnType<typeof createTuningServer>;
+  const notify = vi.fn(async () => null);
 
   const post = (rel: string, body: string) =>
     fetch(`${baseUrl}/api/vehicles/${rel}`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
   const postChanges = (changes: unknown, rel = REL) => post(rel, JSON.stringify({ changes }));
 
   beforeEach(async () => {
-    // The whole vanilla fixture tree, .conf files included, becomes the addon, so a write
-    // to any referenced conf would show up in the snapshot.
     addonDir = mkdtempSync(join(tmpdir(), "tuner-write-"));
     cpSync(VANILLA, addonDir, { recursive: true });
     etPath = join(addonDir, ...REL.split("/"));
-    // The checkout may have turned the fixture into CRLF; the LF case is the vanilla one.
     writeFileSync(etPath, readFileSync(etPath, "utf-8").replace(/\r\n/g, "\n"));
-    server = createTuningServer(addonDir, undefined, true);
+    server = createTuningServer(config, addonDir, undefined, true, notify);
+    notify.mockClear();
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     fsWrites.paths.length = 0;
     fsWrites.renames.length = 0;
     fsWrites.renameError = null;
+    fsWrites.rmError = null;
   });
 
   afterEach(async () => {
@@ -114,7 +127,6 @@ describe("tuning server POST writes the 1.9 blocks", () => {
     expect(res.status, body.message).toBe(200);
     expect(body.written).toContain("Differential Diff_02 in axle 4D8B26DF8CF2F3D8.Ratio");
 
-    // The new text goes to a sibling temp file, then replaces the .et in one rename.
     expect(fsWrites.paths).toEqual([tmpOf(etPath)]);
     expect(fsWrites.renames).toEqual([[tmpOf(etPath), etPath]]);
     const after = snapshot(addonDir);
@@ -128,7 +140,6 @@ describe("tuning server POST writes the 1.9 blocks", () => {
     expect(text).not.toMatch(/^\s*[A-Za-z]\w*\s+-?[\d.]+[eE][+-]?\d+\s*$/m);
   });
 
-  // Bodies the tuner page sent, captured in the browser against a temp copy of this fixture.
   it("accepts a body captured from the tuner page, and the page's missing-block body gets the 409 text", async () => {
     const captured =
       '{"changes":{"tyreModel":{"top":{"NominalLoad":5100}},"engine":{"MaxPower":95},"axles":[{"axle":"4D8B26DF957A8E1C","tyre":{"Roughness":0.2},' +
@@ -154,7 +165,6 @@ describe("tuning server POST writes the 1.9 blocks", () => {
 
   it("409 for a block the .et lacks, names it, and leaves the file's bytes alone (all or nothing)", async () => {
     const before = readFileSync(etPath);
-    // The Engine block exists; the TyreModel Longitudinal sub-block is only in the conf.
     const res = await postChanges({ engine: { MaxPower: 95 }, tyreModel: { Longitudinal: { PCX1: 1.6 } } });
     const body = await res.json();
     expect(res.status).toBe(409);
@@ -236,10 +246,36 @@ describe("tuning server POST writes the 1.9 blocks", () => {
     const res = await postChanges({ engine: { MaxPower: 95 } });
     const body = await res.json();
     expect(res.status).toBe(409);
-    expect(body.message).toContain("locked");
-    expect(body.message).toContain("Nothing was changed");
+    expect(body.message).toBe(`${REL} is locked or read-only (Workbench may have it open), so it was not replaced. Nothing was changed.`);
     expect(readFileSync(etPath).equals(before)).toBe(true);
+    expect(fsWrites.paths).toEqual([tmpOf(etPath)]);
     expect(readdirSync(dirname(etPath)).filter((n) => n.endsWith(".tuning-tmp"))).toEqual([]);
+  });
+
+  async function postWithStuckTemp(code: string) {
+    fsWrites.renameError = Object.assign(new Error(`${code}: rename failed`), { code });
+    fsWrites.rmError = { path: tmpOf(etPath), error: Object.assign(new Error("EPERM: unlink"), { code: "EPERM" }) };
+    const before = readFileSync(etPath);
+    const res = await postChanges({ engine: { MaxPower: 95 } });
+    const { message } = await res.json();
+    expect(fsWrites.rmError).toBeNull();
+    expect(message).toContain(`The temp file ${tmpOf(etPath)} could not be removed.`);
+    expect(message).toContain("not replaced");
+    expect(message).not.toContain("Nothing was changed");
+    expect(readFileSync(etPath).equals(before)).toBe(true);
+    expect(statSync(tmpOf(etPath)).isFile()).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+    return { status: res.status, message: message as string };
+  }
+
+  it.each(["EPERM", "EBUSY", "EACCES"])("409 naming the leftover temp file when the rename fails with %s and the cleanup fails", async (code) => {
+    expect((await postWithStuckTemp(code)).status).toBe(409);
+  });
+
+  it("500 naming the leftover temp file when a non-lock failure is followed by a failed cleanup", async () => {
+    const { status, message } = await postWithStuckTemp("EIO");
+    expect(status).toBe(500);
+    expect(message).toContain("EIO: rename failed");
   });
 
   it.each(["EBUSY", "EPERM", "EACCES"])("409 saying the file is locked when the read before the write fails with %s", async (code) => {
@@ -260,7 +296,7 @@ describe("tuning server POST writes the 1.9 blocks", () => {
     expect((await postChanges({ engine: { MaxPower: 95 } })).status).toBe(500);
   });
 
-  it("400 for a colon inside the route path (B-073)", async () => {
+  it("400 for a colon inside the route path", async () => {
     const res = await postChanges({ engine: { MaxPower: 95 } }, `${REL}:stream.et`);
     expect(res.status).toBe(400);
     expect((await res.json()).message).toContain("Invalid vehicle path");

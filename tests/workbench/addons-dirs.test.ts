@@ -1,28 +1,35 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { owned, stubLaunch } from "../helpers/launch.js";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHmac } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 import type { SearchEngine } from "../../src/index/search-engine.js";
 import type { PatternLibrary } from "../../src/patterns/loader.js";
 
-// A fake home first: instance files and the Workbench profile land in temp folders.
 const home = mkdtempSync(join(tmpdir(), "emcp-ad-home-"));
 process.env.USERPROFILE = process.env.HOME = home;
 
-// Nothing real starts: spawn is a recorded stub that exits at once, and no Workbench counts as running.
 const sys = vi.hoisted(() => ({ spawned: [] as string[][] }));
+vi.mock("../../src/utils/held-files.js", async (orig) => (await import("../helpers/held-by-looks.js")).heldByLooks(orig));
 vi.mock("node:child_process", async (orig) => ({
   ...(await orig<typeof import("node:child_process")>()),
   spawn: vi.fn((exe: string, args: string[]) => {
-    if (/ArmaReforgerWorkbenchSteamDiag.exe$/.test(exe)) sys.spawned.push(args); // not the watchdog process the launch also starts
-    return { pid: 4242, unref: () => {}, kill: () => {}, on: (ev: string, cb: (code: number) => void) => { if (ev === "close") setTimeout(() => cb(0)); } };
+    if (/ArmaReforgerWorkbenchSteamDiag.exe$/.test(exe)) sys.spawned.push(args);
+    const child = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, unref: () => {}, kill: () => {} });
+    setTimeout(() => child.emit("close", 0, null));
+    return child;
   }),
 }));
 vi.mock("../../src/utils/process.js", async (orig) => ({
   ...(await orig<typeof import("../../src/utils/process.js")>()),
   findPids: () => [],
+  processInfoAsync: async (pid: number) => ({ pid, ppid: 1, cmd: "", created: Date.now() }),
+  processInfo: (pid: number) => ({ pid, ppid: 1, cmd: "", created: 1 }),
+  launchProcessSnapshot: async () => [],
   workbenchCommandLines: () => [],
   sleep: async () => {},
 }));
@@ -34,16 +41,20 @@ vi.mock("../../src/watchdog/crash-sweep.js", async (orig) => ({
   ...(await orig<typeof import("../../src/watchdog/crash-sweep.js")>()),
   saveCrashFolders: vi.fn(() => ({ saved: [], errors: [], capped: false })),
 }));
-// The dialog probe is a stub: the real one reads real windows with PowerShell.
 vi.mock("../../src/watchdog/probe.js", async (orig) => ({
   ...(await orig<typeof import("../../src/watchdog/probe.js")>()),
   probeDialogs: vi.fn(async () => []),
 }));
 
-// cli first: it and the config import each other through game-paths, and the mocks above bind in this order
+vi.mock("../../src/workbench/launch-preflight.js", async (orig) => {
+  const m = await orig<typeof import("../../src/workbench/launch-preflight.js")>();
+  m.probe.platform = "linux";
+  return m;
+});
 const { checkPackOutput, runWorkbench, compileAddon, packAddon } = await import("../../src/workbench/cli.js");
 const { WorkbenchClient } = await import("../../src/workbench/client.js");
 const { registerWbLaunch } = await import("../../src/tools/wb-launch.js");
+const { WORKBENCH_INSTANCES, grantMatches, readInstance, pidInstanceFile } = await import("../../src/utils/instances.js");
 const { registerMod } = await import("../../src/tools/mod.js");
 
 type Reply = { isError?: boolean; content: { text: string }[] };
@@ -65,10 +76,13 @@ function addon(parent: string, name: string, guid: string): string {
   return dir;
 }
 const gprojOf = (dir: string) => join(dir, "addon.gproj");
-/** The folder after "-addonsDir" in a recorded command line. */
+function profileAddon(projects: string): string {
+  const dir = addon(projects, "Only", OTHER);
+  cpSync(new URL("../../mod/Scripts/WorkbenchGame/EnfusionMCP", import.meta.url), join(dir, "Scripts", "WorkbenchGame", "EnfusionMCP"), { recursive: true });
+  return gprojOf(dir);
+}
 const addonsDirArg = (args: string[]) => args[args.indexOf("-addonsDir") + 1];
 
-/** The shape of the plan: the configured -addonsDir ("projects") holds one copy of Base, the "mission" folder holds the one to open. */
 function world() {
   const base = fresh();
   const projects = join(base, "projects"), mission = join(base, "mission");
@@ -80,9 +94,8 @@ function world() {
   return { base, projects, mission, opened, gproj: gprojOf(opened), config };
 }
 
-/** A client whose NET API is down until the spawn, then answers (the first `down` pings fail). */
-function client(config: Config, down = 2) {
-  const c = new WorkbenchClient("127.0.0.1", 1, config);
+function client(config: Config, down = 0) {
+  const c = stubLaunch(new WorkbenchClient("127.0.0.1", 1, config));
   const raw = vi.spyOn(c as unknown as { rawCall: () => Promise<unknown> }, "rawCall").mockResolvedValue({});
   for (let i = 0; i < down; i++) raw.mockRejectedValueOnce(new Error("refused"));
   return c;
@@ -98,8 +111,107 @@ function modTool(config: Config): Handler {
   return h;
 }
 
+const refusal = (bad: string) => `addonsDirs must be existing absolute folders (not a drive root; on Windows with a drive letter, such as C:\\Mods) without quotes or commas: ${bad}`;
+const badEntries: [string, (folder: string) => string][] = [
+  ["an empty entry", () => ""],
+  ["a file", (d) => { const f = join(d, "f.txt"); writeFileSync(f, ""); return f; }],
+  ...(process.platform === "win32"
+    ? ([
+        ["a root-relative path", (d) => d.slice(2)],
+        ["three leading backslashes", (d) => `\\\\${d.slice(2)}`],
+      ] as [string, (folder: string) => string][])
+    : []),
+];
+
 beforeEach(() => {
   sys.spawned = [];
+});
+
+describe("profile launch proof", () => {
+  it.each([
+    ["one", undefined, undefined, undefined, "none"],
+    ["two", undefined, "operator-grant", "caller-grant", "caller-grant"],
+    ["one", "1", "operator-grant", undefined, "operator-grant"],
+    ["two", "1", "operator-grant", "operator-grant", "operator-grant"],
+    [undefined, "1", undefined, "caller-grant", undefined],
+    [undefined, "yes", undefined, "caller-grant", undefined],
+  ])("records only the selected digest: %s %s %s %s", async (profile, required, trusted, grant, selected) => {
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT_REQUIRED", required);
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT", trusted);
+    const log = vi.spyOn(console, "error");
+    try {
+      const w = world();
+      const config = { ...w.config, profile, writeRoots: [w.projects] };
+      const result = await launchTool(config, client(config))({ grant, gprojPath: profile ? profileAddon(w.projects) : gprojOf(addon(w.projects, "Only", OTHER)) });
+      expect(result.isError, result.content[0].text).not.toBe(true);
+      const record = readInstance(pidInstanceFile(WORKBENCH_INSTANCES, 4242));
+      expect(record?.pid).toBe(4242);
+      if (selected && selected !== "none") {
+        expect(record?.grantSalt).toMatch(/^[a-f0-9]{32}$/);
+        expect(record?.grantHash).toBe(createHmac("sha256", Buffer.from(record!.grantSalt!, "hex")).update(selected).digest("hex"));
+      } else {
+        expect(record?.grantSalt).toBeUndefined();
+        expect(record?.grantHash).toBe(selected);
+      }
+      expect(grantMatches(record!, selected === "none" ? undefined : selected)).toBe(selected !== undefined);
+      expect(grantMatches(record!, "wrong-proof")).toBe(false);
+      expect(grantMatches(record!, undefined)).toBe(selected === "none");
+      for (const secret of ["operator-grant", "caller-grant"]) expect(JSON.stringify([record, result, sys.spawned, log.mock.calls])).not.toContain(secret);
+    } finally { log.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
+  it("uses a fresh salt on repeat launches with the same proof", async () => {
+    const w = world();
+    const config = { ...w.config, profile: "one", writeRoots: [w.projects] };
+    const args = { grant: "same-proof", gprojPath: profileAddon(w.projects) };
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT_REQUIRED", undefined);
+    try {
+      const records = [];
+      for (let i = 0; i < 2; i++) {
+        expect((await launchTool(config, client(config))(args)).isError).not.toBe(true);
+        const record = readInstance(pidInstanceFile(WORKBENCH_INSTANCES, 4242))!;
+        expect(grantMatches(record, args.grant)).toBe(true);
+        expect(grantMatches(record, "different")).toBe(false);
+        records.push(record);
+      }
+      expect(records[0].grantSalt).not.toBe(records[1].grantSalt);
+      expect(records[0].grantHash).not.toBe(records[1].grantHash);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    [" 1 ", "on"], ["1", "on"], ["0", "off"], ["", "off"], [undefined, "off"],
+    ["true", "invalid"], ["yes", "invalid"], ["2", "invalid"],
+  ])("parses the required setting: %s is %s", async (value, mode) => {
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT_REQUIRED", value);
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT", undefined);
+    try {
+      const w = world();
+      const config = { ...w.config, profile: "one", writeRoots: [w.projects] };
+      const r = await launchTool(config, client(config))({ gprojPath: profileAddon(w.projects) });
+      if (mode === "off") expect(r.isError).not.toBe(true);
+      else {
+        expect(r.isError).toBe(true);
+        expect(r.content[0].text).toContain(mode === "invalid" ? "ENFUSION_WORKBENCH_GRANT_REQUIRED" : "Set the server's Workbench grant");
+        expect(sys.spawned).toHaveLength(0);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([undefined, "", "operator-grant"])("refuses before any probe or start: %s", async (trusted) => {
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT_REQUIRED", "1");
+    vi.stubEnv("ENFUSION_WORKBENCH_GRANT", trusted);
+    const log = vi.spyOn(console, "error");
+    try {
+      const config = { ...world().config, profile: "one" };
+      const c = client(config);
+      const checks = [vi.spyOn(c, "ping"), vi.spyOn(c, "laneState"), vi.spyOn(c, "startLock"), vi.spyOn(c, "ensureRunning")];
+      const r = await launchTool(config, c)({ grant: "caller-grant" });
+      expect(r.isError).toBe(true);
+      for (const check of checks) expect(check).not.toHaveBeenCalled();
+      expect(JSON.stringify([r, log.mock.calls])).not.toMatch(/operator-grant|caller-grant/);
+    } finally { log.mockRestore(); vi.unstubAllEnvs(); }
+  });
 });
 
 describe("wb_launch addonsDirs", () => {
@@ -117,7 +229,7 @@ describe("wb_launch addonsDirs", () => {
 
   it("reaches -addonsDir on the standalone-addon fallback too", async () => {
     const w = world();
-    const config = { ...w.config, projectPath: fresh() } as Config; // no addon to open: the fallback addon is used
+    const config = { ...w.config, projectPath: fresh() } as Config;
     const r = await launchTool(config, client(config))({ addonsDirs: [w.mission] });
     expect(r.isError).toBeUndefined();
     expect(sys.spawned[0]).toContain("-gproj");
@@ -140,19 +252,31 @@ describe("wb_launch addonsDirs", () => {
     const w = world();
     const r = await launchTool(w.config, client(w.config))({ gprojPath: w.gproj, addonsDirs: [bad] });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toBe(`addonsDirs must be existing absolute folders without quotes or commas: ${bad}`);
+    expect(r.content[0].text.replace(/\n\nCause: .*/, "")).toBe(refusal(bad));
     expect(sys.spawned).toEqual([]);
+  });
+
+  it.each(badEntries)("refuses %s before anything is started or written", async (_name, make) => {
+    const w = world();
+    const bad = make(w.mission);
+    const c = client(w.config);
+    const ensure = vi.spyOn(c, "ensureRunning");
+    const r = await launchTool(w.config, c)({ gprojPath: w.gproj, addonsDirs: [bad] });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text.replace(/\n\nCause: .*/, "")).toBe(refusal(bad));
+    expect(ensure).not.toHaveBeenCalled();
+    expect(sys.spawned).toEqual([]);
+    expect(existsSync(join(w.opened, "Scripts"))).toBe(false);
   });
 
   it("starts nothing and says addonsDirs was not applied when Workbench already answers", async () => {
     const w = world();
-    const c = client(w.config, 0);
-    const ensure = vi.spyOn(c, "ensureRunning");
+    const c = client(w.config);
+    c.laneState = async () => owned(1);
     vi.spyOn(c, "answeringWorkbench").mockResolvedValue({ line: "Workbench PID 1 has this project open." });
     const r = await launchTool(w.config, c)({ gprojPath: w.gproj, addonsDirs: [w.mission] });
     expect(r.isError).toBeUndefined();
     expect(r.content[0].text).toContain("addonsDirs was not applied");
-    expect(ensure).not.toHaveBeenCalled();
     expect(sys.spawned).toEqual([]);
     const plain = await launchTool(w.config, c)({ gprojPath: w.gproj });
     expect(plain.content[0].text).not.toContain("addonsDirs was not applied");
@@ -160,21 +284,22 @@ describe("wb_launch addonsDirs", () => {
 
   it("says addonsDirs was not applied when the client finds Workbench up at the start of the launch", async () => {
     const w = world();
-    const c = client(w.config, 0);
+    const c = client(w.config);
+    c.laneState = async () => owned(1);
     vi.spyOn(c, "answeringWorkbench").mockResolvedValue({ line: "same project" });
-    expect(await c.ensureRunning(w.gproj, false, undefined, [w.mission])).toContain("addonsDirs was not applied");
-    expect(await c.ensureRunning(w.gproj)).toBeUndefined();
+    expect((await c.ensureRunning(w.gproj, false, undefined, [w.mission])).note).toContain("addonsDirs was not applied");
+    expect((await c.ensureRunning(w.gproj)).note).toBeUndefined();
     expect(sys.spawned).toEqual([]);
   });
 
   it("a call that joins a launch already in flight starts nothing and says addonsDirs was not applied", async () => {
     const w = world();
-    const c = client(w.config, 1);
+    const c = client(w.config);
     const first = c.ensureRunning(w.gproj, false, undefined, [w.mission]);
     const second = c.ensureRunning(w.gproj, false, undefined, [fresh()]);
     const joined = await Promise.all([first, second]);
-    expect(joined[0] ?? "").not.toContain("addonsDirs was not applied");
-    expect(joined[1]).toContain("addonsDirs was not applied");
+    expect(joined[0].note ?? "").not.toContain("addonsDirs was not applied");
+    expect(joined[1].note).toContain("addonsDirs was not applied");
     expect(sys.spawned.length).toBe(1);
     expect(addonsDirArg(sys.spawned[0])).toBe(w.mission);
   });
@@ -216,8 +341,19 @@ describe("mod addonsDirs", () => {
     expect(existsSync(outputPath)).toBe(false);
     const bad = await modTool(w.config)({ action: "compile", gprojPath: w.gproj, addonsDirs: ["relative/dir"] });
     expect(bad.isError).toBe(true);
-    expect(bad.content[0].text).toBe("addonsDirs must be existing absolute folders without quotes or commas: relative/dir");
+    expect(bad.content[0].text).toBe(refusal("relative/dir"));
     expect(sys.spawned).toEqual([]);
+  });
+
+  it.each(badEntries)("pack refuses %s before Workbench starts or anything is written", async (_name, make) => {
+    const w = world();
+    const bad = make(w.mission);
+    const outputPath = join(w.base, "out");
+    const r = await modTool(w.config)({ action: "pack", gprojPath: w.gproj, outputPath, addonsDirs: [bad] });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toBe(refusal(bad));
+    expect(sys.spawned).toEqual([]);
+    expect(existsSync(outputPath)).toBe(false);
   });
 
   it("checkPackOutput counts the call's folders next to the configured ones", () => {
@@ -235,7 +371,7 @@ describe("the launched .gproj and mod compile without a path", () => {
     const w = world();
     const config = { ...w.config } as Config;
     await launchTool(config, client(config))({ gprojPath: w.gproj, addonsDirs: [w.mission] });
-    expect(config.defaultMod).toBe("Base"); // unchanged: the folder name, which is also the projects copy's
+    expect(config.defaultMod).toBe("Base");
     expect(config.launchedGproj).toBe(resolve(w.gproj));
     const launches = sys.spawned.length;
 
@@ -245,7 +381,6 @@ describe("the launched .gproj and mod compile without a path", () => {
     expect(r.content[0].text).toContain("Pass gprojPath");
     expect(sys.spawned.length).toBe(launches);
 
-    // a path, or the addon name, still works
     await modTool(config)({ action: "compile", gprojPath: w.gproj, addonsDirs: [w.mission] });
     expect(sys.spawned.length).toBe(launches + 1);
   });
@@ -264,12 +399,11 @@ describe("the launched .gproj and mod compile without a path", () => {
   it("is cleared by a fresh launch without a path, kept when a running Workbench is shared", async () => {
     const config = { launchedGproj: "C:\\m\\A\\addon.gproj" } as Config;
     const c = new WorkbenchClient("127.0.0.1", 1);
-    c.ping = async () => true;
-    c.answeringWorkbench = async () => ({ line: "shared" });
+    c.ensureRunning = async () => ({ outcome: "already-running", line: "shared" });
+    c.probeMode = async () => "edit";
     await launchTool(config, c)({});
     expect(config.launchedGproj).toBe("C:\\m\\A\\addon.gproj");
-    c.ping = async () => false;
-    c.ensureRunning = async () => undefined;
+    c.ensureRunning = async () => ({ outcome: "launched" });
     await launchTool(config, c)({});
     expect(config.launchedGproj).toBeUndefined();
   });

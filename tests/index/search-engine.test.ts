@@ -46,14 +46,12 @@ describe("SearchEngine", () => {
   describe("getClassTree", () => {
     it("finds ancestors of GenericEntity", () => {
       const tree = engine.getClassTree("GenericEntity");
-      // GenericEntity should have IEntity as ancestor
       expect(tree.ancestors).toContain("IEntity");
     });
 
     it("finds descendants of IEntity", () => {
       const tree = engine.getClassTree("IEntity");
       expect(tree.descendants.length).toBeGreaterThan(0);
-      // GenericEntity should be a descendant
       expect(tree.descendants).toContain("GenericEntity");
     });
 
@@ -68,9 +66,7 @@ describe("SearchEngine", () => {
     it("returns chain for GenericEntity", () => {
       const chain = engine.getInheritanceChain("GenericEntity");
       expect(chain.length).toBeGreaterThanOrEqual(2);
-      // Last element is the class itself
       expect(chain[chain.length - 1]).toBe("GenericEntity");
-      // Should contain Managed somewhere before it (actual scraped hierarchy)
       expect(chain).toContain("Managed");
       const managedIdx = chain.indexOf("Managed");
       const genericIdx = chain.indexOf("GenericEntity");
@@ -86,11 +82,8 @@ describe("SearchEngine", () => {
   describe("getComponents", () => {
     it("returns ScriptComponent subclasses", () => {
       const components = engine.getComponents();
-      // There should be ScriptComponent subclasses in the index
-      // (may be 0 if ScriptComponent has no direct children in scraped data)
       expect(components).toBeDefined();
       expect(Array.isArray(components)).toBe(true);
-      // Each result should be a valid ClassInfo
       for (const comp of components.slice(0, 5)) {
         expect(comp.name).toBeTruthy();
         expect(comp.source).toBeDefined();
@@ -144,7 +137,6 @@ describe("SearchEngine", () => {
     it("returns array for any query", () => {
       const results = engine.searchEnums("weapon");
       expect(Array.isArray(results)).toBe(true);
-      // Each result should name its container: a class, or a group for global enums
       for (const r of results.slice(0, 3)) {
         expect(r.className || r.classGroup).toBeTruthy();
         expect(r.enumInfo).toBeDefined();
@@ -162,10 +154,8 @@ describe("SearchEngine", () => {
     });
 
     it("finds enum-like classes by property/value name", () => {
-      // SCR_SoundEvent has properties like SOUND_*
       const results = engine.searchEnums("SOUND_CP");
       expect(results.length).toBeGreaterThan(0);
-      // Should reference SCR_SoundEvent
       expect(results.some((r) => r.className === "SCR_SoundEvent")).toBe(true);
     });
 
@@ -192,11 +182,9 @@ describe("SearchEngine", () => {
 
   describe("searchAny", () => {
     it("includes class, method, enum, and property result types", () => {
-      // searchAny should accept all result types without errors
       const results = engine.searchAny("entity");
       expect(Array.isArray(results)).toBe(true);
       expect(results.length).toBeGreaterThan(0);
-      // Each result should have a valid type
       for (const r of results) {
         expect(["class", "method", "enum", "property"]).toContain(r.type);
       }
@@ -206,13 +194,10 @@ describe("SearchEngine", () => {
   describe("getInheritedMembersLimited", () => {
     it("returns members from only the nearest N parents", () => {
       const chain = engine.getInheritanceChain("GenericEntity");
-      // GenericEntity should have multiple ancestors
       expect(chain.length).toBeGreaterThanOrEqual(2);
 
       const limited = engine.getInheritedMembersLimited("GenericEntity", 1);
-      // parentClassNames should have at most 1 entry
       expect(limited.parentClassNames.length).toBeLessThanOrEqual(1);
-      // All methods should come from the same class
       const uniqueClasses = new Set(limited.methods.map((m) => m.className));
       expect(uniqueClasses.size).toBeLessThanOrEqual(1);
     });
@@ -221,7 +206,6 @@ describe("SearchEngine", () => {
       const chain = engine.getInheritanceChain("GenericEntity");
       if (chain.length >= 3) {
         const limited = engine.getInheritedMembersLimited("GenericEntity", 3);
-        // First parentClassName should be the immediate parent
         expect(limited.parentClassNames[0]).toBe(chain[chain.length - 2]);
       }
     });
@@ -267,7 +251,6 @@ describe("SearchEngine", () => {
     it("returns full content without truncation", () => {
       const page = engine.getWikiPage("Conflict");
       expect(page).toBeDefined();
-      // Conflict is 6688 chars — well above the old 2000 truncation limit
       expect(page!.content.length).toBeGreaterThan(2000);
     });
   });
@@ -343,7 +326,6 @@ describe("SearchEngine", () => {
     it("combines query + category + event filters", () => {
       const queryOnly = engine.searchComponents({ query: "character" });
       const combined = engine.searchComponents({ query: "character", category: "character" });
-      // Combined filter should be a subset of query-only results
       expect(combined.length).toBeLessThanOrEqual(queryOnly.length);
       for (const r of combined) {
         expect(r.categories).toContain("character");
@@ -365,7 +347,6 @@ describe("SearchEngine", () => {
       expect(results.length).toBeGreaterThan(0);
       for (const r of results) {
         expect(r.categories).toContain("vehicle");
-        // not every component follows the *Component naming (e.g. CarControllerComponent_B)
         expect(r.component.name).toBeTruthy();
       }
     });
@@ -373,6 +354,21 @@ describe("SearchEngine", () => {
     it("includes component index in stats", () => {
       const stats = engine.getStats();
       expect(stats.totalComponents).toBeGreaterThan(100);
+    });
+
+    it("finds the exact class of the asked source", () => {
+      const names = engine.searchComponents({ query: "RplComponent", source: "enfusion" }).map((r) => `${r.component.source}:${r.component.name}`);
+      expect(names).toContain("enfusion:RplComponent");
+    });
+
+    it("puts AI components in the ai category", () => {
+      for (const name of ["AIKnowledgeComponent", "AICharacterMovementComponent"]) {
+        expect(engine.searchComponents({ query: name, category: "ai" }).map((r) => r.component.name), name).toContain(name);
+      }
+    });
+
+    it("does not offer a behavior tree task as a component", () => {
+      expect(engine.searchComponents({ query: "SCR_AIGetSmartActionComponent" }).map((r) => r.component.name)).not.toContain("SCR_AIGetSmartActionComponent");
     });
 
     it("filters by source", () => {
@@ -394,7 +390,6 @@ describe("SearchEngine", () => {
       expect(Array.isArray(inherited.methods)).toBe(true);
       expect(inherited.properties).toBeDefined();
       expect(inherited.enums).toBeDefined();
-      // GenericEntity inherits from IEntity which should have methods
       if (inherited.methods.length > 0) {
         expect(inherited.methods[0].className).toBeTruthy();
         expect(inherited.methods[0].method).toBeDefined();

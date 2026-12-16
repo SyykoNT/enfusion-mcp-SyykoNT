@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus } from "../workbench/status.js";
 
@@ -8,10 +9,9 @@ export function registerWbTerrain(server: McpServer, client: WorkbenchClient): v
     "wb_terrain",
     {
       description:
-        "Query terrain information. Get the terrain height at a world coordinate or get the world bounds (min/max extents).",
+        "Default action: getBounds. Query terrain information. Get the terrain height at a world coordinate or get the world bounds (min/max extents).",
       inputSchema: {
-        action: z
-          .enum(["getHeight", "getBounds"])
+        action: actionArg(["getHeight", "getBounds"], "getBounds")
           .describe("Action: getHeight (sample terrain Y at x,z) or getBounds (world extents)"),
         x: z
           .number()
@@ -37,8 +37,6 @@ export function registerWbTerrain(server: McpServer, client: WorkbenchClient): v
           };
         }
 
-        // Send x/z as strings — Enfusion RegV for float ignores JSON integers
-        // (no decimal point), so "6400" as a number → 0.0, but "6400" as a string → parsed via ToFloat()
         const params: Record<string, unknown> = { action };
         if (x !== undefined) params.x = String(x);
         if (zCoord !== undefined) params.z = String(zCoord);
@@ -57,7 +55,6 @@ export function registerWbTerrain(server: McpServer, client: WorkbenchClient): v
           };
         }
 
-        // getBounds
         const lines = ["**World Bounds**\n"];
         if (result.minX !== undefined) lines.push(`- **Min X:** ${result.minX}`);
         if (result.minZ !== undefined) lines.push(`- **Min Z:** ${result.minZ}`);
@@ -67,7 +64,6 @@ export function registerWbTerrain(server: McpServer, client: WorkbenchClient): v
         if (result.sizeZ !== undefined) lines.push(`- **Size Z:** ${result.sizeZ}`);
         if (result.gridSize !== undefined) lines.push(`- **Grid Size:** ${result.gridSize}`);
 
-        // Fallback if the response has different keys
         if (lines.length === 1) {
           lines.push(JSON.stringify(result, null, 2));
         }

@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus, ensureMode } from "../workbench/status.js";
 
@@ -8,17 +9,18 @@ export function registerWbScriptEditor(server: McpServer, client: WorkbenchClien
     "wb_script_editor",
     {
       description:
-        "Interact with the Workbench Script Editor. Get the current file, read/write individual lines, insert new lines, remove lines, or get the total line count.",
+        "Default action: getCurrentFile. Interact with the Workbench Script Editor. Get the current file, read/write individual lines, insert new lines, remove lines, or get the total line count.",
       inputSchema: {
-        action: z
-          .enum(["getCurrentFile", "getLine", "setLine", "insertLine", "removeLine", "getLinesCount", "openFile"])
+        action: actionArg(["getCurrentFile", "getLine", "setLine", "insertLine", "removeLine", "getLinesCount", "openFile"], "getCurrentFile")
           .describe(
             "Action: getCurrentFile (path of open file), getLine (read line N), setLine (overwrite line N), insertLine (insert before line N), removeLine (delete line N), getLinesCount (total lines), openFile (open file by path)"
           ),
         line: z
           .number()
+          .int()
+          .min(1)
           .optional()
-          .describe("Line number (1-based). Required for getLine, setLine, insertLine, removeLine."),
+          .describe("Line number (1-based, as the editor shows it). Required for getLine, setLine, insertLine, removeLine."),
         text: z
           .string()
           .optional()
@@ -31,7 +33,6 @@ export function registerWbScriptEditor(server: McpServer, client: WorkbenchClien
     },
     async ({ action, line, text, path }) => {
       try {
-        // Mutating actions require edit mode
         const MUTATING_ACTIONS = ["setLine", "insertLine", "removeLine"];
         if (MUTATING_ACTIONS.includes(action)) {
           const modeErr = await ensureMode(client, "edit", `${action} in script editor`);
@@ -40,7 +41,6 @@ export function registerWbScriptEditor(server: McpServer, client: WorkbenchClien
           }
         }
 
-        // Validate required params per action
         if (
           (action === "getLine" || action === "setLine" || action === "insertLine" || action === "removeLine") &&
           line === undefined
@@ -81,14 +81,14 @@ export function registerWbScriptEditor(server: McpServer, client: WorkbenchClien
         }
 
         const params: Record<string, unknown> = { action };
-        if (line !== undefined) params.line = line;
+        if (line !== undefined) params.line = line - 1;
         if (text !== undefined) params.text = text;
         if (path !== undefined) params.path = path;
 
         const result = await client.call<Record<string, unknown>>("EMCP_WB_ScriptEditor", params);
 
         if (action === "getCurrentFile") {
-          const filePath = result.path || result.file || "(no file open)";
+          const filePath = result.currentFile || "(no file open)";
           return {
             content: [
               {
@@ -100,7 +100,7 @@ export function registerWbScriptEditor(server: McpServer, client: WorkbenchClien
         }
 
         if (action === "getLine") {
-          const lineText = result.text ?? result.content ?? "";
+          const lineText = result.lineText ?? "";
           return {
             content: [
               {

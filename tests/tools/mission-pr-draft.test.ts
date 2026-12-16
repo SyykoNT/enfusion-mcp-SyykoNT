@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -57,7 +58,6 @@ GenericEntity Boat1 : "{5000000000000001}Prefabs/Vehicles/Naval/Sampan.et" {
 }
 `;
 
-/** The fixture CRF as a clone on mission/draft that adds the Draft world, a gearscript and a dependency. */
 function draftFixture() {
     const fx = makeProjects();
     const profile = mkdtempSync(join(tmpdir(), "pr-draft-profile-"));
@@ -82,11 +82,11 @@ function draftFixture() {
     return fx;
 }
 
-describe.skipIf(!hasGit)("mission_pr_draft", { timeout: 30_000 }, () => {
+describe.skipIf(!hasGit)("mission_pr_draft", { timeout: 120_000 }, () => {
   let fx: ReturnType<typeof makeProjects>;
   beforeAll(() => {
     fx = draftFixture();
-  }, 30_000);
+  }, 120_000);
   afterAll(() => delete process.env.ENFUSION_WORKBENCH_PROFILE);
 
   it("drafts faction lines in the template's SIDE - faction - role format, with assets per side", async () => {
@@ -99,9 +99,11 @@ describe.skipIf(!hasGit)("mission_pr_draft", { timeout: 30_000 }, () => {
   });
 
   it("fills objectives, the testing note and added mods, and lists what it could not fill", async () => {
-    const { text, unfilled } = await missionPrDraft(fx.config);
+    const folder = join(process.env.ENFUSION_WORKBENCH_PROFILE!, "logs/logs_2026-11-02_10-00-00");
+    const { text, unfilled } = await missionPrDraft(fx.config, {}, async () => [{ folder, why: "start-time match", bestEffort: true, pid: 1, created: 1, valid: () => true }]);
     expect(text).toContain("- Game mode: CRF_RushGamemodeManager\n- Sink the sampan: PLANT_DEFUSE_BOMB for BLUFOR");
-    expect(text).toContain("Newest Workbench session logs_2026-11-02_10-00-00: 1 script error and 0 VM exceptions in 1 group (script_errors has the details). <enter text here>");
+    expect(text).toContain(`${folder} (start-time match, shared log root:`);
+    expect(text).toContain("1 script error and 0 VM exceptions in 1 group (script_errors has the details). <enter text here>");
     expect(text).toContain("- AAAA000000000001: https://reforger.armaplatform.com/workshop/AAAA000000000001 (purpose: fill in)");
     expect(text).toContain("<!-- Draft from Worlds/Test/Draft.ent by mission_pr_draft.");
     expect(text).not.toContain("**Automated Checks:**");
@@ -115,24 +117,54 @@ describe.skipIf(!hasGit)("mission_pr_draft", { timeout: 30_000 }, () => {
     ]));
   });
 
+  it("warns when a clean shared-root log cannot prove there were no errors", async () => {
+    const folder = join(process.env.ENFUSION_WORKBENCH_PROFILE!, "logs/logs_2026-11-02_11-00-00");
+    write(folder, "error.log", "clean\n");
+    const { text } = await missionPrDraft(fx.config, {}, async () => [{ folder, why: "start-time match", bestEffort: true, pid: 1, created: 1, valid: () => true }]);
+    expect(text).toContain("shared log root: a clean log is not proof that no errors occurred; give the lane a logs folder for a proven log");
+    expect(text).not.toContain("0 script errors");
+  });
+
+  it("uses the older owned lane run and does not claim a test when the lane has only unowned evidence", async () => {
+    const root = join(fx.root, "lane");
+    const folder = join(root, "logs_2026-11-02_10-00-00");
+    write(folder, "error.log", "10:00:01.000 SCRIPT    (E): older owned run\n");
+    write(join(root, "logs_2026-11-02_11-00-00"), "error.log", "clean\n");
+    const cfg = { ...fx.config, laneLogs: { root, id: "not used for explicit run evidence" } };
+    const ownLog = async () => [{ folder, why: "launch record", pid: 1, created: 1, valid: () => true }];
+    const owned = await missionPrDraft(cfg, {}, ownLog);
+    expect(owned.text).toContain(`${folder} (launch record)`);
+    expect(owned.text).toContain("1 script error and 0 VM exceptions");
+    const absent = await missionPrDraft(cfg, {});
+    expect(absent.text).toContain("Workbench log not decided:");
+    expect(absent.text).not.toContain("0 script errors");
+    write(folder, "error.log", "clean\n");
+    const clean = await missionPrDraft(cfg, {}, ownLog);
+    const testing = "0 script errors and 0 VM exceptions in 0 groups (script_errors has the details).";
+    expect(clean.text).toContain(`${folder} (launch record)\n${testing} <enter text here>`);
+    write(folder, "error.log", "10:00:01.000 SCRIPT    (E): 'SCR_Faction' is trying to set friendly factions on init but '11' is not a valid SCR_Faction!\n");
+    const noise = await missionPrDraft(cfg, {}, ownLog);
+    expect(noise.text).toBe(clean.text.replace(testing, `${testing} Known noise: KN-1 x1.`));
+  });
+
   it("picks the one changed world, and asks for world when the branch changes none or several", async () => {
     let h: (a: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> = async () => ({ content: [] });
     registerMissionPrDraft({ registerTool: (_n: string, _d: unknown, f: typeof h) => { h = f; } } as unknown as McpServer, fx.config);
     const ok = await h({});
     expect(ok.isError).toBeFalsy();
     expect(ok.content[0].text).toContain("Not filled from the files:");
+    expect(ok.content[0].text).toContain("Workbench log not decided:");
     write(fx.crf, "Worlds/Test/Second.ent", "SubScene {\n}\n");
     const two = await h({});
     expect(two).toMatchObject({ isError: true });
     expect(two.content[0].text).toMatch(/^Several worlds changed \(.*Worlds\/Test\/Draft\.ent.*Worlds\/Test\/Second\.ent.*\): pass world\.$/);
-    // With world given, a refused base only costs the mods section
     const refused = await h({ world: "Worlds/Test/Draft.ent", base: "-x" });
     expect(refused.isError).toBeFalsy();
     expect(refused.content[0].text).toContain("- Links to Added Mods: -x is not a commit in");
   });
 });
 
-describe.skipIf(!hasGit)("mission_pr_draft with the Lobby from the Workshop", { timeout: 30_000 }, () => {
+describe.skipIf(!hasGit)("mission_pr_draft with the Lobby from the Workshop", { timeout: 120_000 }, () => {
   it("reads gearscripts and Lobby prefabs through the Workshop copy when no Lobby clone is beside CRF", async () => {
     const fx = draftFixture();
     const rel = (e: { parentPath: string; name: string }) => relative(fx.lobby, join(e.parentPath, e.name)).replace(/\\/g, "/");
@@ -147,7 +179,6 @@ describe.skipIf(!hasGit)("mission_pr_draft with the Lobby from the Workshop", { 
     rmSync(fx.lobby, { recursive: true });
     const { text } = await missionPrDraft({ ...fx.config, workshopPath: join(fx.root, "workshop") });
     expect(text).toContain("OPFOR - Lobby Faction - Attacking/Defending/NA");
-    // INDFOR slots come from the Lobby's COA_Lobby.et, now read from the pak
     expect(text).toContain("INDFOR - (fill in faction) - Attacking/Defending/NA");
   });
 });

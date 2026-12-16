@@ -5,8 +5,6 @@ import {
   countUnquotedBraces,
 } from "../../src/tuning-server/et-engine-block.js";
 
-// Shape of RoadForger/Prefabs/Vehicles/Wheeled/Ural4320/Ural4320.et:
-// has Simulation Wheeled with a Gearbox, but NO Engine block.
 const URAL_NO_ENGINE = `Vehicle : "{E03D5609EEA6E03D}Prefabs/Vehicles/Core/Wheeled_Truck_Base.et" {
  ID "0000000000000001"
  components {
@@ -27,7 +25,6 @@ const URAL_NO_ENGINE = `Vehicle : "{E03D5609EEA6E03D}Prefabs/Vehicles/Core/Wheel
 }
 `;
 
-// Shape of vanilla S105_rally.et / BRDM2_base.et: full inline Engine block, no conf reference.
 const INLINE_ENGINE = `Vehicle : "{AAAA}Prefabs/Vehicles/Core/Wheeled_Car_Base.et" {
  components {
   VehicleWheeledSimulation "{731B26FCA2F19855}" {
@@ -53,7 +50,6 @@ const INLINE_ENGINE = `Vehicle : "{AAAA}Prefabs/Vehicles/Core/Wheeled_Car_Base.e
 }
 `;
 
-// Shape of vanilla M151A2.et: Engine references a .conf and overrides only Output.
 const REF_ENGINE = `Vehicle : "{BBBB}Prefabs/Vehicles/Core/Wheeled_Car_Base.et" {
  components {
   SCR_VehicleSoundComponent "{55C2E66AD4EF2CA6}" {
@@ -106,14 +102,14 @@ describe("findEngineBlock", () => {
     const lines = INLINE_ENGINE.split("\n");
     expect(lines[loc.openLine].trim()).toBe("Engine Engine Engine {");
     expect(lines[loc.closeLine].trim()).toBe("}");
-    expect(loc.fieldIndent).toBe("     "); // 5 spaces, one deeper than the header's 4
+    expect(loc.fieldIndent).toBe("     ");
     expect(loc.inheritance).toBeUndefined();
   });
 
   it("does not mistake the Clutch block's MaxTorque for the Engine's", () => {
     const loc = findEngineBlock(INLINE_ENGINE)!;
     const fields = readEngineFieldsFromBlock(INLINE_ENGINE, loc);
-    expect(fields.MaxTorque).toBe(135); // Engine's, not Clutch's 250
+    expect(fields.MaxTorque).toBe(135);
   });
 
   it("captures the conf reference on a referencing Engine block", () => {

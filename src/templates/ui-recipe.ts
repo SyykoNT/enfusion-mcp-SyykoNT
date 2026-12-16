@@ -1,38 +1,19 @@
-/**
- * UI Layout Recipe System — schema + renderer.
- *
- * A UI recipe is a parameterized widget-tree blueprint (unlike prefab recipes,
- * which are component-override based). Recipes live as JSON in data/recipes/ui/
- * and carry a `tree` (WidgetNode) whose string leaves may contain `{{token}}`
- * placeholders substituted from `params`.
- */
 import type { WidgetNode } from "./layout.js";
 
 export interface UIRecipeParam {
-  /** Token name — `{{name}}` occurrences in the tree are replaced. */
   name: string;
-  /** Human-readable description. */
   description: string;
-  /** Default value used when the caller does not supply one. */
   default?: string;
 }
 
 export interface UILayoutRecipe {
-  /** Unique recipe id (matches the filename). */
   id: string;
-  /** Display name. */
   name: string;
-  /** Human-readable description. */
   description: string;
-  /** Blueprint category: hud | menu | dialog | panel. */
   category: string;
-  /** Output subdirectory under the addon root (e.g. "UI/layouts/HUD"). */
   subdirectory: string;
-  /** Declared parameters. */
   params?: UIRecipeParam[];
-  /** Widget tree with `{{token}}` placeholders. */
   tree: WidgetNode;
-  /** Post-creation checklist for users. */
   postCreateNotes?: string[];
 }
 
@@ -40,13 +21,11 @@ export interface RenderedRecipe {
   tree: WidgetNode;
   subdirectory: string;
   postCreateNotes: string[];
-  /** Token names referenced by the tree that had no value or default. */
   unresolved: string[];
 }
 
 const TOKEN_RE = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
 
-/** Substitute `{{token}}` occurrences in a string, tracking unresolved tokens. */
 function substitute(value: string, params: Record<string, string>, unresolved: Set<string>): string {
   return value.replace(TOKEN_RE, (_match, key: string) => {
     if (Object.prototype.hasOwnProperty.call(params, key)) {
@@ -57,7 +36,6 @@ function substitute(value: string, params: Record<string, string>, unresolved: S
   });
 }
 
-/** Recursively substitute tokens in every string leaf of a widget node. */
 function substituteNode(
   node: WidgetNode,
   params: Record<string, string>,
@@ -102,11 +80,6 @@ function substituteNode(
   return out;
 }
 
-/**
- * Render a recipe into a concrete widget tree by substituting parameters.
- * Caller-supplied values override the recipe's declared defaults. The cached
- * recipe is never mutated (the tree is rebuilt).
- */
 export function renderRecipe(
   recipe: UILayoutRecipe,
   params: Record<string, string> = {}

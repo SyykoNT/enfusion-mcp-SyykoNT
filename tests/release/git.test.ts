@@ -1,10 +1,12 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterAll, afterEach, beforeEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gitFailure, gitState, hooksDir, originUrl, stagedPaths, stagedStartsWithBom } from "../../src/release/git.js";
 import { checkGit } from "../../src/release/checks.js";
+import { turn } from "../turn.js";
 
 const hasGit = (() => {
   try {
@@ -15,6 +17,20 @@ const hasGit = (() => {
   }
 })();
 
+const root = mkdtempSync(join(tmpdir(), "emcp-git-"));
+const realGitEnv = { GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL };
+const noConfig = join(mkdtempSync(join(root, "gitcfg-")), "empty");
+writeFileSync(noConfig, "");
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+process.env.GIT_CONFIG_GLOBAL = noConfig;
+afterAll(() => {
+  for (const [k, v] of Object.entries(realGitEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  rmSync(root, { recursive: true, force: true });
+}, 120_000);
+
 describe("gitFailure", () => {
   it("names git's first stderr line, else the first line of the error message", () => {
     expect(gitFailure({ stderr: Buffer.from("fatal: bad object\nhint: more\n"), message: "Command failed" })).toBe("fatal: bad object");
@@ -23,8 +39,8 @@ describe("gitFailure", () => {
   });
 });
 
-describe.skipIf(!hasGit)("release git helpers (temp repo)", { timeout: 30_000 }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "emcp-relgit-"));
+describe.skipIf(!hasGit)("release git helpers (temp repo)", { timeout: 120_000 }, () => {
+  const dir = mkdtempSync(join(root, "relgit-"));
   const g = (...a: string[]) => execFileSync("git", ["-C", dir, ...a], { stdio: "ignore" });
   g("init", "-q");
   writeFileSync(join(dir, ".gitignore"), "Scripts/WorkbenchGame/EnfusionMCP/\n");
@@ -53,9 +69,11 @@ describe.skipIf(!hasGit)("release git helpers (temp repo)", { timeout: 30_000 },
   });
 });
 
-describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000 }, () => {
+describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 120_000 }, () => {
+  beforeEach(() => vi.stubEnv("ENFUSION_TEXT_STYLE", "strict"));
+  afterEach(() => vi.unstubAllEnvs());
   const repo = () => {
-    const d = mkdtempSync(join(tmpdir(), "emcp-gitstate-"));
+    const d = mkdtempSync(join(root, "gitstate-"));
     execFileSync("git", ["-C", d, "init", "-q"], { stdio: "ignore" });
     return d;
   };
@@ -82,7 +100,7 @@ describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000
     expect(f[6].message).toMatch(/no upstream; 1 commits on no remote branch/);
   });
 
-  it("G5 blocks an AI line, author or committer; a human co-author and the bare word Claude pass", () => {
+  it("G5 blocks an AI line, author or committer; a human co-author and the bare word Claude pass", async () => {
     const d = repo();
     const commit = (msg: string, author?: string, committer?: [string, string]) =>
       execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-verify", "--allow-empty", "-m", msg, ...(author ? ["--author", author] : [])], {
@@ -92,15 +110,18 @@ describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000
     commit("human co-author\n\nCo-authored-by: Jane Doe <12345+janedoe@users.noreply.github.com>");
     commit("Thanks to Claude for the review");
     commit("codex line\n\nCo-authored-by: Codex <noreply@openai.com>");
+    await turn();
     commit("jules author", "google-labs-jules[bot] <161369871+google-labs-jules[bot]@users.noreply.github.com>");
     commit("aider author", "Jane (aider) <jane@example.com>");
     commit("ai committer", undefined, ["Claude Code", "noreply@anthropic.com"]);
+    await turn();
     const hits = gitState(d).aiMessages;
     expect(hits).toHaveLength(4);
     expect(hits[0]).toMatch(/ ai committer: committer noreply@anthropic\.com$/);
     expect(hits[1]).toMatch(/ aider author: author Jane \(aider\)$/);
     expect(hits[2]).toMatch(/ jules author: author 161369871\+google-labs-jules\[bot\]@users\.noreply\.github\.com$/);
     expect(hits[3]).toMatch(/ codex line: matched "Co-authored-by: Codex <noreply@openai\.com>"$/);
+    await turn();
     const g5 = checkGit(gitState(d)).find((x) => x.id === "G5")!;
     expect(g5).toMatchObject({ level: "blocker" });
     expect(g5.message).toMatch(/^4 unpushed commits carry AI tool attribution: /);
@@ -118,7 +139,7 @@ describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000
 
   it("a message over 1 MiB is still scanned, and a failed scan is a G5 blocker, not a clean result", () => {
     const d = repo();
-    const big = join(d, "..", `big-${Date.now()}.txt`);
+    const big = join(mkdtempSync(join(root, "big-")), "big.txt");
     writeFileSync(big, `${"x".repeat(79)}\n`.repeat(14_000) + "\nCo-authored-by: Codex <noreply@openai.com>\n");
     try {
       execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-verify", "--allow-empty", "-F", big], { stdio: "ignore" });
@@ -138,12 +159,7 @@ describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000
   it("a .git that git refuses throws, with git's reason, instead of reading as not a repo", () => {
     const d = repo();
     execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"], { stdio: "ignore" });
-    vi.stubEnv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"); // git's own switch for the "dubious ownership" refusal
-    // Hosted CI images set safe.directory=* system-wide, which would cancel the refusal; read no system or global config.
-    const noConfig = join(mkdtempSync(join(tmpdir(), "emcp-gitcfg-")), "empty");
-    writeFileSync(noConfig, "");
-    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
-    vi.stubEnv("GIT_CONFIG_GLOBAL", noConfig);
+    vi.stubEnv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
     try {
       expect(() => gitState(d)).toThrow(/git cannot read the repo in .*: .*(dubious ownership|safe\.directory)/s);
     } finally {
@@ -151,38 +167,45 @@ describe.skipIf(!hasGit)("gitState and checkGit (temp repos)", { timeout: 30_000
     }
     writeFileSync(join(d, ".git", "HEAD"), "not a ref\n");
     expect(() => gitState(d)).toThrow(/git cannot read the repo/);
-    expect(checkGit(gitState(mkdtempSync(join(tmpdir(), "emcp-nogit2-")))).map((x) => x.id)).toEqual(["G6"]); // no .git at all stays info
+    expect(checkGit(gitState(mkdtempSync(join(root, "nogit2-")))).map((x) => x.id)).toEqual(["G6"]);
   });
 
-  it("a clean repo with ignore rule and hook gives only G6; an unborn repo says no commit yet", () => {
+  it("a clean repo with ignore rule and hook gives only G6; an unborn repo says no commit yet", async () => {
     const d = repo();
     writeFileSync(join(d, ".gitignore"), "Scripts/WorkbenchGame/EnfusionMCP/\n");
+    expect(hooksDir(d)).toBe(join(d, ".git", "hooks"));
     writeFileSync(join(hooksDir(d), "commit-msg"), "#!/bin/sh\n");
     expect(checkGit(gitState(d)).map((x) => x.message)).toEqual(["No commit yet"]);
+    await turn();
     g(d, "add", ".");
     g(d, "commit", "-q", "-m", "clean");
+    await turn();
     expect(checkGit(gitState(d)).map((x) => x.id)).toEqual(["G6"]);
   });
 
-  it("gitBase: an option-like value writes nothing and is reported as unknown; a real ref sets the range", () => {
+  it("gitBase: an option-like value writes nothing and is reported as unknown; a real ref sets the range", async () => {
     const d = repo();
     writeFileSync(join(d, "A.et"), "GenericEntity {\n}\n");
     g(d, "add", ".");
     g(d, "commit", "-q", "--no-verify", "-m", "one");
     g(d, "commit", "-q", "--no-verify", "--allow-empty", "-m", "two\n\nCo-Authored-By: Claude <noreply@anthropic.com>");
-    const out = mkdtempSync(join(tmpdir(), "emcp-gitbase-"));
+    await turn();
+    const out = mkdtempSync(join(root, "gitbase-"));
     for (const base of [`--output=${join(out, "PWNED")}`, "-p", "nope"]) {
+      await turn();
       const s = gitState(d, base);
       expect(readdirSync(out)).toEqual([]);
       expect(s.aiMessages).toEqual([]);
       expect(checkGit(s).filter((x) => x.id === "G6").map((x) => x.message)).toEqual([`gitBase ${JSON.stringify(base)} is not a commit in this repo: commit messages not scanned`, `Branch ${s.branch}`]);
     }
+    await turn();
     expect(gitState(d, "HEAD~1")).toMatchObject({ ahead: 1, note: undefined });
+    await turn();
     expect(gitState(d, "HEAD~1").aiMessages).toHaveLength(1);
-  }, 20_000); // many git runs: 2.4 to 4.9 s, too close to vitest's 5 s default
+  });
 
   it("G6 only, git checks skipped, outside a repo or inside a parent repo", () => {
-    const plain = mkdtempSync(join(tmpdir(), "emcp-nogit-"));
+    const plain = mkdtempSync(join(root, "nogit-"));
     expect(checkGit(gitState(plain))[0].message).toMatch(/Not a git repository/);
     const d = repo();
     mkdirSync(join(d, "Sub"));

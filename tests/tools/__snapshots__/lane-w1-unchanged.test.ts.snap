@@ -1,0 +1,703 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`acting with no lane and on lane W1 > automatic watcher attach > automatic watcher attach 1`] = `
+"{
+ "text": "Workbench not watched: watcher PID 5000 did not take Workbench PID 4242; wb_watch status shows what runs.",
+ "did": [
+  [
+   "spawnDetached",
+   "<node>",
+   [
+    "<repo>/src/watchdog/wb-watch.ts",
+    "--pid",
+    "4242",
+    "--state-dir",
+    "<home>/.enfusion-mcp/watch",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "5775",
+    "--dismiss",
+    "watched",
+    "--start-time",
+    "<ms>",
+    "--exe",
+    "C:/wb/ArmaReforgerWorkbenchSteamDiag.exe",
+    "--owned",
+    "--owner-pid",
+    "<self>",
+    "--owner-created",
+    "1",
+    "--logs-root",
+    "<root>/logs",
+    "--auth",
+    "rules",
+    "--auth-scope",
+    "watched",
+    "--crash-dir",
+    "<home>/Workbench Crash Logs",
+    "--settings-root",
+    "<home>/Documents/My Games/ArmaReforger",
+    "--settings-root",
+    "<root>"
+   ],
+   5000
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > capture_viewport > capture_viewport 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "image",
+  "saved: <home>/.enfusion-mcp/captures/viewport-<stamp>.png\\nproduced format: PNG\\nname as produced: emcp-viewport-<id>.png\\ncaptured size: 2x2\\nreturned size: 2x2\\nmethod: System.MakeScreenshot (EMCP_WB_Screenshot)\\nblank: yes (#C8C8C8)\\ntime from call to file: <n> ms"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_Screenshot",
+   {
+    "path": "<home>/.enfusion-mcp/captures/viewport-staging/emcp-viewport-<id>.png"
+   }
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > game launch > game launch 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Game launched** (pid 5000)\\nBattlEye off (1)\\nProfile: <root>/cp/game/<stamp> (temporary, MCP-owned)\\n\\nArmaReforgerSteam.exe -noSplash -noThrow -disableCrashReporter -profile <root>/cp/game/<stamp>\\nLaunch recorded: client PID 5000, OS creation time <ms>. No background process watcher."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<root>/game/ArmaReforgerSteam.exe",
+   [
+    "-noSplash",
+    "-noThrow",
+    "-disableCrashReporter",
+    "-profile",
+    "<root>/cp/game/<stamp>"
+   ],
+   5000
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > game stop > game stop 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Game closed** (pid 5000)."
+ ],
+ "did": [
+  [
+   "signalHeld",
+   5000,
+   true
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > game_duplicate with registration > game_duplicate with registration 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Prefab duplicated successfully**\\n- Source: Configs/Base.conf\\n- Copied from: <root>/game/addons/data/Configs/Base.conf (pak loose files)\\n- Saved to: <root>/projects/A/Configs/Copy.conf\\n\\nRegistered with Workbench: a new GUID has been assigned.\\nUse wb_resources getInfo or wb_prefabs getGuid to look up the new GUID.\\n\\n**Next steps:**\\n1. Edit the .et file to customize it.\\n2. Reference it as {GUID}Configs/Copy.conf in your prefabs."
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_Resources",
+   {
+    "action": "register",
+    "path": "<root>/projects/A/Configs/Copy.conf",
+    "buildRuntime": false
+   }
+  ]
+ ],
+ "files": [
+  "Copy.conf",
+  "Copy.conf.meta"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > mission_server join with no run > mission_server join with no run 1`] = `
+"{
+ "isError": true,
+ "text": [
+  "No mission_server run of this MCP session on port 2602."
+ ],
+ "did": []
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > mission_server start > mission_server start 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Server online** after <n> s, matched log line:\\n\`\`\`\\n12:00:00.000 DEFAULT : Entered online game state.\\n\`\`\`\\nNo Mission Header: the world started without one.\\nBattlEye off (1)\\n\\nServer PID 5000 on 127.0.0.1:2600\\nCommand: ArmaReforgerServerDiag.exe -gproj <root>/projects/A/addon.gproj -server Worlds/W.ent -addonsDir <root>/projects -addons A -addr 127.0.0.1:2600 -profile <home>/.enfusion-mcp/mission-server/2600/server -noThrow -maxFPS 60 -disableCrashReporter -addonDownloadDir <home>/.enfusion-mcp/server-downloads\\nLog: <home>/.enfusion-mcp/mission-server/2600/server/logs/logs_<stamp>/console.log\\nLaunch recorded: server PID 5000, OS creation time <ms>. No background process watcher."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<root>/server/ArmaReforgerServerDiag.exe",
+   [
+    "-gproj",
+    "<root>/projects/A/addon.gproj",
+    "-server",
+    "Worlds/W.ent",
+    "-addonsDir",
+    "<root>/projects",
+    "-addons",
+    "A",
+    "-addr",
+    "127.0.0.1:2600",
+    "-profile",
+    "<home>/.enfusion-mcp/mission-server/2600/server",
+    "-noThrow",
+    "-maxFPS",
+    "60",
+    "-disableCrashReporter",
+    "-addonDownloadDir",
+    "<home>/.enfusion-mcp/server-downloads"
+   ],
+   5000
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > mission_server start, rollback of a failed pin > mission_server start, rollback of a failed pin 1`] = `
+"{
+ "isError": true,
+ "text": [
+  "**Server start failed**\\nCheck failed: serverCpuMask 0x1 could not be applied to server PID 5000\\nLeft running: server PID 5000\\nStop them with: mission_server stop (port 2601; this stops the whole run on that port)\\nNo peers were started."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<root>/server/ArmaReforgerServerDiag.exe",
+   [
+    "-gproj",
+    "<root>/projects/A/addon.gproj",
+    "-server",
+    "Worlds/W.ent",
+    "-addonsDir",
+    "<root>/projects",
+    "-addons",
+    "A",
+    "-addr",
+    "127.0.0.1:2601",
+    "-profile",
+    "<home>/.enfusion-mcp/mission-server/2601/server",
+    "-noThrow",
+    "-maxFPS",
+    "60",
+    "-disableCrashReporter",
+    "-addonDownloadDir",
+    "<home>/.enfusion-mcp/server-downloads"
+   ],
+   5000
+  ],
+  [
+   "limit",
+   5000,
+   1
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > mission_server stop > mission_server stop 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Stopped 1 of 1**: mission-2603 (PID 5000)"
+ ],
+ "did": [
+  [
+   "signalHeld",
+   5000,
+   true
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > server start > server start 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Server online after <n> s** (pid 5000)\\n\\nCommand: ArmaReforgerServerDiag.exe -config <root>/sp/server.json -profile <root>/sp -maxFPS 60 -logStats 60000 -noThrow -disableCrashReporter -addonDownloadDir <home>/.enfusion-mcp/server-downloads\\nLaunch recorded: server PID 5000, OS creation time <ms>. No background process watcher.\\nLogs: <root>/sp/logs/logs_<stamp>\\n\\n\`\`\`\\n12:00:00.000 DEFAULT : Entered online game state.\\n\`\`\`\\n\\nJoin from the game: \`game launch\` with connect=127.0.0.1:2001 (and the same local addons)."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<root>/server/ArmaReforgerServerDiag.exe",
+   [
+    "-config",
+    "<root>/sp/server.json",
+    "-profile",
+    "<root>/sp",
+    "-maxFPS",
+    "60",
+    "-logStats",
+    "60000",
+    "-noThrow",
+    "-disableCrashReporter",
+    "-addonDownloadDir",
+    "<home>/.enfusion-mcp/server-downloads"
+   ],
+   5000
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > server start, rollback of a failed pin > server start, rollback of a failed pin 1`] = `
+"{
+ "isError": true,
+ "text": [
+  "**Server start failed**: cpuMask 0x1 could not be applied to server PID 5000. The process was not ended (PID 5000). End it with \`server stop\`."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<root>/server/ArmaReforgerServerDiag.exe",
+   [
+    "-config",
+    "<root>/sp/server.json",
+    "-profile",
+    "<root>/sp",
+    "-maxFPS",
+    "60",
+    "-logStats",
+    "60000",
+    "-noThrow",
+    "-disableCrashReporter",
+    "-addonDownloadDir",
+    "<home>/.enfusion-mcp/server-downloads"
+   ],
+   5000
+  ],
+  [
+   "limit",
+   5000,
+   1
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > server stop > server stop 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Stopped 1 of 1 server(s)**\\n\\n| instance | pid | class | method | seconds | log |\\n|---|---|---|---|---|---|\\n| default | 5000 | own | forced (force=true) | <n> | <root>/sp/logs/logs_<stamp> |"
+ ],
+ "did": [
+  [
+   "signalHeld",
+   5000,
+   true
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > watcher worker: Ignore on the leak assert and Script Authorization > watcher worker: Ignore on the leak assert and Script Authorization 1`] = `
+"{
+ "code": 0,
+ "did": [
+  [
+   "readAuth",
+   9
+  ],
+  [
+   "answer",
+   9,
+   3
+  ],
+  [
+   "ignore",
+   4242,
+   8
+  ]
+ ],
+ "files": [
+  "<pid>.json",
+  "events.jsonl"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > watcher worker: recovery > watcher worker: recovery 1`] = `
+"{
+ "code": 0,
+ "did": [],
+ "files": [
+  "<pid>.json",
+  "events.jsonl"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_execute_action > wb_execute_action 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Action Executed**\\n\\nMenu path: Edit,Undo\\ndone\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_ExecuteAction",
+   {
+    "menuPath": "Edit,Undo",
+    "module": "WorldEditor"
+   }
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_handlers install > wb_handlers install 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Handlers installed** in <root>/projects/A: 31 file(s) written, 0 already current.\\n\\nGit: not a git repo.\\n\\nRestart Workbench for new handlers to register.\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "execFileSync",
+   "git"
+  ],
+  [
+   "execFileSync",
+   "git"
+  ]
+ ],
+ "files": [
+  "Scripts",
+  "Scripts/WorkbenchGame",
+  "Scripts/WorkbenchGame/EnfusionMCP",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ArrayEdit.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Clipboard.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_CoaPlace.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Components.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_CreateEntity.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_DeleteEntity.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_DiagMenu.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_EditorControl.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ExecuteAction.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Exit.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_GetCameraPos.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_GetEntity.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_GetState.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Layers.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_LayoutOverlay.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ListEntities.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Localization.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ModifyEntity.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Ping.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Prefabs.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ReadProps.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Reload.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Resources.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_RuntimeCall.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_RuntimeCommon.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_RuntimeInspect.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Screenshot.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_ScriptEditor.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_SelectEntity.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_Terrain.c",
+  "Scripts/WorkbenchGame/EnfusionMCP/EMCP_WB_TextureImport.c",
+  "Worlds",
+  "Worlds/W.ent",
+  "addon.gproj"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_handlers remove > wb_handlers remove 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Cleanup Complete**\\n\\n**Handlers removed** from <root>/projects/A: 1 EMCP_* file(s) deleted; other files and the exclude line are kept.\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [],
+ "files": [
+  "Scripts",
+  "Scripts/WorkbenchGame",
+  "Scripts/WorkbenchGame/EnfusionMCP",
+  "Worlds",
+  "Worlds/W.ent",
+  "addon.gproj"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_launch, fresh > wb_launch, fresh 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Workbench Ready**: launched, handler scripts installed, NET API responding. All \`wb_*\` tools are available.\\n\\nNote: Handler scripts were copied to <root>/projects/A/Scripts/WorkbenchGame/EnfusionMCP/. Call **wb_cleanup** with the mod directory path when done to remove them before publishing.\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "ping"
+  ],
+  [
+   "ensureRunning",
+   "<root>/projects/A/addon.gproj",
+   null,
+   null
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_launch, sharing the Workbench that answers > wb_launch, sharing the Workbench that answers 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Workbench Already Running**: NET API is responding. All \`wb_*\` tools are available.\\n\\nWorkbench PID 4242 answers.\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "ping"
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_open_resource, a project > wb_open_resource, a project 1`] = `
+"{
+ "isError": true,
+ "text": [
+  "Refused: addon.gproj is a project file. Opening a .gproj with wb_open_resource does not load a project in Workbench 1.9: Workbench refuses it and leaves the world unstable, or opens the modal Project Settings window, which blocks every MCP call. Nothing was sent to Workbench. To work on that project, start Workbench on it with wb_launch (gprojPath)."
+ ],
+ "did": []
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_open_resource, a world > wb_open_resource, a world 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Resource Opened**\\n\\nOpened: Worlds/W.ent\\ndone\\n\\n- **World path:** $A:Worlds/W.ent\\n- **Absolute path:** <root>/projects/A/Worlds/W.ent\\n- **Entity count:** not reported\\n- **Sub-scene:** not reported\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_EditorControl",
+   {
+    "action": "openResource",
+    "path": "Worlds/W.ent"
+   }
+  ],
+  [
+   "call",
+   "EMCP_WB_EditorControl",
+   {
+    "action": "worldInfo"
+   }
+  ],
+  [
+   "call",
+   "EMCP_WB_GetState",
+   {}
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_play with reload > wb_play with reload 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Play Mode Started**\\n\\nScript freshness not checked: the log times do not match this PC's clock\\n\\nWorkbench is now compiling and entering game mode.\\ndone\\n\\n**Reload started after this request: finished**\\n\\n\\"<time>.345  PROFILING    : Reloading game scripts took: 2506.951300 ms\\"\\n\\nIt may not be the reload this call sent; it compiled scripts at least as new as those on disk when the request was made.\\n\\nReloadScripts was sent.\\n\\n---\\n\`Workbench: play mode\`\\n\\nLast log lines:\\n14:45:01.837  SCRIPT       : SCRIPT       : Reloading game scripts\\n14:45:02.409 SCRIPT       : Reloading game scripts\\n14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms"
+ ],
+ "sent": [
+  "EMCP_WB_GetState",
+  "worldInfo",
+  "marker",
+  "ReloadScripts",
+  "EMCP_WB_GetState",
+  "worldInfo",
+  "play",
+  "EMCP_WB_GetState"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_projects open, a project > wb_projects open, a project 1`] = `
+"{
+ "isError": true,
+ "text": [
+  "Refused: addon.gproj is a project file. Opening a .gproj with wb_projects open does not load a project in Workbench 1.9: Workbench refuses it and leaves the world unstable, or opens the modal Project Settings window, which blocks every MCP call. Nothing was sent to Workbench. To work on that project, start Workbench on it with wb_launch (gprojPath)."
+ ],
+ "did": []
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_projects open, a world > wb_projects open, a world 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Project Opened**\\n\\nLoaded: Worlds/W.ent\\ndone\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_EditorControl",
+   {
+    "action": "openResource",
+    "path": "Worlds/W.ent"
+   }
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_reload > wb_reload 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Reload started after this request: finished**\\n\\n\\"<time>.345  PROFILING    : Reloading game scripts took: 2506.951300 ms\\"\\n\\nIt may not be the reload this call sent; it compiled scripts at least as new as those on disk when the request was made.\\n\\nReloadScripts was sent.\\n\\n---\\n\`Workbench: edit mode\`\\n\\nLast log lines:\\n14:45:01.837  SCRIPT       : SCRIPT       : Reloading game scripts\\n14:45:02.409 SCRIPT       : Reloading game scripts\\n14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms"
+ ],
+ "sent": [
+  "EMCP_WB_GetState",
+  "marker",
+  "ReloadScripts"
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_resources open, a project > wb_resources open, a project 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Opened resource: addon.gproj**\\n\\ndone\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_Resources",
+   {
+    "action": "open",
+    "path": "addon.gproj"
+   }
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_resources open, a world > wb_resources open, a world 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "**Opened resource: Worlds/W.ent**\\n\\ndone\\n\\n---\\n\`Workbench: disconnected\`"
+ ],
+ "did": [
+  [
+   "call",
+   "EMCP_WB_Resources",
+   {
+    "action": "open",
+    "path": "Worlds/W.ent"
+   }
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_watch answer > wb_watch answer 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "AUTH <time> PID 777 YES explicit script (unreadable) method (unreadable) mode rules reason rule"
+ ],
+ "did": [
+  [
+   "press",
+   777,
+   9,
+   1
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_watch start > wb_watch start 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "Watching Workbench PID 777 (not owned: never closed or killed) with watcher PID 5000. dismissLeakAssert = watched, authorizeScripts = watched. autoRecover only observes and reports when manual action is needed. Check it with wb_watch status. This watcher only reports: it presses, recovers and ends nothing, because no launch record (not started by wb_launch)."
+ ],
+ "did": [
+  [
+   "spawnDetached",
+   "<node>",
+   [
+    "<repo>/src/watchdog/wb-watch.ts",
+    "--pid",
+    "777",
+    "--state-dir",
+    "<home>/.enfusion-mcp/watch",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "5775",
+    "--dismiss",
+    "watched",
+    "--start-time",
+    "1000",
+    "--exe",
+    "C:/wb/ArmaReforgerWorkbenchSteamDiag.exe",
+    "--logs-root",
+    "<root>/logs",
+    "--auth",
+    "rules",
+    "--auth-scope",
+    "watched",
+    "--crash-dir",
+    "<home>/Workbench Crash Logs",
+    "--settings-root",
+    "<home>/Documents/My Games/ArmaReforger",
+    "--settings-root",
+    "<root>"
+   ],
+   5000
+  ]
+ ]
+}"
+`;
+
+exports[`acting with no lane and on lane W1 > wb_watch stop > wb_watch stop 1`] = `
+"{
+ "isError": false,
+ "text": [
+  "Stopped watcher PID 700 for Workbench PID 777."
+ ],
+ "did": [
+  [
+   "endExactProcess",
+   700,
+   2000,
+   "<node>"
+  ]
+ ],
+ "watch": [
+  "777.noauto"
+ ]
+}"
+`;

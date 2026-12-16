@@ -1,8 +1,6 @@
-/** A minimal PE32+ exe with one .rsrc section (file offset 0x200, RVA 0x1000) that holds only a version resource. */
 const pad4 = (b: Buffer): Buffer => Buffer.concat([b, Buffer.alloc((4 - (b.length % 4)) % 4)]);
 const u16 = (n: number): Buffer => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
 
-// VS_VERSIONINFO-style block: wLength, wValueLength, wType, UTF-16 key, padded value, padded children
 function block(key: string, type: number, value: Buffer, valueLen: number, children: Buffer[] = []): Buffer {
   const body = Buffer.concat([pad4(Buffer.concat([Buffer.alloc(6), Buffer.from(`${key}\0`, "utf16le")])), pad4(value), ...children.map(pad4)]);
   body.writeUInt16LE(body.length, 0);
@@ -25,9 +23,9 @@ export function makePe(opts: { fixed: [number, number, number, number]; fileVers
 
   const rsrc = Buffer.alloc(0x60 + blob.length);
   const dir = (at: number, id: number, off: number) => { rsrc.writeUInt16LE(1, at + 14); rsrc.writeUInt32LE(id, at + 16); rsrc.writeUInt32LE(off, at + 20); };
-  dir(0, 16, 0x80000000 + 0x18); // RT_VERSION
-  dir(0x18, 1, 0x80000000 + 0x30); // name
-  dir(0x30, 0x409, 0x48); // language -> data entry
+  dir(0, 16, 0x80000000 + 0x18);
+  dir(0x18, 1, 0x80000000 + 0x30);
+  dir(0x30, 0x409, 0x48);
   rsrc.writeUInt32LE(0x1000 + 0x60, 0x48);
   rsrc.writeUInt32LE(blob.length, 0x4c);
   blob.copy(rsrc, 0x60);
@@ -37,10 +35,10 @@ export function makePe(opts: { fixed: [number, number, number, number]; fileVers
   head.writeUInt32LE(0x40, 0x3c);
   head.write("PE\0\0", 0x40, "latin1");
   head.writeUInt16LE(0x8664, 0x44);
-  head.writeUInt16LE(1, 0x46); // sections
-  head.writeUInt16LE(240, 0x54); // optional header size
-  head.writeUInt16LE(0x20b, 0x58); // PE32+
-  head.writeUInt32LE(0x1000, 0x58 + 112 + 16); // resource directory RVA
+  head.writeUInt16LE(1, 0x46);
+  head.writeUInt16LE(240, 0x54);
+  head.writeUInt16LE(0x20b, 0x58);
+  head.writeUInt32LE(0x1000, 0x58 + 112 + 16);
   head.writeUInt32LE(rsrc.length, 0x58 + 112 + 20);
   const sec = 0x58 + 240;
   head.write(".rsrc", sec, "latin1");

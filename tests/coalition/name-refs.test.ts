@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { rmSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { parseAll } from "../../src/formats/enfusion-text.js";
 import { loadMission, type Mission, type MissionEntity } from "../../src/coalition/mission-model.js";
 import { collectNameRefs, gamemodeNames, nameDefaults, resolveNames } from "../../src/coalition/name-refs.js";

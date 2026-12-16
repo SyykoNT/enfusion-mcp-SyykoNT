@@ -1,0 +1,19 @@
+[
+  { "tool": "wb_state", "args": {}, "expect": "error", "match": "not running" },
+  { "tool": "wb_launch", "args": { "gprojPath": "$ADDON_DIR/addon.gproj", "waitSeconds": 100 }, "match": "^\\*\\*Workbench Ready\\*\\*: launched", "ms": 115000 },
+  { "tool": "script_check", "args": { "mode": "live", "gprojPath": "$ADDON_DIR/addon.gproj" }, "ms": 60000 },
+  { "tool": "wb_open_resource", "args": { "path": "$WORLD" }, "match": "Absolute path:\\*\\* $WORLD_FILE$", "ms": 60000 },
+  { "tool": "wb_entity_create", "args": { "prefab": "{C012BB3488BEA0C2}Prefabs/Vehicles/Wheeled/BTR70/BTR70.et", "name": "Smoke_Entity", "position": "2000 30 2000" } },
+  { "tool": "wb_entity_modify", "args": { "name": "Smoke_Entity", "action": "rotate", "value": "0 90 0" } },
+  { "tool": "wb_entity_modify", "args": { "name": "Smoke_Entity", "action": "getWorldTransform" }, "match": "Rotation:\\*\\* -?0(\\.0+)? 90(\\.0+)? -?0(\\.0+)?$" },
+  { "tool": "wb_entity_delete", "args": { "name": "Smoke_Entity" } },
+  { "tool": "wb_entity_inspect", "args": { "name": "Smoke_Entity" }, "expect": "error", "match": "not found.*Smoke_Entity" },
+  { "tool": "wb_play", "args": {}, "ms": 60000 },
+  { "sleep": 20000 },
+  { "tool": "wb_state", "args": {}, "match": "\\*\\*Mode:\\*\\* game$" },
+  { "tool": "wb_stop", "args": {}, "ms": 30000 },
+  { "sleep": 8000 },
+  { "tool": "wb_close", "args": { "save": false, "force": true }, "ms": 60000 },
+  { "sleep": 8000 },
+  { "tool": "wb_state", "args": {}, "expect": "error", "match": "not running" }
+]

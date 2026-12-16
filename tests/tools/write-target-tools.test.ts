@@ -20,7 +20,6 @@ import { registerBuildingSetup } from "../../src/tools/building-setup.js";
 import { registerServerConfig } from "../../src/tools/server-config.js";
 
 const root = mkdtempSync(join(tmpdir(), "emcp-wtt-"));
-// A fake home, so the "Workshop cache" case below is a temp folder: an unguarded (older) build must not reach the real cache.
 process.env.USERPROFILE = process.env.HOME = join(root, "home");
 const projects = join(root, "projects");
 const addon = (name: string, guid: string) => {

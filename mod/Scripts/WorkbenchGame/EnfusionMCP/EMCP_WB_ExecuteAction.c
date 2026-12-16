@@ -1,16 +1,6 @@
-/**
- * EMCP_WB_ExecuteAction.c - Generic menu action executor
- *
- * Executes arbitrary Workbench menu actions by path.
- * menuPath is comma-separated, e.g. "Edit,Select All" or "Tools,Reload Scripts"
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_ExecuteAction"
- */
-
 class EMCP_WB_ExecuteActionRequest : JsonApiStruct
 {
 	string menuPath;
-	//! Which module owns the menu. Empty = WorldEditor, preserving old behaviour.
-	//! Script compilation lives in the ScriptEditor menus and is unreachable otherwise.
 	string module;
 
 	void EMCP_WB_ExecuteActionRequest()
@@ -25,8 +15,6 @@ class EMCP_WB_ExecuteActionResponse : JsonApiStruct
 	string status;
 	string menuPath;
 	string module;
-	//! ExecuteAction's own return, surfaced separately from status so a probe can
-	//! tell "this menu path exists" from "the request was well formed".
 	int executed;
 	string message;
 
@@ -42,8 +30,6 @@ class EMCP_WB_ExecuteActionResponse : JsonApiStruct
 
 class EMCP_WB_ExecuteAction : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
-	//! GetModule takes a TypeName, so a name-to-module mapping has to be spelled out.
 	static WBModuleDef ResolveModule(string name)
 	{
 		if (name == "" || name == "WorldEditor")
@@ -94,7 +80,6 @@ class EMCP_WB_ExecuteAction : NetApiHandler
 			return resp;
 		}
 
-		// Split menuPath on commas
 		array<string> parts = {};
 		string remaining = req.menuPath;
 		int commaIdx = remaining.IndexOf(",");

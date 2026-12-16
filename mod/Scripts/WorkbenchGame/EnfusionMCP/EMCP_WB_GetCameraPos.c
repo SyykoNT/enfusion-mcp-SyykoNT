@@ -1,16 +1,7 @@
-/**
- * EMCP_WB_GetCameraPos.c - Get current World Editor camera position
- *
- * Returns the position of the current Workbench viewport camera using
- * BaseWorld.GetCurrentCamera(out vector mat[4]).
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_GetCameraPos"
- */
-
 class EMCP_WB_GetCameraPosRequest : JsonApiStruct
 {
 	void EMCP_WB_GetCameraPosRequest()
 	{
-		// No parameters needed
 	}
 }
 
@@ -30,13 +21,11 @@ class EMCP_WB_GetCameraPosResponse : JsonApiStruct
 
 class EMCP_WB_GetCameraPos : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_GetCameraPosRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_GetCameraPosResponse resp = new EMCP_WB_GetCameraPosResponse();

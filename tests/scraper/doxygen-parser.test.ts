@@ -16,19 +16,15 @@ describe("parseHierarchyPage", () => {
   });
 
   it("correctly identifies root nodes (no parent in the tree)", () => {
-    // ActionManager is a root entry in the hierarchy (row_0_)
     expect(nodeMap.has("ActionManager")).toBe(true);
-    // AlignableSlot is another root (row_1_)
     expect(nodeMap.has("AlignableSlot")).toBe(true);
   });
 
   it("correctly identifies parent-child relationships", () => {
-    // ActionManager → InputManager
     const am = nodeMap.get("ActionManager");
     expect(am).toBeDefined();
     expect(am!.children).toContain("InputManager");
 
-    // AlignableSlot → ButtonSlot, GridSlot, LayoutSlot, etc.
     const as_ = nodeMap.get("AlignableSlot");
     expect(as_).toBeDefined();
     expect(as_!.children).toContain("ButtonSlot");
@@ -37,7 +33,6 @@ describe("parseHierarchyPage", () => {
   });
 
   it("correctly identifies multi-level nesting", () => {
-    // AlignableSlot → LayoutSlot → HorizontalLayoutSlot
     const ls = nodeMap.get("LayoutSlot");
     expect(ls).toBeDefined();
     expect(ls!.children).toContain("HorizontalLayoutSlot");
@@ -85,21 +80,17 @@ describe("parseClassPage inheritance (map-area heuristic)", () => {
   });
 
   it("does not include grandchildren (indented x) in children", () => {
-    // AutotestGrid etc. are at x=179 (indented) — should be excluded
     expect(cls.children).not.toContain("AutotestGrid");
     expect(cls.children).not.toContain("CinematicEntity");
   });
 
   it("does not classify children as parents", () => {
-    // GenericEntity should NOT appear in parents
     expect(cls.parents).not.toContain("GenericEntity");
-    // No grandchildren in parents either
     expect(cls.parents).not.toContain("AutotestGrid");
   });
 });
 
 describe("parseClassPage member parsing (Doxygen 1.13)", () => {
-  // Trimmed from interfaceWorldEditorAPI.html: the param type is itself a link.
   const html = `<div class="headertitle"><div class="title">WorldEditorAPI Interface Reference</div></div>
 <div class="contents"><table class="memberdecls">
 <tr class="heading"><td colspan="2"><h2 class="groupheader"><a id="pub-methods" name="pub-methods"></a>Public Member Functions</h2></td></tr>
@@ -133,7 +124,6 @@ describe("parseClassPage title", () => {
 });
 
 describe("parseClassPage stray proto declarations", () => {
-  // Doxygen dumped the tail of WorldEditorAPI into a code fragment.
   const html = `<div class="headertitle"><div class="title">WorldEditorAPI Interface Reference</div></div>
 <div class="contents"><div class="memdoc"><div class="fragment">
 <div class="line">WorldEditor we = Workbench.GetModule(WorldEditor);</div>

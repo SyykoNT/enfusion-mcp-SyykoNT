@@ -12,7 +12,6 @@ import { decodeInt32LE, decodePascalString, encodePascalString } from "../../src
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (args: Record<string, unknown>) => Promise<Result>;
 
-/** Fake Workbench NET API: answers each request with handler(apiFunc, params). */
 function mockWorkbench(handler: (apiFunc: string, params: Record<string, unknown>) => unknown) {
   const server = createServer((socket: Socket) => {
     const chunks: Buffer[] = [];
@@ -52,7 +51,7 @@ describe("mode gate on wb_* tools", () => {
     const world = join(mkdtempSync(join(tmpdir(), "emcp-gate-")), "W.ent");
     mock = mockWorkbench((f, p) => {
       if (f === "EMCP_WB_GetState") return { status: "ok", mode: "edit" };
-      if (p.action === "worldInfo") return { status: "ok", worldPath: "$T:W.ent", absPath: world };
+      if (p.action === "worldInfo") return { status: "ok", worldPath: "$T:W.ent", absPath: world, entityCount: 3 };
       writeFileSync(world, "saved");
       return { status: "ok", saved: true };
     });
@@ -72,12 +71,11 @@ describe("mode gate on wb_* tools", () => {
     let mode = "edit";
     mock = mockWorkbench((f, p) => {
       if (f === "EMCP_WB_GetState") return { status: "ok", mode };
-      if (p.action === "worldInfo") return { status: "ok", worldPath: "$T:W.ent", absPath: world };
+      if (p.action === "worldInfo") return { status: "ok", worldPath: "$T:W.ent", absPath: world, entityCount: 3 };
       if (f === "EMCP_WB_EditorControl") mode = p.action === "play" ? "game" : "edit";
       return { status: "ok" };
     });
     const client = new WorkbenchClient("127.0.0.1", mock.port);
-    // Stubbed so that no test runs netstat or reads windows (wb_play reads netstat only when a layer of ours is marked).
     client.worldProbe = { netstat: async () => "Active Connections\r\n", titles: async () => ({ unavailable: "not reached" }) };
     const tools = editorTools(client);
     expect((await tools.wb_play({})).isError).toBeUndefined();
@@ -86,7 +84,7 @@ describe("mode gate on wb_* tools", () => {
 
   it("wb_save with Workbench down is an error and starts nothing", async () => {
     const client = new WorkbenchClient("127.0.0.1", 1, {} as Config);
-    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue(undefined);
+    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue({ outcome: "launched" });
     const result = await editorTools(client).wb_save({});
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("not running");

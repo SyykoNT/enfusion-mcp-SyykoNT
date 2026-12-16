@@ -1,11 +1,14 @@
-import { describe, it, expect } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { findPids } from "../../src/utils/process.js";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 import { registerScriptCreate } from "../../src/tools/script-create.js";
 import type { SearchEngine } from "../../src/index/search-engine.js";
+
+vi.mock("../../src/utils/process.js", async (orig) => ({ ...(await orig<typeof import("../../src/utils/process.js")>()), findPids: vi.fn((): number[] => []) }));
 
 type Result = { content: { text: string }[]; isError?: boolean };
 const root = mkdtempSync(join(tmpdir(), "emcp-sc-"));
@@ -24,9 +27,27 @@ describe("script_create", () => {
     expect(readdirSync(root)).toEqual(["TestAddon"]);
   });
 
+  it("refuses a method without return type and arguments and writes nothing", async () => {
+    for (const method of ["OnPostInit", "override OnPostInit", "OnPostInit(IEntity owner)", "void OnPostInit", "void OnPostInit(", "void OnPostInit((IEntity owner)"]) {
+      const r = await create({ className: "SDI2_Bare", scriptType: "component", methods: [method], projectPath: addonDir });
+      expect(r.isError, method).toBe(true);
+      expect(r.content[0].text).toContain("needs its full signature");
+    }
+    expect(readdirSync(addonDir)).toEqual(["addon.gproj"]);
+  });
+
   it("refuses a folder without .gproj", async () => {
     const r = await create({ className: "SDI2_Test", scriptType: "component", projectPath: root });
     expect(r.content[0].text).toMatch(/^Not an addon/);
+  });
+
+  const share = `\\\\localhost\\${root[0]}$\\`;
+  it.skipIf(process.platform !== "win32" || !existsSync(share))("refuses the addon given as a UNC path and writes nothing", async () => {
+    const unc = share + addonDir.slice(3);
+    const r = await create({ className: "SDI2_Unc", scriptType: "component", projectPath: unc });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toMatch(/^Refused: .*network share or device path/);
+    expect(existsSync(join(addonDir, "Scripts"))).toBe(false);
   });
 
   it("writes into the addon's Scripts/Game without a BOM and never overwrites", async () => {
@@ -50,8 +71,22 @@ describe("script_create", () => {
   });
 });
 
+describe("script_create with a renamed Workbench running", () => {
+  afterEach(() => { vi.mocked(findPids).mockReturnValue([]); });
+  it.each<[string, string[] | undefined, boolean]>([
+    ["named in the lanes file", ["D:\\WB2\\MyWorkbench.exe"], true],
+    ["not named", undefined, false],
+  ])("warns about Play only when it is %s", async (_name, workbenchLaneExes, warns) => {
+    vi.mocked(findPids).mockImplementation((image) => (image === "MyWorkbench.exe" ? [42] : []));
+    let h!: typeof create;
+    registerScriptCreate({ registerTool: (_n: string, _d: unknown, f: typeof create) => { h = f; } } as unknown as McpServer, { ...config, workbenchLaneExes });
+    const r = await h({ className: `SDI2_W${warns ? 1 : 0}`, scriptType: "component", projectPath: addonDir });
+    expect(r.isError).toBeUndefined();
+    expect(r.content[0].text.includes("Workbench is open: it auto-rebuilds")).toBe(warns);
+  });
+});
+
 describe("script_create parent-method lookup", () => {
-  // Stub index: a void hook, a bool hook, a getter and a proto method.
   const engine = {
     getClass: () => ({
       methods: [

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { rmSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { classifyPath, prefabClassifier } from "../../src/coalition/mission-prefabs.js";
 import { makeProjects } from "./fixture.js";
 

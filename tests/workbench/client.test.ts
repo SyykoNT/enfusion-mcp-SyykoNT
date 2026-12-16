@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkbenchClient, WorkbenchError, buildLaunchArgs } from "../../src/workbench/client.js";
+import { OWN_CMD, ownWorkbench } from "../helpers/own-workbench.js";
 import type { Config } from "../../src/config.js";
 import { ensureWatched } from "../../src/watchdog/auto-attach.js";
 import { logger } from "../../src/utils/logger.js";
@@ -13,13 +14,14 @@ import {
   encodePascalString,
 } from "../../src/workbench/protocol.js";
 
-/**
- * Create a mock Workbench NET API server that:
- * 1. Reads the full request
- * 2. Parses the APIFunc from the payload
- * 3. Calls the handler to produce a response
- * 4. Sends the response as a Pascal string and closes
- */
+vi.mock("../../src/utils/held-files.js", async (orig) => (await import("../helpers/held-by-looks.js")).heldWhereItCan(orig));
+
+vi.mock("../../src/utils/process.js", async (importActual) => ({
+  ...(await importActual<typeof import("../../src/utils/process.js")>()),
+  findPids: vi.fn(() => []),
+  netstat: async () => "",
+}));
+
 function createMockWorkbench(
   handler: (apiFunc: string, params: Record<string, unknown>) => unknown
 ): { server: Server; port: number; close: () => Promise<void> } {
@@ -30,7 +32,6 @@ function createMockWorkbench(
       try {
         const buf = Buffer.concat(chunks);
 
-        // Parse: int32 protocolVer + pascal clientId + pascal contentType + pascal payload
         let offset = 0;
         const { bytesRead: b0 } = decodeInt32LE(buf, offset);
         offset += b0;
@@ -43,12 +44,10 @@ function createMockWorkbench(
         const parsed = JSON.parse(payload);
         const { APIFunc, ...params } = parsed;
         const response = handler(APIFunc, params);
-        // Match real Workbench format: pascal("Ok") + pascal(JSON)
         const statusBuf = encodePascalString("Ok");
         const payloadBuf = encodePascalString(JSON.stringify(response));
         socket.end(Buffer.concat([statusBuf, payloadBuf]));
       } catch (e) {
-        // Error: just send error status string (no payload)
         const errBuf = encodePascalString(`Error: ${String(e)}`);
         socket.end(errBuf);
       }
@@ -56,7 +55,7 @@ function createMockWorkbench(
   });
 
   let resolvedPort = 0;
-  server.listen(0); // OS-assigned port
+  server.listen(0);
   const addr = server.address();
   if (addr && typeof addr !== "string") {
     resolvedPort = addr.port;
@@ -124,7 +123,7 @@ describe("WorkbenchClient", () => {
 
   it("ping returns false when server is down", async () => {
     await mockServer.close();
-    const deadClient = new WorkbenchClient("127.0.0.1", 1); // port 1 should refuse
+    const deadClient = new WorkbenchClient("127.0.0.1", 1);
     const ok = await deadClient.ping();
     expect(ok).toBe(false);
   });
@@ -147,7 +146,6 @@ describe("WorkbenchClient", () => {
     let slowServer: Server;
     let slowClient: WorkbenchClient;
     beforeEach(() => {
-      // A server that never responds. allowHalfOpen prevents Node auto-ending when client sends FIN.
       slowServer = createServer({ allowHalfOpen: true }, (socket) => {
         openSockets.push(socket);
         socket.on("data", () => {});
@@ -155,12 +153,10 @@ describe("WorkbenchClient", () => {
       slowServer.listen(0);
       const addr = slowServer.address();
       slowClient = new WorkbenchClient("127.0.0.1", addr && typeof addr !== "string" ? addr.port : 0);
-      slowClient.dialogProbe = async () => []; // the real one would start PowerShell on the test PC
-      slowClient.worldProbe.netstat = async () => ""; // so would the crash check
-      slowClient.crashProbe = { reporters: async () => [], logs: () => undefined };
+      slowClient.dialogProbe = async () => [];
+      ownWorkbench(slowClient, 7);
     });
     afterEach(async () => {
-      // Destroy all held sockets so server.close() doesn't hang
       for (const s of openSockets.splice(0)) s.destroy();
       await new Promise<void>((res) => slowServer.close(() => res()));
     });
@@ -202,8 +198,6 @@ describe("WorkbenchClient", () => {
     expect(client.toString()).toContain(String(mockServer.port));
   });
 
-  // -- State caching tests --
-
   it("state starts as disconnected/unknown", () => {
     const freshClient = new WorkbenchClient("127.0.0.1", 1);
     expect(freshClient.state.connected).toBe(false);
@@ -219,35 +213,30 @@ describe("WorkbenchClient", () => {
   });
 
   it("state.mode is extracted from response with mode field", async () => {
-    // EMCP_WB_Ping returns { mode: "edit" }
     await client.call("EMCP_WB_Ping");
     expect(client.state.mode).toBe("edit");
     expect(client.state.connected).toBe(true);
   });
 
   it("state.mode stays unknown for responses without mode field", async () => {
-    // ReloadScripts returns { status: "ok" }: no mode field
     await client.call("ReloadScripts");
     expect(client.state.mode).toBe("unknown");
     expect(client.state.connected).toBe(true);
   });
 
   it("state.connected becomes false on connection refused", async () => {
-    // First connect successfully
     await client.call("ReloadScripts");
     expect(client.state.connected).toBe(true);
 
-    // Now try a dead client
     const badClient = new WorkbenchClient("127.0.0.1", 1);
     try {
       await badClient.call("ReloadScripts", {});
-    } catch { /* expected */ }
+    } catch {}
     expect(badClient.state.connected).toBe(false);
     expect(badClient.state.mode).toBe("unknown");
   });
 
   it("state tracks mode changes across calls", async () => {
-    // Set up a server that changes mode based on the API call
     await mockServer.close();
     mockServer = createMockWorkbench((apiFunc) => {
       if (apiFunc === "EMCP_WB_EditorControl") {
@@ -260,11 +249,9 @@ describe("WorkbenchClient", () => {
     });
     const stateClient = new WorkbenchClient("127.0.0.1", mockServer.port);
 
-    // Start with "play" mode from EditorControl
     await stateClient.call("EMCP_WB_EditorControl", { action: "play" });
     expect(stateClient.state.mode).toBe("play");
 
-    // Then "edit" mode from GetState
     await stateClient.call("EMCP_WB_GetState");
     expect(stateClient.state.mode).toBe("edit");
   });
@@ -294,14 +281,6 @@ describe("WorkbenchClient", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// In-band handler failures.
-//
-// The NET API returns transport-level "Ok" even when the handler itself failed:
-// 18 of the Enforce handlers report failure by setting `status: "error"` plus a
-// message. Before this was checked, a failed mutation came back looking like a
-// success and tools rendered "**Entity Modified**" over "Entity not found".
-// ---------------------------------------------------------------------------
 describe("WorkbenchClient in-band error status", () => {
   let mock: ReturnType<typeof createMockWorkbench>;
 
@@ -375,22 +354,23 @@ describe("WorkbenchClient in-band error status", () => {
 });
 
 describe("cleanupHandlerScripts", () => {
-  it("removes the handler folder and the empty WorkbenchGame folder, and reports it", () => {
+  it("removes the handler file, keeps the folders, and reports it", async () => {
     const mod = mkdtempSync(join(tmpdir(), "emcp-"));
     const handlers = join(mod, "Scripts", "WorkbenchGame", "EnfusionMCP");
     mkdirSync(handlers, { recursive: true });
     writeFileSync(join(handlers, "EMCP_WB_Ping.c"), "");
-    expect(new WorkbenchClient("127.0.0.1", 1).cleanupHandlerScripts(mod)).toBe(true);
-    expect(existsSync(join(mod, "Scripts", "WorkbenchGame"))).toBe(false);
+    expect((await new WorkbenchClient("127.0.0.1", 1).cleanupHandlers([mod])).deleted).toHaveLength(1);
+    expect(existsSync(handlers)).toBe(true);
+    expect(existsSync(join(handlers, "EMCP_WB_Ping.c"))).toBe(false);
   });
 
-  it("keeps other scripts in the handler folder", () => {
+  it("keeps other scripts in the handler folder", async () => {
     const mod = mkdtempSync(join(tmpdir(), "emcp-"));
     const handlers = join(mod, "Scripts", "WorkbenchGame", "EnfusionMCP");
     mkdirSync(handlers, { recursive: true });
     writeFileSync(join(handlers, "EMCP_WB_Ping.c"), "");
     writeFileSync(join(handlers, "MY_Probe.c"), "");
-    expect(new WorkbenchClient("127.0.0.1", 1).cleanupHandlerScripts(mod)).toBe(true);
+    expect((await new WorkbenchClient("127.0.0.1", 1).cleanupHandlers([mod])).deleted).toHaveLength(1);
     expect(existsSync(join(handlers, "EMCP_WB_Ping.c"))).toBe(false);
     expect(existsSync(join(handlers, "MY_Probe.c"))).toBe(true);
   });
@@ -422,7 +402,7 @@ describe("probeMode", () => {
 
   it("reports not_running on a refused port and never launches", async () => {
     const client = new WorkbenchClient("127.0.0.1", 1, {} as Config);
-    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue(undefined);
+    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue({ outcome: "launched" });
     expect(await client.probeMode()).toBe("not_running");
     expect(launch).not.toHaveBeenCalled();
     expect(client.state.connected).toBe(false);
@@ -441,6 +421,405 @@ describe("probeMode", () => {
     for (const s of openSockets) s.destroy();
     await new Promise<void>((res) => slow.close(() => res()));
   }, 6000);
+});
+
+describe("handler gate", () => {
+  let mock: ReturnType<typeof createMockWorkbench> | undefined;
+  afterEach(async () => {
+    await mock?.close();
+    mock = undefined;
+  });
+
+  it("after one Undefined API func reply, sends no handler call until the built-in status shows compiled scripts", async () => {
+    const seen: string[] = [];
+    let loaded = false;
+    mock = createMockWorkbench((apiFunc) => {
+      seen.push(apiFunc);
+      if (apiFunc === "IsWorkbenchRunning") return { IsRunning: true, ScriptsCompiled: true };
+      if (apiFunc === "IsWorldEditorRunning") return { IsRunning: true, ScriptsCompiled: true };
+      if (!loaded) throw new Error("Undefined API func");
+      return { status: "ok", mode: "edit" };
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    await expect(client.rawCall("EMCP_WB_GetState")).rejects.toThrow("Undefined API func");
+    const t0 = Date.now();
+    await expect(client.rawCall("EMCP_WB_GetState")).rejects.toMatchObject({ code: "HANDLERS_ABSENT", message: expect.stringContaining("handlers not loaded") });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(seen).toEqual(["EMCP_WB_GetState"]);
+    loaded = true;
+    expect(await client.builtinStatus()).toEqual({ compiled: true, worldEditor: true });
+    expect(await client.rawCall("EMCP_WB_GetState")).toMatchObject({ mode: "edit" });
+  });
+
+  it("shuts on ScriptsCompiled false and names the ValidateScripts errors", async () => {
+    const seen: string[] = [];
+    mock = createMockWorkbench((apiFunc) => {
+      seen.push(apiFunc);
+      if (apiFunc === "IsWorkbenchRunning") return { IsRunning: true, ScriptsCompiled: false };
+      if (apiFunc === "IsWorldEditorRunning") return { IsRunning: false, ScriptsCompiled: false };
+      if (apiFunc === "ValidateScripts") return { Errors: [{ error: "Undefined variable 'x'", file: "Scripts/Game/My.c", line: 12 }], Warnings: [] };
+      return { status: "ok" };
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    expect(await client.builtinStatus()).toEqual({ compiled: false, worldEditor: false });
+    await expect(client.rawCall("EMCP_WB_Ping")).rejects.toThrow(/handlers not loaded.*Scripts\/Game\/My\.c:12 Undefined variable 'x'/);
+    await expect(client.probeMode()).resolves.toBe("no_handlers");
+    expect(seen).not.toContain("EMCP_WB_Ping");
+    expect(seen).not.toContain("EMCP_WB_GetState");
+  });
+
+  it("shuts on ScriptsCompiled false even when the second status call fails", async () => {
+    mock = createMockWorkbench((apiFunc) => {
+      if (apiFunc === "IsWorkbenchRunning") return { IsRunning: true, ScriptsCompiled: false };
+      throw new Error("protocol trouble");
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    await client.builtinStatus().catch(() => undefined);
+    expect(client.handlersHeld).toMatch(/scripts did not compile/);
+  });
+
+  it("holds only for the process it was shut for: another PID on the port opens it", async () => {
+    mock = createMockWorkbench(() => { throw new Error("Undefined API func"); });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    client.ownerProbe = { ...client.ownerProbe, platform: "win32" };
+    const row = (pid: number) => `  TCP    0.0.0.0:${mock!.port}    0.0.0.0:0    LISTENING    ${pid}\r\n`;
+    client.worldProbe.netstat = async () => row(42);
+    await expect(client.rawCall("EMCP_WB_GetState")).rejects.toThrow("Undefined API func");
+    await expect(client.rawCall("EMCP_WB_GetState")).rejects.toMatchObject({ code: "HANDLERS_ABSENT" });
+    client.worldProbe.netstat = async () => row(43);
+    await expect(client.rawCall("EMCP_WB_GetState")).rejects.toThrow("Undefined API func");
+  });
+
+  it("the second status reply shuts it too, and a wb_state after an undefined handler reply is not an error", async () => {
+    let second = false;
+    mock = createMockWorkbench((apiFunc) => {
+      if (apiFunc === "IsWorkbenchRunning") return { IsRunning: true, ScriptsCompiled: true };
+      if (apiFunc === "IsWorldEditorRunning") return { IsRunning: true, ScriptsCompiled: second };
+      throw new Error("Undefined API func");
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    expect(await client.builtinStatus()).toMatchObject({ compiled: false });
+    expect(client.handlersHeld).toMatch(/scripts did not compile/);
+    second = true;
+    const { registerWbState } = await import("../../src/tools/wb-state.js");
+    let tool!: () => Promise<{ isError?: boolean; content: { text: string }[] }>;
+    registerWbState({ registerTool: (_n: string, _d: unknown, h: typeof tool) => { tool = h; } } as never, client);
+    const r = await tool();
+    expect(r.isError).toBeUndefined();
+    expect(r.content[0].text).toContain("- **Scripts compiled:** yes");
+  });
+
+  it("a call whose connection is still being checked when the gate shuts is not written", async () => {
+    const seen: string[] = [];
+    mock = createMockWorkbench((apiFunc) => { seen.push(apiFunc); return { status: "ok" }; });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    client.ownerProbe = { ...client.ownerProbe, platform: "win32" };
+    client.handlerConnection = async () => { await new Promise((r) => setTimeout(r, 300)); return undefined as never; };
+    const call = client.rawCall("EMCP_WB_ModifyEntity", { action: "rotate" }).catch((e: unknown) => e);
+    await new Promise((r) => setTimeout(r, 100));
+    Object.assign(client, { handlerGate: { why: "handlers not loaded (test)" } });
+    expect(await call).toMatchObject({ code: "HANDLERS_ABSENT" });
+    expect(seen).toEqual([]);
+  });
+
+  it("wb_connect names a dialog that opens after the built-in status", async () => {
+    const client = new WorkbenchClient("127.0.0.1", 5775);
+    client.builtinStatus = async () => ({ compiled: true, worldEditor: true });
+    client.rawCall = async () => { throw new WorkbenchError('a dialog blocks Workbench: "Reload world"', "TIMEOUT", [{ pid: 1, dialogs: [{ hwnd: 1, cls: "Qt", text: "Reload world" } as never] }]); };
+    const { registerWbConnect } = await import("../../src/tools/wb-connect.js");
+    let tool!: () => Promise<{ isError?: boolean; content: { text: string }[] }>;
+    registerWbConnect({ registerTool: (_n: string, _d: unknown, h: typeof tool) => { tool = h; } } as never, client);
+    const r = await tool();
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain('"Reload world"');
+  });
+
+  it("holds the process it was shut for after another one had the port, and through a client made from this one", async () => {
+    let listener = 42;
+    mock = createMockWorkbench(() => { throw new Error("Undefined API func"); });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    client.ownerProbe = { ...client.ownerProbe, platform: "win32" };
+    client.worldProbe.netstat = async () => `  TCP    0.0.0.0:${mock!.port}    0.0.0.0:0    LISTENING    ${listener}\r\n`;
+    const quiet: WorkbenchClient = Object.create(client, { config: { value: undefined } });
+    await expect(quiet.rawCall("EMCP_WB_LayoutPreview")).rejects.toThrow("Undefined API func");
+    await expect(client.rawCall("EMCP_WB_ModifyEntity")).rejects.toMatchObject({ code: "HANDLERS_ABSENT" });
+    listener = 43;
+    expect(await (client as unknown as { heldGate(): Promise<string | undefined> }).heldGate()).toBeUndefined();
+    listener = 42;
+    await expect(client.rawCall("EMCP_WB_ModifyEntity")).rejects.toMatchObject({ code: "HANDLERS_ABSENT" });
+  });
+
+  it("keeps the compile errors when the second status call fails", async () => {
+    mock = createMockWorkbench((apiFunc) => {
+      if (apiFunc === "IsWorkbenchRunning") return { IsRunning: true, ScriptsCompiled: false };
+      if (apiFunc === "ValidateScripts") return { Errors: [{ error: "bad", file: "My.c", line: 7 }], Warnings: [] };
+      throw new Error("protocol trouble");
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port);
+    expect(await client.builtinStatus()).toEqual({ compiled: false });
+    expect(client.handlersHeld).toContain("My.c:7 bad");
+  });
+
+  it("wb_connect under a profile shows a Workbench without handlers as connected", async () => {
+    mock = createMockWorkbench((apiFunc) => {
+      if (apiFunc.startsWith("IsW")) return { IsRunning: true, ScriptsCompiled: true };
+      throw new Error("Undefined API func");
+    });
+    const client = new WorkbenchClient("127.0.0.1", mock.port, { profile: "p" } as never);
+    const { registerWbConnect } = await import("../../src/tools/wb-connect.js");
+    let tool!: () => Promise<{ isError?: boolean; content: { text: string }[] }>;
+    registerWbConnect({ registerTool: (_n: string, _d: unknown, h: typeof tool) => { tool = h; } } as never, client);
+    const r = await tool();
+    expect(r.isError).toBeUndefined();
+    expect(r.content[0].text).toContain("**Workbench Connected**");
+  });
+
+  it("refuses a pinned handler call while shut, unsent", async () => {
+    const client = new WorkbenchClient("127.0.0.1", 1);
+    Object.assign(client, { handlerGate: { why: "handlers not loaded (test)" } });
+    expect(await client.callPinned("EMCP_WB_Exit", { save: true }, {})).toEqual({ kind: "refused", why: "handlers not loaded (test)" });
+  });
+});
+
+describe("a modal dialog costs one fast, named failure", () => {
+  const RELOAD = { hwnd: 1, cls: "Qt683QWindowIcon", text: "Reload world", visible: true, buttons: ["Yes", "No", "Cancel"], children: [{ hwnd: 2, cls: "Text", text: "Do you want to save changes?" }] };
+  const STEAM = { hwnd: 3, cls: "#32770", text: "Arma Reforger Workbench", visible: true, buttons: ["OK"], children: [{ hwnd: 4, cls: "Static", text: "Could not initialize Steam platform." }] };
+  const silent: Socket[] = [];
+  let server: Server | undefined;
+  afterEach(async () => {
+    for (const s of silent.splice(0)) s.destroy();
+    await new Promise<void>((done) => (server ? server.close(() => done()) : done()));
+    server = undefined;
+  });
+  async function blocked() {
+    server = createServer({ allowHalfOpen: true }, (socket) => { silent.push(socket); socket.resume(); });
+    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    return (server.address() as { port: number }).port;
+  }
+  function client(port: number, win: object) {
+    const c = new WorkbenchClient("127.0.0.1", port);
+    c.ownerProbe = { ...c.ownerProbe, platform: "win32" };
+    c.ownRun = async () => ({ run: { pid: 4242, created: 7, cmd: "" } });
+    c.dialogProbe = async (pids) => pids.map((pid) => ({ pid, dialogs: [win as never] }));
+    return c;
+  }
+
+  it.each(["EMCP_WB_GetState", "EMCP_WB_ModifyEntity"])("%s fails within 3 s naming the title, text and buttons", async (api) => {
+    const c = client(await blocked(), RELOAD);
+    const t0 = Date.now();
+    const e = await c.call(api, { action: "rotate" }).catch((x: unknown) => x);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(e).toBeInstanceOf(WorkbenchError);
+    expect((e as WorkbenchError).message).toContain('"Reload world"');
+    expect((e as WorkbenchError).message).toContain("Do you want to save changes?");
+    expect((e as WorkbenchError).message).toContain("buttons: Yes, No, Cancel");
+  });
+
+  it("the mode probe of a tool names the dialog within 3 s", async () => {
+    const { ensureMode } = await import("../../src/workbench/status.js");
+    const c = client(await blocked(), RELOAD);
+    const t0 = Date.now();
+    const why = await ensureMode(c, "edit", "rotate");
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(why).toContain('"Reload world"');
+  });
+
+  const LEAK = { hwnd: 7, cls: "#32770", text: "Assertion Failed", visible: true, children: [{ hwnd: 8, cls: "Static", text: "Reason: Resources are leaking! Check log!" }, { hwnd: 9, cls: "Button", text: "&Ignore" }] };
+
+  it("a dialog the watcher clears costs the call nothing", async () => {
+    server = createServer({ allowHalfOpen: true }, (socket) => {
+      silent.push(socket);
+      socket.resume();
+      setTimeout(() => socket.end(Buffer.concat([encodePascalString("Ok"), encodePascalString('{"status":"ok"}')])), 3500);
+    });
+    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    const c = client((server.address() as { port: number }).port, LEAK);
+    const asked = vi.fn(() => true);
+    c.watcherAnswers = asked;
+    await expect(c.rawCall("EMCP_WB_Ping")).resolves.toEqual({ status: "ok" });
+    expect(asked).toHaveBeenCalledWith(expect.objectContaining({ pid: 4242, created: 7 }), [LEAK]);
+  });
+
+  it("a dialog the watcher should answer is reported once it had 20 s, a new one gets its own 20 s", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const c = client(1, LEAK);
+      c.watcherAnswers = () => true;
+      const t0 = Date.now();
+      expect(await c.blockingDialog()).toBeUndefined();
+      expect(c.recentDialog).toContain("Resources are leaking");
+      vi.setSystemTime(t0 + 19_000);
+      expect(await c.blockingDialog()).toBeUndefined();
+      c.dialogProbe = async (pids) => pids.map((pid) => ({ pid, unavailable: "timeout" }));
+      expect(await c.blockingDialog()).toBeUndefined();
+      c.dialogProbe = async (pids) => pids.map((pid) => ({ pid, dialogs: [LEAK as never] }));
+      vi.setSystemTime(t0 + 20_000);
+      expect((await c.blockingDialog())?.text).toContain("Resources are leaking");
+      c.dialogProbe = async (pids) => pids.map((pid) => ({ pid, dialogs: [] }));
+      expect(await c.blockingDialog()).toBeUndefined();
+      expect(c.recentDialog).toBeUndefined();
+      c.dialogProbe = async (pids) => pids.map((pid) => ({ pid, dialogs: [LEAK as never] }));
+      expect(await c.blockingDialog()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is not named any more by a look that began before Workbench answered", async () => {
+    server = createServer({ allowHalfOpen: true }, (socket) => {
+      silent.push(socket);
+      socket.resume();
+      socket.end(Buffer.concat([encodePascalString("Ok"), encodePascalString('{"status":"ok"}')]));
+    });
+    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    const c = client((server.address() as { port: number }).port, LEAK);
+    c.watcherAnswers = () => true;
+    let look!: () => void;
+    let looking!: () => void;
+    const started = new Promise<void>((done) => { looking = done; });
+    c.dialogProbe = (pids) => new Promise((done) => {
+      look = () => done(pids.map((pid) => ({ pid, dialogs: [LEAK as never] })));
+      looking();
+    });
+    c.watcherAnswers = () => false;
+    const early = c.blockingDialog();
+    await started;
+    await c.rawCall("EMCP_WB_Ping");
+    look();
+    expect(await early).toBeUndefined();
+    expect(c.recentDialog).toBeUndefined();
+  });
+
+  it("is reported at once without a watcher that answers it, and after a refused connection", async () => {
+    const c = client(1, LEAK);
+    expect((await c.blockingDialog())?.text).toContain("Resources are leaking");
+    c.watcherAnswers = () => true;
+    Object.assign(c, { lastRecorded: { pid: 4242, created: 7 } });
+    c.ownerProbe = { ...c.ownerProbe, proc: async (pid: number) => ({ pid, ppid: 1, cmd: "", created: 7 }) };
+    expect((await c.blockingDialog(true))?.text).toContain("Resources are leaking");
+  });
+
+  it("a request not yet written when the dialog is named is never written, and is not reported pending", async () => {
+    const bytes: number[] = [];
+    server = createServer({ allowHalfOpen: true }, (socket) => { silent.push(socket); socket.on("data", (d) => bytes.push(d.length)); });
+    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    const c = client((server.address() as { port: number }).port, RELOAD);
+    c.handlerConnection = async () => { await new Promise((r) => setTimeout(r, 2500)); return undefined as never; };
+    const e = await c.call("EMCP_WB_ModifyEntity", { action: "rotate" }).catch((x: unknown) => x);
+    expect((e as WorkbenchError).message).toContain("Nothing was sent.");
+    await new Promise((r) => setTimeout(r, 2000));
+    expect(bytes).toEqual([]);
+    const { formatConnectionStatus } = await import("../../src/workbench/status.js");
+    expect(formatConnectionStatus(c)).not.toMatch(/pending/);
+  });
+
+  it("a dialog of the run this server started is not named while another process owns the port", async () => {
+    const c = client(await blocked(), RELOAD);
+    c.ownRun = async () => ({ listed: 999 });
+    Object.assign(c, { lastRecorded: { pid: 4242, created: 7 } });
+    c.ownerProbe = { ...c.ownerProbe, proc: async (pid: number) => ({ pid, ppid: 1, cmd: "", created: 7 }) };
+    expect(await c.blockingDialog()).toBeUndefined();
+  });
+
+  it("an unknown-handler answer that comes after the dialog failure still shuts the gate", async () => {
+    server = createServer({ allowHalfOpen: true }, (socket) => {
+      silent.push(socket);
+      socket.resume();
+      setTimeout(() => socket.end(Buffer.concat([encodePascalString("Undefined API func"), encodePascalString("{}")])), 1600);
+    });
+    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    const c = client((server.address() as { port: number }).port, RELOAD);
+    c.worldProbe.netstat = async () => "";
+    const e = await c.rawCall("EMCP_WB_Ping").catch((x: unknown) => x);
+    expect((e as WorkbenchError).message).toContain('"Reload world"');
+    expect((e as WorkbenchError).maybeSent).toBe(true);
+    await vi.waitFor(() => expect(c.handlersHeld).toMatch(/Undefined API func/), { timeout: 4000 });
+  });
+
+  it("a request bound to one process never names another one's dialog, and a profile reads only the bound one", async () => {
+    const alive = async (pid: number) => ({ pid, ppid: 1, cmd: "", created: 7 });
+    const c = client(await blocked(), RELOAD);
+    c.ownerProbe = { ...c.ownerProbe, proc: alive };
+    c.ownRun = async () => ({ run: { pid: 43, created: 9, cmd: "" } });
+    const probe = vi.spyOn(c, "dialogProbe");
+    expect(await c.blockingDialog(false, { pid: 4242, created: 7 })).toBeUndefined();
+    expect(probe).not.toHaveBeenCalled();
+    expect((await c.blockingDialog(false, { pid: 4242, created: 7, owned: true }))?.dialogs[0].pid).toBe(4242);
+    expect(probe.mock.calls).toEqual([[[4242]]]);
+    expect(await c.blockingDialog(false, { pid: 4242, created: 8, owned: true })).toBeUndefined();
+    const p = client(1, RELOAD);
+    p.ownerProbe = { ...p.ownerProbe, proc: alive };
+    Object.defineProperty(p, "config", { value: { profile: "p" } });
+    const ownRun = vi.spyOn(p, "ownRun");
+    expect(await p.blockingDialog()).toBeUndefined();
+    expect((await p.blockingDialog(false, { pid: 4242, created: 7 }))?.text).toContain('"Reload world"');
+    expect(ownRun).not.toHaveBeenCalled();
+  });
+
+  it("a live tool without a footer shows the pending mutation, a tool that reads no Workbench does not", async () => {
+    const { invocationTools } = await import("../../src/workbench/client.js");
+    const c = client(await blocked(), RELOAD);
+    await c.call("EMCP_WB_ModifyEntity", { action: "rotate" }).catch(() => undefined);
+    const tools: Record<string, () => Promise<{ content: { text: string }[] }>> = {};
+    const server = invocationTools({ registerTool: (n: string, _d: unknown, h: never) => { tools[n] = h; } } as never, c);
+    for (const n of ["wb_undo_redo", "capture_viewport", "game_duplicate", "scenario_create", "api_search"]) server.registerTool(n, {} as never, (async () => ({ content: [{ type: "text", text: "done" }] })) as never);
+    expect((await tools.wb_undo_redo()).content.map((x) => x.text).join("\n")).toMatch(/Pending: EMCP_WB_ModifyEntity rotate timed out/);
+    for (const n of ["capture_viewport", "game_duplicate", "scenario_create"]) expect((await tools[n]()).content).toHaveLength(2);
+    expect((await tools.api_search()).content).toHaveLength(1);
+    c.forgetPending();
+    expect((await tools.wb_undo_redo()).content).toHaveLength(1);
+  });
+
+  it("names the buttons of a native box, which it reads as Button children", async () => {
+    const { formatDialogs } = await import("../../src/watchdog/signals.js");
+    const text = formatDialogs([{ pid: 1, dialogs: [{ hwnd: 3, cls: "#32770", text: "Arma Reforger Workbench", visible: true,
+      children: [{ hwnd: 4, cls: "Static", text: "Could not initialize Steam platform." }, { hwnd: 5, cls: "Button", text: "OK" }] } as never] }]);
+    expect(text).toContain('"Arma Reforger Workbench" (#32770): "Could not initialize Steam platform." buttons: OK');
+  });
+
+  it("a Workbench this server started that never listens (Steam dialog) is named, not called not running", async () => {
+    const c = client(1, STEAM);
+    c.ownRun = async () => ({});
+    Object.assign(c, { lastRecorded: { pid: 4242, created: 7 } });
+    c.ownerProbe = { ...c.ownerProbe, proc: async (pid: number) => ({ pid, ppid: 1, cmd: "", created: 7 }) };
+    const e = await c.call("EMCP_WB_GetState").catch((x: unknown) => x);
+    expect((e as WorkbenchError).message).toContain("Could not initialize Steam platform.");
+    const { ensureMode } = await import("../../src/workbench/status.js");
+    expect(await ensureMode(c, "edit", "rotate")).toContain("Could not initialize Steam platform.");
+  });
+});
+
+describe("a timed-out mutation is reported pending", () => {
+  it("names it in the footer until a later call answers, then once as processed", async () => {
+    const { formatConnectionStatus } = await import("../../src/workbench/status.js");
+    let answer = false;
+    const silent: Socket[] = [];
+    const server = createServer({ allowHalfOpen: true }, (socket) => {
+      if (!answer) { silent.push(socket); socket.resume(); return; }
+      socket.resume();
+      socket.on("end", () => socket.end(Buffer.concat([encodePascalString("Ok"), encodePascalString('{"status":"ok","mode":"edit"}')])));
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const c = new WorkbenchClient("127.0.0.1", (server.address() as { port: number }).port);
+    try {
+      await expect(c.call("EMCP_WB_ModifyEntity", { action: "rotate" }, { timeout: 200, noDiagnose: true })).rejects.toMatchObject({ code: "TIMEOUT" });
+      expect(formatConnectionStatus(c)).toMatch(/EMCP_WB_ModifyEntity rotate.*timed out.*pending/);
+      expect(formatConnectionStatus(c)).toMatch(/pending/);
+      answer = true;
+      await c.call("EMCP_WB_GetState");
+      expect(formatConnectionStatus(c)).toMatch(/EMCP_WB_ModifyEntity rotate.*answered another call since.*Whether it ran is unknown/);
+      expect(formatConnectionStatus(c)).not.toMatch(/EMCP_WB_ModifyEntity/);
+      answer = false;
+      await expect(c.call("EMCP_WB_GetState", {}, { timeout: 200, noDiagnose: true })).rejects.toMatchObject({ code: "TIMEOUT" });
+      await expect(c.call("EMCP_WB_Prefabs", { action: "listArrayItems" }, { timeout: 200, noDiagnose: true })).rejects.toMatchObject({ code: "TIMEOUT" });
+      expect(formatConnectionStatus(c)).not.toMatch(/pending/);
+      await expect(c.call("EMCP_WB_Exit", { save: false }, { timeout: 200, noDiagnose: true })).rejects.toMatchObject({ code: "TIMEOUT" });
+      expect(formatConnectionStatus(c)).toMatch(/EMCP_WB_Exit timed out.*pending/);
+    } finally {
+      for (const s of silent) s.destroy();
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+  });
 });
 
 describe("missing handlers in a running Workbench", () => {
@@ -481,7 +860,7 @@ describe("buildLaunchArgs", () => {
   });
 });
 
-describe("automatic watch check (B-093)", () => {
+describe("automatic watch check", () => {
   const AUTO = { autoWatch: true } as Config;
   const T = new Date("2026-11-08T18:00:00").getTime();
   const flush = () => new Promise((r) => setImmediate(r));
@@ -538,10 +917,10 @@ describe("automatic watch check (B-093)", () => {
   });
 
   it("a call that ends in CONNECTION_REFUSED ends the pause: the next call after a Workbench restart checks at once", async () => {
-    const c = new WorkbenchClient("127.0.0.1", 1, AUTO); // nothing listens on port 1
+    const c = new WorkbenchClient("127.0.0.1", 1, AUTO);
     const check = vi.fn(attached);
     c.watchCheck = check;
-    await c.call("ReloadScripts", {}).catch(() => {}); // the request-start check is ok and sets the pause; the refusal then ends it
+    await c.call("ReloadScripts", {}).catch(() => {});
     await flush();
     expect(check).toHaveBeenCalledOnce();
     await c.call("ReloadScripts", {}).catch(() => {});
@@ -559,12 +938,12 @@ describe("automatic watch check (B-093)", () => {
     expect(check).toHaveBeenCalledTimes(2);
   });
 
-  it("a check that started before a refusal cannot set a new 60 s pause afterwards (B-099 item 3)", async () => {
+  it("a check that started before a refusal cannot set a new 60 s pause afterwards", async () => {
     const c = new WorkbenchClient("127.0.0.1", 1, AUTO);
     let release: (r: { ok: boolean; text: string }) => void = () => {};
     const check = vi.fn(() => new Promise<{ ok: boolean; text: string }>((r) => (release = r)));
     c.watchCheck = check;
-    await c.call("ReloadScripts", {}).catch(() => {}); // the check starts, the refusal ends the pause, the check is still open
+    await c.call("ReloadScripts", {}).catch(() => {});
     release({ ok: true, text: "Workbench PID 19524 is watched by watcher PID 600." });
     await flush();
     await c.call("ReloadScripts", {}).catch(() => {});
@@ -576,7 +955,7 @@ describe("automatic watch check (B-093)", () => {
     vi.setSystemTime(T);
     const c = new WorkbenchClient("127.0.0.1", mock.port, AUTO);
     const wb = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Arma Reforger Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe -gproj x";
-    const start = vi.fn(() => 700); // never writes the lock
+    const start = vi.fn(() => 700);
     c.watchCheck = () =>
       ensureWatched(mock.port, "127.0.0.1", {
         stateDir: mkdtempSync(join(tmpdir(), "emcp-cw-")), platform: "win32", settleMs: 0, owned: () => false, alive: () => false, start, base: {},
@@ -644,9 +1023,9 @@ describe("automatic watch check (B-093)", () => {
       slow.listen(0);
       const addr = slow.address();
       c = new WorkbenchClient("127.0.0.1", addr && typeof addr !== "string" ? addr.port : 0, AUTO);
-      c.dialogProbe = async () => []; // the real one would start PowerShell on the test PC
-      c.worldProbe.netstat = async () => ""; // so would the crash check
-      c.crashProbe = { reporters: async () => [], logs: () => undefined };
+      c.dialogProbe = async () => [];
+      c.worldProbe.netstat = async () => "";
+      ownWorkbench(c, 19524, OWN_CMD, T);
     });
     afterEach(async () => {
       for (const s of openSockets.splice(0)) s.destroy();
@@ -654,7 +1033,7 @@ describe("automatic watch check (B-093)", () => {
     });
 
     it("the error carries the check's line; the 60 s pause set by the request-start check is honoured, not rerun", async () => {
-      const check = vi.fn(async () => ({ ok: true, text: "Workbench PID 19524 is watched by watcher PID 600." }));
+      const check = vi.fn(async () => ({ ok: true, text: "Workbench PID 19524 is watched by watcher PID 600.", run: { pid: 19524, created: T } }));
       c.watchCheck = check;
       const err = await c.call("ReloadScripts", {}, { timeout: 200 }).catch((e) => e);
       expect(err).toBeInstanceOf(WorkbenchError);
@@ -662,6 +1041,45 @@ describe("automatic watch check (B-093)", () => {
       expect(err.message).toContain("timed out after 200ms");
       expect(err.message).toContain("Watchdog: Workbench PID 19524 is watched by watcher PID 600.");
       expect(check).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<["call" | "callBound", boolean]>([["call", false], ["call", true], ["callBound", true]])("%s with noWatch and noDiagnose %s: a timeout probes only without the option", async (via, noDiagnose) => {
+      const probes = { watch: vi.fn(async () => ({ ok: true, text: "watched" })), dialog: vi.fn(async () => []), reporters: vi.fn(async () => []), listeners: vi.fn(c.ownerProbe.listeners) };
+      c.watchCheck = probes.watch;
+      c.dialogProbe = probes.dialog;
+      c.preflightProbe.processes = probes.reporters;
+      c.ownerProbe.listeners = probes.listeners;
+      const options = { timeout: 100, ...(noDiagnose ? { noWatch: true, noDiagnose } : {}) };
+      const peer = {
+        pid: 70, created: 1000, refuse: () => undefined,
+        deps: {
+          connection: async (s: { address: string; port: number; peerAddress: string; peerPort: number }) =>
+            JSON.stringify({ LocalAddress: s.address, LocalPort: s.port, RemoteAddress: s.peerAddress, RemotePort: s.peerPort, OwningProcess: 70 }),
+          proc: async () => ({ pid: 70, ppid: 1, cmd: "", created: 1000 }),
+        },
+      };
+      const err = await (via === "call" ? c.call("ReloadScripts", {}, options) : c.callBound("ReloadScripts", {}, peer, options)).catch((e) => e);
+      expect(err.code).toBe("TIMEOUT");
+      if (noDiagnose) {
+        expect(err.message).toBe('Workbench call "ReloadScripts" timed out after 100ms');
+        for (const probe of Object.values(probes)) expect(probe).not.toHaveBeenCalled();
+      } else {
+        for (const probe of Object.values(probes)) expect(probe).toHaveBeenCalled();
+      }
+    });
+
+    it.each([false, true])("noDiagnose %s: a connection reset runs the crash check only without it", async (noDiagnose) => {
+      const reset = createServer((socket) => socket.on("data", () => socket.resetAndDestroy()));
+      reset.listen(0);
+      const addr = reset.address();
+      const r = new WorkbenchClient("127.0.0.1", addr && typeof addr !== "string" ? addr.port : 0, { ...AUTO, autoWatch: false });
+      ownWorkbench(r);
+      const reporters = vi.fn(async () => []);
+      r.preflightProbe.processes = reporters;
+      const err = await r.call("ReloadScripts", {}, { noDiagnose }).catch((e) => e);
+      await new Promise<void>((res) => reset.close(() => res()));
+      expect(err.message).toContain("ECONNRESET");
+      expect(reporters).toHaveBeenCalledTimes(noDiagnose ? 0 : 1);
     });
 
     it("a result that is not ok is checked again for the reply", async () => {
@@ -672,11 +1090,11 @@ describe("automatic watch check (B-093)", () => {
       expect(check).toHaveBeenCalledTimes(2);
     });
 
-    it("a watcher that never claims: five timed-out calls within 60 s start exactly one watcher (B-097 item 2)", async () => {
+    it("a watcher that never claims: five timed-out calls within 60 s start exactly one watcher", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(T);
       const wb = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Arma Reforger Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe -gproj x";
-      const start = vi.fn(() => 700); // never writes the lock
+      const start = vi.fn(() => 700);
       c.watchCheck = () =>
         ensureWatched(5775, "127.0.0.1", {
           stateDir: mkdtempSync(join(tmpdir(), "emcp-cw-")), platform: "win32", settleMs: 0, owned: () => false, alive: () => false, start, base: {},

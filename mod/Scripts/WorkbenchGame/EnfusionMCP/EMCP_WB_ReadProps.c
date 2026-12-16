@@ -1,29 +1,7 @@
-/**
- * EMCP_WB_ReadProps.c - Read resolved property values from a prefab or config
- *
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_ReadProps"
- *
- * Reads through the engine rather than by parsing .et/.conf text, so
- * inheritance is already resolved: a value the prefab does not set itself is
- * returned as its inherited value, with isDirect=0 to say where it came from.
- * That removes any need to walk parent prefabs, follow .conf references, or
- * extract vanilla data from .pak files.
- *
- * The `path` navigates from the container root:
- *   @ClassName   component with that class name (entity sources only)
- *   Name         nested object via GetObject
- *   Name[i]      i-th element of an object array via GetObjectArray
- *
- * e.g. "@VehicleWheeledSimulation/Simulation/Engine"
- *      "@VehicleWheeledSimulation/Simulation/Axles[0]/Suspension"
- *      "@VehicleWheeledSimulation/Simulation/Pacejka/Longitudinal"
- *      "@SCR_TerrainDragComponent_BK"          (whole component)
- */
-
 class EMCP_WB_ReadPropsRequest : JsonApiStruct
 {
-	string resource;   // ResourceName of the .et/.conf, with or without {GUID}
-	string path;       // navigation path, "" for the root container
+	string resource;
+	string path;
 
 	void EMCP_WB_ReadPropsRequest()
 	{
@@ -42,8 +20,6 @@ class EMCP_WB_ReadPropsResponse : JsonApiStruct
 	int varCount;
 	ref array<string> m_aNames;
 	ref array<string> m_aValues;
-	// 1 = written in this file, 0 = inherited from an ancestor. Mirrors the
-	// ovr / inh badge the tuner already shows.
 	ref array<int> m_aDirect;
 
 	void EMCP_WB_ReadPropsResponse()
@@ -65,8 +41,6 @@ class EMCP_WB_ReadPropsResponse : JsonApiStruct
 
 class EMCP_WB_ReadProps : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
-	//! Component of a given class name on an entity source, or null.
 	static BaseContainer FindComponent(IEntitySource entSrc, string className)
 	{
 		int count = entSrc.GetComponentCount();
@@ -79,28 +53,21 @@ class EMCP_WB_ReadProps : NetApiHandler
 		return null;
 	}
 
-	//------------------------------------------------------------------------------------------------
-	//! Split "Axles[0]" into name "Axles" and index 0. Index is -1 when absent.
-	static void ParseSegment(string segment, out string name, out int index)
+	static bool ParseSegment(string segment, out string name, out int index)
 	{
+		name = "";
 		index = -1;
-		name = segment;
 
-		int open = segment.IndexOf("[");
-		if (open < 0)
-			return;
+		array<ref ContainerIdPathEntry> entries = {};
+		string err;
+		if (!EMCP_WB_ArrayEdit.ParsePath(segment, entries, err) || entries.Count() != 1)
+			return false;
 
-		int close = segment.IndexOf("]");
-		if (close <= open)
-			return;
-
-		name = segment.Substring(0, open);
-		string num = segment.Substring(open + 1, close - open - 1);
-		index = num.ToInt();
+		name = entries[0].PropertyName;
+		index = entries[0].Index;
+		return true;
 	}
 
-	//------------------------------------------------------------------------------------------------
-	//! Walk `path` down from `root`. Returns null if any step is missing.
 	static BaseContainer Navigate(BaseContainer root, string path, out string failedAt)
 	{
 		failedAt = "";
@@ -135,7 +102,11 @@ class EMCP_WB_ReadProps : NetApiHandler
 
 			string name;
 			int index;
-			ParseSegment(segment, name, index);
+			if (!ParseSegment(segment, name, index))
+			{
+				failedAt = segment + " (bad segment: use name or name[index])";
+				return null;
+			}
 
 			if (index >= 0)
 			{
@@ -161,12 +132,24 @@ class EMCP_WB_ReadProps : NetApiHandler
 		return current;
 	}
 
-	//------------------------------------------------------------------------------------------------
-	//! The value the container holds, as text. Get() with a variable of the property's type
-	//! (per GetDataVarType) gives the held value; GetDefaultAsString gave the class default
-	//! on 1.9, so it is used only for types not handled below.
-	// shortcut: types other than scalar, int, flags, bool, string, resource name and vector3 still
-	// report the class default, add a case when a user needs one.
+	static string FloatText(float f)
+	{
+		for (int dec = 0; dec < 50; dec++)
+		{
+			string s = f.ToString(-1, dec);
+			if (s.ToFloat() == f)
+				return s;
+		}
+		return f.ToString();
+	}
+
+	static bool HasTypedRead(DataVarType varType)
+	{
+		return varType == DataVarType.SCALAR || varType == DataVarType.SCALAR_ARRAY || varType == DataVarType.INTEGER
+			|| varType == DataVarType.FLAGS || varType == DataVarType.BOOLEAN || varType == DataVarType.STRING
+			|| varType == DataVarType.RESOURCE_NAME || varType == DataVarType.VECTOR3;
+	}
+
 	static bool ReadHeldValue(BaseContainer cont, int varIndex, string varName, out string val)
 	{
 		DataVarType varType = cont.GetDataVarType(varIndex);
@@ -176,7 +159,22 @@ class EMCP_WB_ReadProps : NetApiHandler
 			float fVal;
 			if (!cont.Get(varName, fVal))
 				return false;
-			val = fVal.ToString();
+			val = FloatText(fVal);
+			return true;
+		}
+
+		if (varType == DataVarType.SCALAR_ARRAY)
+		{
+			array<float> aVal = {};
+			if (!cont.Get(varName, aVal))
+				return false;
+			val = "";
+			foreach (int i, float item : aVal)
+			{
+				if (i > 0)
+					val += ",";
+				val += FloatText(item);
+			}
 			return true;
 		}
 
@@ -186,6 +184,15 @@ class EMCP_WB_ReadProps : NetApiHandler
 			if (!cont.Get(varName, nVal))
 				return false;
 			val = nVal.ToString();
+			if (varType != DataVarType.INTEGER)
+				return true;
+
+			array<string> names = {};
+			array<int> values = {};
+			cont.GetEnumValues(varIndex, names, values);
+			int at = values.Find(nVal);
+			if (at >= 0 && at < names.Count())
+				val = names[at] + " (" + val + ")";
 			return true;
 		}
 
@@ -209,20 +216,18 @@ class EMCP_WB_ReadProps : NetApiHandler
 			vector vVal;
 			if (!cont.Get(varName, vVal))
 				return false;
-			val = vVal[0].ToString() + " " + vVal[1].ToString() + " " + vVal[2].ToString();
+			val = FloatText(vVal[0]) + " " + FloatText(vVal[1]) + " " + FloatText(vVal[2]);
 			return true;
 		}
 
 		return cont.GetDefaultAsString(varName, val);
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_ReadPropsRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_ReadPropsRequest req = EMCP_WB_ReadPropsRequest.Cast(request);
@@ -238,8 +243,6 @@ class EMCP_WB_ReadProps : NetApiHandler
 			return resp;
 		}
 
-		// The Resource must stay in scope for as long as the BaseContainer is
-		// used: dropping it lets the engine dispose the container immediately.
 		Resource res = BaseContainerTools.LoadContainer(req.resource);
 		if (!res || !res.IsValid())
 		{
@@ -267,6 +270,14 @@ class EMCP_WB_ReadProps : NetApiHandler
 
 		resp.className = target.GetClassName();
 
+		BaseContainer parentTarget = null;
+		BaseContainer parentRoot = root.GetAncestor();
+		if (parentRoot)
+		{
+			string parentFailedAt;
+			parentTarget = Navigate(parentRoot, req.path, parentFailedAt);
+		}
+
 		int numVars = target.GetNumVars();
 		for (int v = 0; v < numVars; v++)
 		{
@@ -275,9 +286,18 @@ class EMCP_WB_ReadProps : NetApiHandler
 			if (!ReadHeldValue(target, v, varName, val))
 				continue;
 
+			bool direct = target.IsVariableSetDirectly(varName);
+			if (direct && parentTarget && HasTypedRead(target.GetDataVarType(v)))
+			{
+				int parentIndex = parentTarget.GetVarIndex(varName);
+				string parentVal;
+				if (parentIndex >= 0 && ReadHeldValue(parentTarget, parentIndex, varName, parentVal) && parentVal == val)
+					direct = false;
+			}
+
 			resp.m_aNames.Insert(varName);
 			resp.m_aValues.Insert(val);
-			if (target.IsVariableSetDirectly(varName))
+			if (direct)
 				resp.m_aDirect.Insert(1);
 			else
 				resp.m_aDirect.Insert(0);

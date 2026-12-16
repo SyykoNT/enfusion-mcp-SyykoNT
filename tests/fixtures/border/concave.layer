@@ -1,0 +1,28 @@
+COA_GameBorder TestBorder : "{318DDE6633C34CF1}PrefabsMissionMaking/GameBorders/GameBorder.et" {
+ Points {
+  ShapePoint {
+   Position 100 0 100
+  }
+  ShapePoint {
+   Position 100 0 200
+  }
+  ShapePoint {
+   Position 200 0 200
+  }
+  ShapePoint {
+   Position 150 0 150.01
+  }
+  ShapePoint {
+   Position 200 0 100
+  }
+  ShapePoint {
+   Position 180 0 100
+  }
+  ShapePoint {
+   Position 150 0 149.99
+  }
+  ShapePoint {
+   Position 120 0 100
+  }
+ }
+}

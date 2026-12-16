@@ -6,8 +6,6 @@ import type { Config } from "../../src/config.js";
 import { myGamesDir } from "../../src/utils/game-paths.js";
 import { forbiddenRoot } from "../../src/utils/safe-path.js";
 
-// Its own file and temp home, set before the first myGamesDir() call: myGamesDir caches the Windows Documents folder, and where the
-// registry holds it as %USERPROFILE%\Documents the cached value keeps the home of that first call (a hosted Windows runner does).
 const root = mkdtempSync(join(tmpdir(), "emcp-dprl-"));
 process.env.USERPROFILE = process.env.HOME = join(root, "home");
 

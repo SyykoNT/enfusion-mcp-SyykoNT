@@ -1,0 +1,22 @@
+{
+  "installed cold": {
+    "text": "pak_search_text in every installed Workshop addon and the base game (2 of 2 layers, 0.0 MB searched)\n\nquery \"FindMe\": 2 hits in 2 files (ArmaReforger 1, Packed 1)\nArmaReforger Scripts/Game/Base.c:1: FindMe in the game\nPacked Scripts/Game/Packed.c:1: FindMe packed\n-- shown hits 1-2 of 2 (end)",
+    "isError": false
+  },
+  "installed stored": {
+    "text": "pak_search_text in every installed Workshop addon and the base game (2 of 2 layers, 0.0 MB searched)\n\nquery \"FindMe\": 2 hits in 2 files (ArmaReforger 1, Packed 1)\nArmaReforger Scripts/Game/Base.c:1: FindMe in the game\nPacked Scripts/Game/Packed.c:1: FindMe packed\n-- shown hits 1-2 of 2 (end)",
+    "isError": false
+  },
+  "loose": {
+    "text": "pak_search_text in stack \"Loose\" (1 of 1 layers, 0.0 MB searched)\n\nquery \"FindMe\": 1 hits in 1 files (Loose 1)\nLoose Scripts/Game/Loose.c:1: FindMe loose\n-- shown hits 1-1 of 1 (end)",
+    "isError": false
+  },
+  "extra extensions": {
+    "text": "pak_search_text in stack \"Loose\" (2 of 2 layers, 0.0 MB searched)\nuncached scan: .st read from the layers on this call, not stored\n\nquery \"FindMe\": 2 hits in 2 files (Packed 1, Loose 1)\nPacked Strings/Packed.st:1: FindMe in a string table\nLoose Strings/Loose.st:1: FindMe in a loose string table\n-- shown hits 1-2 of 2 (end)",
+    "isError": false
+  },
+  "mixed extensions": {
+    "text": "pak_search_text in stack \"Loose\" (2 of 2 layers, 0.0 MB searched)\nuncached scan: .st read from the layers on this call, not stored\n\nquery \"FindMe\": 4 hits in 4 files (Packed 2, Loose 2)\nPacked Scripts/Game/Packed.c:1: FindMe packed\nPacked Strings/Packed.st:1: FindMe in a string table\nLoose Scripts/Game/Loose.c:1: FindMe loose\nLoose Strings/Loose.st:1: FindMe in a loose string table\n-- shown hits 1-4 of 4 (end)",
+    "isError": false
+  }
+}

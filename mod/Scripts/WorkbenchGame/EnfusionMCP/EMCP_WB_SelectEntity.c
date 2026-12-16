@@ -1,16 +1,3 @@
-/**
- * EMCP_WB_SelectEntity.c - Selection management handler
- *
- * Actions: select, deselect, clear, getSelected
- * Note: The WorldEditorAPI does not expose AddToEntitySelection publicly.
- * "select" uses ClearEntitySelection + a workaround via entity iteration.
- * "deselect" uses RemoveFromEntitySelection.
- * "clear" uses ClearEntitySelection.
- * "getSelected" iterates GetSelectedEntity.
- *
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_SelectEntity"
- */
-
 class EMCP_WB_SelectEntityRequest : JsonApiStruct
 {
 	string action;
@@ -30,7 +17,6 @@ class EMCP_WB_SelectEntityResponse : JsonApiStruct
 	string action;
 	int selectedCount;
 
-	// Selected entity names for getSelected
 	ref array<string> m_aSelectedNames;
 	ref array<string> m_aSelectedClasses;
 
@@ -64,7 +50,6 @@ class EMCP_WB_SelectEntityResponse : JsonApiStruct
 
 class EMCP_WB_SelectEntity : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
 	static IEntitySource FindEntityByName(WorldEditorAPI api, string name)
 	{
 		int count = api.GetEditorEntityCount();
@@ -77,13 +62,11 @@ class EMCP_WB_SelectEntity : NetApiHandler
 		return null;
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_SelectEntityRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_SelectEntityRequest req = EMCP_WB_SelectEntityRequest.Cast(request);
@@ -123,20 +106,11 @@ class EMCP_WB_SelectEntity : NetApiHandler
 				return resp;
 			}
 
-			// Clear existing selection and select via menu action approach
-			// The API provides ClearEntitySelection and GetSelectedEntity but
-			// not AddToEntitySelection directly. We use the following workaround:
-			// Set the entity as the focused/selected entity via ExecuteAction
 			api.ClearEntitySelection();
 
-			// Workaround: Use SetVariableValue on the entity to trigger selection
-			// or use the select-all-by-name approach via menu
-			// In practice, selection can be achieved by centering on the entity
-			// Best available approach: report the entity was found and suggest
-			// using the GUI or ExecuteAction("Edit", "Select All") + filter
 			resp.status = "ok";
 			resp.selectedCount = api.GetSelectedEntitiesCount();
-			resp.message = "Entity found: " + req.name + ". Note: Programmatic AddToEntitySelection not available in public API. Use EMCP_WB_ExecuteAction with Edit menu for selection.";
+			resp.message = "Entity found: " + req.name + ". It is not selected: this action only locates it and clears the current selection. Select it in the World Editor hierarchy.";
 		}
 		else if (req.action == "deselect")
 		{
@@ -174,7 +148,7 @@ class EMCP_WB_SelectEntity : NetApiHandler
 
 			int maxReport = selCount;
 			if (maxReport > 100)
-				maxReport = 100; // Cap to prevent oversized responses
+				maxReport = 100;
 
 			for (int i = 0; i < maxReport; i++)
 			{

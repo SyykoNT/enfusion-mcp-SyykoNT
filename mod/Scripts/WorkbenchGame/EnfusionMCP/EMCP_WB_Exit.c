@@ -1,20 +1,17 @@
-/**
- * EMCP_WB_Exit.c - Close Workbench cleanly
- *
- * Optionally saves the open world, then exits. In game mode the exit runs half a
- * second later so the response is sent first. In edit mode the game call queue does
- * not tick, so the exit runs at once and the client treats the dropped response as success.
- *
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Exit"
- */
-
 class EMCP_WB_ExitRequest : JsonApiStruct
 {
 	bool save;
+	bool guard;
+	string expectedWorld;
+	int expectedEntities;
 
 	void EMCP_WB_ExitRequest()
 	{
+		expectedEntities = -1;
 		RegV("save");
+		RegV("guard");
+		RegV("expectedWorld");
+		RegV("expectedEntities");
 	}
 }
 
@@ -39,6 +36,36 @@ class EMCP_WB_Exit : NetApiHandler
 		Workbench.Exit(0);
 	}
 
+	static string Changed(EMCP_WB_ExitRequest req, WorldEditor worldEditor, WorldEditorAPI api)
+	{
+		if (req.expectedWorld == "")
+		{
+			if (api)
+				return "a world is open, but the check saw none";
+			if (GetGame() && GetGame().GetWorld())
+				return "Play mode is running";
+			return "";
+		}
+		if (!api || !worldEditor)
+			return "no world is open, but the check saw '" + req.expectedWorld + "'";
+		if (worldEditor.IsPrefabEditMode())
+			return "prefab edit mode is open";
+		if (api.IsGameMode())
+			return "Play mode is running";
+		string worldPath;
+		api.GetWorldPath(worldPath);
+		if (worldPath != req.expectedWorld)
+			return "the open world is '" + worldPath + "', not the checked '" + req.expectedWorld + "'";
+		if (api.IsDoingEditAction() || api.IsModifyingData())
+			return "an edit is running";
+		if (req.expectedEntities < 0)
+			return "the check sent no entity count";
+		int count = api.GetEditorEntityCount();
+		if (count != req.expectedEntities)
+			return "the world has " + count.ToString() + " entities, not the checked " + req.expectedEntities.ToString();
+		return "";
+	}
+
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_ExitRequest();
@@ -53,6 +80,17 @@ class EMCP_WB_Exit : NetApiHandler
 		WorldEditorAPI api;
 		if (worldEditor)
 			api = worldEditor.GetApi();
+
+		if (req.guard)
+		{
+			string changed = Changed(req, worldEditor, api);
+			if (changed != "")
+			{
+				resp.status = "error";
+				resp.message = "Not exiting: " + changed + ".";
+				return resp;
+			}
+		}
 
 		if (req.save && worldEditor && EMCP_SaveGuard.Refusal(worldEditor) == "")
 			resp.saved = worldEditor.Save();

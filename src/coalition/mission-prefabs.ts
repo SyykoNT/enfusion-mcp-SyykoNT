@@ -9,13 +9,11 @@ export type PrefabKind =
 
 export interface Classified {
   kind: PrefabKind;
-  /** Missing for the class fallback and for kinds that have no side (game border, task anchor) */
   side?: Side | "GLOBAL";
   via: "prefab" | "ancestor" | "class";
 }
 
 const S = "(BLUFOR|OPFOR|INDFOR|CIVILIAN|CIV|GLOBAL)";
-// Mission-maker prefab families in Lobby and CRF PrefabsMissionMaking (paths from their .meta listings)
 export const RULES: [PrefabKind, RegExp][] = [
   ["spawn", new RegExp(`/SpawnPoints/${S}_Spawn\\.et$`)],
   ["groupSpawn", new RegExp(`/Groups/${S}_InitalGroupSpawn\\.et$`)],
@@ -29,7 +27,6 @@ export const RULES: [PrefabKind, RegExp][] = [
   ["depot", new RegExp(`/VehicleDepot/${S}VehicleDepot\\.et$`)],
   ["taskAnchor", /\/TaskCreator\/CRF_task_empty\.et$/i],
 ];
-// Entity classes as written in mission layers, for prefab-less or renamed prefabs
 export const CLASS_FALLBACK: Record<string, PrefabKind> = {
   COA_StaticSpawnPoint: "spawn",
   COA_SafestartBorder: "safestart",
@@ -47,10 +44,6 @@ export function classifyPath(path: string): Omit<Classified, "via"> | undefined 
 
 const guidOf = (res: string) => /^\{([0-9A-Fa-f]{16})\}/.exec(res)?.[1]?.toUpperCase();
 
-/**
- * Mission-maker prefabs by GUID (from the `.meta` of a clone, the rdb of a Workshop copy) under each
- * copy's PrefabsMissionMaking, so a mission that still points at an old path of the same prefab is classified too.
- */
 export function loadMissionPrefabs(copies: Layer[]): Map<string, { resource: string; kind: PrefabKind; side?: Side | "GLOBAL" }> {
   const table = new Map<string, { resource: string; kind: PrefabKind; side?: Side | "GLOBAL" }>();
   for (const copy of copies) {
@@ -64,10 +57,6 @@ export function loadMissionPrefabs(copies: Layer[]): Map<string, { resource: str
   return table;
 }
 
-/**
- * Classify mission entities by prefab GUID, then prefab path, then the prefab's nearest five
- * ancestors (only for prefabs inside the given copies), then entity class. Ancestry is cached per classifier.
- */
 export function prefabClassifier(config: Config, copies: Layer[]) {
   const table = loadMissionPrefabs(copies);
   const cache = new Map<string, Classified | undefined>();
@@ -82,7 +71,6 @@ export function prefabClassifier(config: Config, copies: Layer[]) {
     const d = direct(prefab);
     if (d) hit = { ...d, via: "prefab" };
     else if (copies.some((c) => c.exists(stripGuid(prefab)))) {
-      // chainOf lists newest first, starting with the prefab itself
       const ancestors = chainOf(prefab, copies, config).slice(1, 6);
       const a = ancestors.map((l) => classifyPath(l.path)).find(Boolean);
       if (a) hit = { ...a, via: "ancestor" };

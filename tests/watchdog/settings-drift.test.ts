@@ -5,9 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { depth1Names, driftLine, loadSnapshot, lostBlocks, saveSnapshot, settingsFiles, takeSnapshot } from "../../src/watchdog/settings-drift.js";
 
-// Temp profiles only; nothing here reads or writes a real settings file.
-
-/** The form of the real ReforgerGameSettings.conf: one root block, depth-1 settings classes, deeper blocks inside them. */
 const conf = (classes: string[]) =>
   [
     "GameUserSettings {",

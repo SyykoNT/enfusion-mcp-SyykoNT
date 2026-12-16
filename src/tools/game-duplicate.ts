@@ -2,24 +2,48 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   readFileSync,
-  writeFileSync,
   mkdirSync,
   existsSync,
+  lstatSync,
 } from "node:fs";
 import { dirname, relative } from "node:path";
+import { createNewFiles } from "../utils/rewrite-file.js";
 import type { Config } from "../config.js";
 import type { WorkbenchClient } from "../workbench/client.js";
-import { validateProjectPath } from "../utils/safe-path.js";
+import { assertWritable, validateProjectPath } from "../utils/safe-path.js";
 import { resolveGameDataPath, findLooseFile, resolveWriteAddon } from "../utils/game-paths.js";
 import { generateGuid } from "../formats/guid.js";
 import { PakVirtualFS } from "../pak/vfs.js";
 import { gameGuidMap } from "../pak/rdb.js";
-import { findPids } from "../utils/process.js";
+import { findWorkbenchPids } from "../utils/workbench-image.js";
+import { laneActingRefusal } from "../utils/lane-acting.js";
 import {
   walkChain,
+  readEtFile,
   mergeAncestryComponents,
   parseTopLevelComponents,
 } from "../utils/prefab-ancestry.js";
+import { resolveEffective } from "../formats/config-override.js";
+import { serializeAll, tokenize } from "../formats/enfusion-text.js";
+
+function withRootId(text: string, id: string): string {
+  let toks: ReturnType<typeof tokenize>;
+  try {
+    toks = tokenize(text);
+  } catch {
+    return text;
+  }
+  let depth = 0;
+  for (const [k, t] of toks.entries()) {
+    if (t.t === "{") depth++;
+    else if (t.t === "}") depth--;
+    else if (depth === 1 && t.v === "ID" && (toks[k - 1]?.endLine ?? 0) < t.line) {
+      const v = toks[k + 1];
+      if (v?.t === "s" && /^[0-9A-Fa-f]{16}$/.test(v.v) && !(toks[k + 2]?.t === "{" && toks[k + 2].line === v.endLine)) return text.slice(0, v.start) + `"${id}"` + text.slice(v.end);
+    }
+  }
+  return text;
+}
 
 export function registerGameDuplicate(
   server: McpServer,
@@ -41,7 +65,7 @@ export function registerGameDuplicate(
         sourcePath: z
           .string()
           .describe(
-            "Source prefab path — either a GUID reference like '{657590C1EC9E27D3}Prefabs/Groups/OPFOR/Group_USSR_LightFireTeam.et' " +
+            "Source prefab path: either a GUID reference like '{657590C1EC9E27D3}Prefabs/Groups/OPFOR/Group_USSR_LightFireTeam.et' " +
             "or a bare relative path like 'Prefabs/Groups/OPFOR/Group_USSR_LightFireTeam.et'"
           ),
         destPath: z
@@ -80,10 +104,8 @@ export function registerGameDuplicate(
       },
     },
     async ({ sourcePath, destPath, modName, projectPath, flatten, register }) => {
-      // Strip GUID prefix from sourcePath if present: {GUID}path → path
       const bareSourcePath = sourcePath.replace(/^\{[0-9A-Fa-f]{16}\}/, "");
 
-      // Locate the source file — extracted library first, then pak loose files
       let sourceFile: string | null = null;
       let sourceLabel = "";
 
@@ -104,11 +126,12 @@ export function registerGameDuplicate(
         if (sourceFile) sourceLabel = "(pak loose files)";
       }
 
-      // The shipped game is packed: fall back to the .pak archives (the usual case)
       let pakContent: string | null = null;
       if (!sourceFile) {
         const vfs = PakVirtualFS.get(config.gamePath);
         if (vfs?.exists(bareSourcePath)) {
+          const twins = vfs.caseTwins(bareSourcePath);
+          if (twins) return { content: [{ type: "text", text: `${bareSourcePath} is two files whose paths differ only in case (${twins.join(", ")}); neither is copied.` }], isError: true };
           pakContent = vfs.readTextFile(bareSourcePath);
           sourceLabel = "(.pak archives)";
         }
@@ -129,14 +152,12 @@ export function registerGameDuplicate(
         };
       }
 
-      // Resolve destination addon directory
       const target = resolveWriteAddon(config, { projectPath, modName });
       if ("error" in target) {
         return { content: [{ type: "text", text: target.error }], isError: true };
       }
       const addonDir = target.dir;
 
-      // Validate and resolve the destination path
       let absDestPath: string;
       try {
         absDestPath = validateProjectPath(addonDir, destPath.replace(/\\/g, "/"));
@@ -147,7 +168,6 @@ export function registerGameDuplicate(
         };
       }
 
-      // A copy at a base-game path with a fresh GUID is neither an override nor a separate resource.
       const rel = relative(addonDir, absDestPath).replace(/\\/g, "/");
       if (gameGuidMap(config.gamePath).has(rel.toLowerCase())) {
         return {
@@ -156,14 +176,14 @@ export function registerGameDuplicate(
         };
       }
 
-      if (existsSync(absDestPath)) {
+      const taken = [absDestPath, `${absDestPath}.meta`].find((p) => lstatSync(p, { throwIfNoEntry: false }));
+      if (taken) {
         return {
-          content: [{ type: "text", text: `Destination already exists: ${absDestPath}` }],
+          content: [{ type: "text", text: `Destination already exists: ${taken}` }],
           isError: true,
         };
       }
 
-      // Read source content
       let rawContent: string;
       try {
         rawContent = pakContent ?? readFileSync(sourceFile!, "utf-8");
@@ -175,58 +195,73 @@ export function registerGameDuplicate(
         };
       }
 
-      // Resolve ancestry and inject inherited components
+      const newEntityId = generateGuid();
       let ancestryNote = "";
       let finalContent = rawContent;
 
-      // Only apply ancestry for .et prefab files, not .conf
-      if (bareSourcePath.endsWith(".et")) {
-        const { levels, warnings } = walkChain(bareSourcePath, config);
+      if (/\.et$/i.test(bareSourcePath)) {
+        const gameConfig = { ...config, projectPath: "" };
+        const { levels, warnings } = walkChain(bareSourcePath, gameConfig, undefined, rawContent);
 
-        if (levels.length > 1) {
+        if (flatten) {
+          let eff: ReturnType<typeof resolveEffective> = null;
+          const unread: string[] = [];
+          const read = (p: string) => {
+            const text = p === bareSourcePath ? rawContent : readEtFile(p, gameConfig);
+            if (text === null) unread.push(p);
+            return text;
+          };
           try {
-            // Get merged components from full ancestry
-            const merged = mergeAncestryComponents(levels);
+            eff = resolveEffective(read, bareSourcePath);
+          } catch (e) {
+            warnings.push(e instanceof Error ? e.message : String(e));
+          }
+          if (unread.length) warnings.push(`Could not read: ${unread.join(", ")}`);
+          if (!eff || eff.chain.length > 12 || warnings.length > 0) {
+            return {
+              content: [{ type: "text", text: `Refused flatten: could not merge the whole ancestry of ${bareSourcePath}.` + (warnings.length ? ` ${warnings.join("; ")}` : "") + " Duplicate it with flatten=false." }],
+              isError: true,
+            };
+          }
+          if (eff.chain.length > 1) {
+            const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
+            finalContent = serializeAll([{ ...eff.root, inheritance: undefined }], eol) + eol;
+            ancestryNote = `\n\nAncestry: merged ${eff.chain.length} level(s) into one standalone prefab.\nParent reference stripped (flatten=true).`;
+          }
+        } else if (levels.length > 1) {
+          try {
+            const merged = mergeAncestryComponents(levels, false);
 
-            // Top-level component GUIDs per ancestor level (excludes nested sub-components)
             const topLevelByDepth = new Map<number, Set<string>>();
             for (const level of levels) {
               const topMap = parseTopLevelComponents(level.rawContent);
               topLevelByDepth.set(level.depth, new Set(topMap.keys()));
             }
 
-            // Existing top-level GUIDs in the leaf file
             const existingGuids = new Set(parseTopLevelComponents(rawContent).keys());
 
-            // Build list of components to inject (as raw text fragments)
             const injected: string[] = [];
             const fragments: string[] = [];
 
             for (const [guid, { comp, source }] of merged) {
-              if (existingGuids.has(guid)) continue; // already declared in leaf
-              if (source.depth === levels.length - 1) continue; // it's in the leaf itself
+              if (existingGuids.has(guid)) continue;
+              if (source.depth === levels.length - 1) continue;
 
-              // Only inject top-level components — skip nested sub-components
               if (!topLevelByDepth.get(source.depth)?.has(guid)) continue;
 
-              // Build raw text fragment preserving original content exactly
               fragments.push(`  ${comp.typeName} "{${comp.guid}}" {${comp.rawBody}  }`);
               injected.push(`${comp.typeName} (from [${source.depth}] ${source.path})`);
             }
 
             if (fragments.length > 0) {
-              // Insert fragments into the components block using string manipulation
-              // (avoids lossy parse/serialize round-trip)
               const componentsMatch = /^([ \t]*components\s*\{)/m.exec(finalContent);
               if (componentsMatch) {
-                // Insert after "components {" opening
                 const insertPos = componentsMatch.index + componentsMatch[0].length;
                 finalContent =
                   finalContent.slice(0, insertPos) +
                   "\n" + fragments.join("\n") +
                   finalContent.slice(insertPos);
               } else {
-                // No components block — insert one before the final closing brace
                 const lastBrace = finalContent.lastIndexOf("}");
                 finalContent =
                   finalContent.slice(0, lastBrace) +
@@ -235,21 +270,10 @@ export function registerGameDuplicate(
               }
             }
 
-            // If flatten, strip parent reference from the raw text
-            if (flatten) {
-              finalContent = finalContent.replace(
-                /^(\w+)\s*:\s*"[^"]*"\s*\{/m,
-                "$1 {"
-              );
-            }
-
             const levelCount = levels.length;
             ancestryNote = `\n\nAncestry: resolved ${levelCount} level(s), injected ${injected.length} inherited component(s).`;
             if (injected.length > 0) {
               ancestryNote += `\nInjected: ${injected.join(", ")}`;
-            }
-            if (flatten) {
-              ancestryNote += `\nParent reference stripped (flatten=true).`;
             }
             if (warnings.length > 0) {
               ancestryNote += `\nWarnings: ${warnings.join("; ")}`;
@@ -264,13 +288,15 @@ export function registerGameDuplicate(
         }
       }
 
-      // Replace the ID field (entity GUID) with a fresh one so the duplicate is independent
-      const newEntityId = generateGuid();
-      finalContent = finalContent.replace(/^(\s*ID\s+")[0-9A-Fa-f]{16}(")/m, `$1${newEntityId}$2`);
+      finalContent = withRootId(finalContent, newEntityId);
 
+      const held = register ? laneActingRefusal(config, "registering the copied resource", false) : undefined;
+      const viaWorkbench = register && !held && findWorkbenchPids(config).length > 0;
+      const resourceGuid = generateGuid();
       try {
+        assertWritable(config, addonDir, absDestPath, `${absDestPath}.meta`);
         mkdirSync(dirname(absDestPath), { recursive: true });
-        writeFileSync(absDestPath, finalContent, "utf-8");
+        createNewFiles([[absDestPath, finalContent], ...(viaWorkbench ? [] : [[`${absDestPath}.meta`, `MetaFileClass {\n Name "{${resourceGuid}}${rel}"\n}\n`] as [string, string]])]);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         return {
@@ -279,22 +305,18 @@ export function registerGameDuplicate(
         };
       }
 
-      // Register with Workbench to assign a new GUID (if requested and Workbench is open);
-      // otherwise write the .meta ourselves so the copy has a GUID right away.
-      if (register && findPids("ArmaReforgerWorkbenchSteamDiag.exe").length > 0) {
+      if (viaWorkbench) {
         try {
-          // The copy has already succeeded by this point — registration is a bonus
-          // step, so its failure is reported as a warning rather than failing the
-          // whole duplicate. Handled explicitly below, hence tolerateErrorStatus.
           const regResp = await client.call<{ status: string; message?: string }>(
             "EMCP_WB_Resources",
             { action: "register", path: absDestPath, buildRuntime: false },
             { timeout: 30000, tolerateErrorStatus: true }
           );
 
-          const guidNote = regResp.status === "ok"
-            ? `Registered with Workbench — a new GUID has been assigned.`
-            : `Warning: registration returned: ${regResp.message ?? JSON.stringify(regResp)}`;
+          if (regResp.status !== "ok" || !existsSync(`${absDestPath}.meta`)) {
+            throw new Error(regResp.status !== "ok" ? (regResp.message ?? JSON.stringify(regResp)) : `${regResp.message ?? "Workbench answered ok"}, but ${absDestPath}.meta does not exist, so the copy is not registered`);
+          }
+          const guidNote = `Registered with Workbench: a new GUID has been assigned.`;
 
           return {
             content: [
@@ -336,8 +358,6 @@ export function registerGameDuplicate(
         }
       }
 
-      const resourceGuid = generateGuid();
-      writeFileSync(absDestPath + ".meta", `MetaFileClass {\n Name "{${resourceGuid}}${rel}"\n}\n`, "utf-8");
       return {
         content: [
           {
@@ -347,7 +367,7 @@ export function registerGameDuplicate(
               `- Source: ${sourcePath} ${sourceLabel}`,
               `- Saved to: ${absDestPath} (+ .meta)`,
               `- Reference it as: \`{${resourceGuid}}${rel}\``,
-            ].join("\n") + ancestryNote,
+            ].join("\n") + ancestryNote + (held ? `\n- Registration not confirmed. ${held}` : ""),
           },
         ],
       };

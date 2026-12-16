@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_Resources.c - Resource operations handler
- *
- * Actions: register, rebuild, open, browse
- * Uses the ResourceManager Workbench module.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Resources"
- */
-
 class EMCP_WB_ResourcesRequest : JsonApiStruct
 {
 	string action;
@@ -105,8 +97,6 @@ class EMCP_WB_Resources : NetApiHandler
 		}
 		else if (req.action == "rebuild")
 		{
-			// RebuildResourceFile returns void: the call is a request, and Workbench
-			// reports whether the build worked only in console.log. The docs show "PC".
 			resMgr.RebuildResourceFile(req.path, "PC", false);
 			resp.status = "ok";
 			resp.message = "Rebuild requested for: " + req.path + ". Workbench reports the result only in console.log.";
@@ -122,9 +112,6 @@ class EMCP_WB_Resources : NetApiHandler
 		}
 		else if (req.action == "browse")
 		{
-			// Workbench.SearchResources requires a WorkbenchSearchResourcesCallback subclass
-			// whose exact callback method signature is not publicly documented.
-			// Until the callback pattern is confirmed at runtime, return a helpful error.
 			resp.status = "error";
 			resp.message = "browse action not yet implemented: Workbench.SearchResources requires a WorkbenchSearchResourcesCallback subclass. Use asset_search to find resources, or project (action='browse') to list files on disk.";
 		}

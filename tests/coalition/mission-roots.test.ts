@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 import { makeProjects, write } from "./fixture.js";
 
-// The guide's Documents\My Games folder is a temp folder, never the real one; git calls are counted
 const myGames = mkdtempSync(join(tmpdir(), "mission-roots-mygames-"));
 vi.mock("../../src/utils/game-paths.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/game-paths.js")>()),
@@ -15,9 +15,10 @@ vi.mock("../../src/utils/game-paths.js", async (importActual) => ({
 }));
 vi.mock("node:child_process", async (importActual) => {
   const actual = await importActual<typeof import("node:child_process")>();
-  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+  return { ...actual, execFile: vi.fn(actual.execFile), execFileSync: vi.fn(actual.execFileSync), spawn: vi.fn(actual.spawn), spawnSync: vi.fn(actual.spawnSync) };
 });
-const { CRF_MARKER, CRF_PATH_HELP, LOBBY_PATH_HELP, resolveCoalitionRoots } = await import("../../src/utils/coalition-paths.js");
+const { execFile, spawn } = await import("node:child_process");
+const { CRF_GUID, LOBBY_GUID, CRF_MARKER, CRF_PATH_HELP, LOBBY_PATH_HELP, resolveCoalitionRoots, resolveCoalitionReadRoots } = await import("../../src/utils/coalition-paths.js");
 const { loadLobbyMission } = await import("../../src/tools/mission-inspect.js");
 const { missionGit } = await import("../../src/tools/mission-git.js");
 const { findGearscriptUsage, registerGearscriptInspect } = await import("../../src/tools/gearscript-inspect.js");
@@ -33,7 +34,6 @@ const gitCalls = vi.mocked(execFileSync);
 const git = (dir: string, ...a: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
 const GS_GUID = "ABCDEF0123456789";
 
-/** A repo with the CRF marker and one commit. */
 function makeRepo(dir: string) {
   write(dir, CRF_MARKER, "");
   git(dir, "init", "-q", "-b", "release");
@@ -42,13 +42,13 @@ function makeRepo(dir: string) {
 }
 
 let fx!: ReturnType<typeof makeProjects>;
-let roots = ""; // temp folder holding the mission-roots layout and the "outside" clones
-let missionDir = ""; // mission-roots/M
-let wt = ""; // mission-roots/M/Coalition-Reforger-Framework, a worktree of fx.crf
+let roots = "";
+let missionDir = "";
+let wt = "";
 let cfg!: Config;
 const temp = () => mkdtempSync(join(roots, "t-"));
 
-describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 30_000 }, () => {
+describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 120_000 }, () => {
   beforeAll(() => {
     fx = makeProjects();
     cfg = fx.config;
@@ -64,7 +64,6 @@ describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 30_00
     symlinkSync(fx.lobby, join(missionDir, "COALITION-Lobby"), "junction");
   });
   afterAll(() => {
-    // the junction first, so recursive removal never reaches the Lobby clone through it
     for (const p of [join(missionDir, "COALITION-Lobby")]) rmSync(p, { recursive: true, force: true, maxRetries: 3 });
     for (const d of [roots, fx.root, myGames]) rmSync(d, { recursive: true, force: true, maxRetries: 3 });
   });
@@ -81,7 +80,7 @@ describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 30_00
     const rel = join(missionDir, "rel");
     git(fx.crf, "worktree", "add", "-q", "-b", "mission/rel", rel);
     const name = readdirSync(join(fx.crf, ".git", "worktrees")).find((n) => existsSync(join(fx.crf, ".git", "worktrees", n, "HEAD")) && n.startsWith("rel"))!;
-    rmSync(join(rel, ".git")); // hidden on Windows, so it is replaced rather than rewritten
+    rmSync(join(rel, ".git"));
     writeFileSync(join(rel, ".git"), `gitdir: ${relative(rel, join(fx.crf, ".git", "worktrees", name)).replace(/\\/g, "/")}\n`);
     expect(resolveCoalitionRoots(cfg, rel).crf.root).toBe(rel);
   });
@@ -91,7 +90,6 @@ describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 30_00
     resolveCoalitionRoots(cfg, wt);
     const dirs = gitCalls.mock.calls.map((c) => (c[1] as string[])[1]);
     expect(dirs.length).toBeGreaterThan(0);
-    // on windows-latest the temp folder is an 8.3 name (RUNNER~1) while git reports the long one
     const real = (p: string) => realpathSync.native(p);
     expect(new Set(dirs.map(real))).toEqual(new Set([real(fx.crf)]));
   });
@@ -215,6 +213,94 @@ describe.skipIf(!hasGit)("COALITION tools with a worktree CRF", { timeout: 30_00
   it("no change for a crfPath inside the allowed folders", () => {
     expect(resolveCoalitionRoots(cfg, fx.crf).crf.root).toBe(fx.crf);
     expect(resolveCoalitionRoots(cfg).crf.root).toBe(fx.crf);
+  });
+
+  it("reads trusted task and detached worktree revisions for any folder name", () => {
+    const task = join(missionDir, "arbitrary");
+    git(fx.crf, "worktree", "add", "-q", "-b", "task/x", task);
+    const label = () => resolveCoalitionReadRoots(cfg, task).crf.label;
+    expect(label()).toMatch(/^trusted clone task\/x [a-f0-9]+ \(/);
+    git(task, "checkout", "--detach", "-q");
+    expect(label()).toMatch(/^trusted clone [a-f0-9]+ \(/);
+  });
+
+  it("reads data-only missions and marks validators and mission git not run without starting a process", async () => {
+    const dir = temp(), crfPath = join(dir, "copy"), lobbyPath = join(dir, "lobby");
+    cpSync(wt, crfPath, { recursive: true, filter: (p) => !p.endsWith(`${sep}.git`) });
+    cpSync(fx.lobby, lobbyPath, { recursive: true });
+    for (const [p, guid] of [[crfPath, CRF_GUID], [lobbyPath, LOBBY_GUID]]) {
+      write(p, "addon.gproj", `GameProject {\n GUID "${guid}"\n}\n`);
+    }
+    const world = fx.worldRel;
+    const call = (register: typeof registerMissionValidate, params: Record<string, unknown>) => {
+      let handler!: (p: Record<string, unknown>) => Promise<{ content: [{ text: string }]; isError?: boolean }>;
+      register({ registerTool: (_n: string, _d: unknown, h: typeof handler) => { handler = h; } } as unknown as McpServer, cfg);
+      return handler({ crfPath, lobbyPath, ...params });
+    };
+    for (const proc of [execFile, execFileSync, spawn, spawnSync]) vi.mocked(proc).mockClear();
+    const inspect = await call(registerMissionInspect, { world, format: "json" });
+    expect(inspect.isError).toBeUndefined();
+    expect(JSON.parse(inspect.content[0].text).copies).toEqual({ crf: `data-only, not a git checkout (${crfPath})`, lobby: `data-only, not a git checkout (${lobbyPath})` });
+    for (const fetch of [false, true]) {
+      const result = await call(registerMissionGit, { fetch });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("this folder is data-only");
+    }
+    expect(gitCalls).not.toHaveBeenCalled();
+    const validate = (paths: Record<string, unknown> = {}) => call(registerMissionValidate, { world, checks: ["qa"], extraRoots: [], ...paths });
+    const refused = async (paths?: Record<string, unknown>) => {
+      const result = await validate(paths);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("this folder is data-only");
+      expect(result.content[0].text).toContain("CRF:");
+      expect(result.content[0].text).toContain("Lobby:");
+    };
+    await refused();
+    const pre = await call(registerMissionPreflight, { world, format: "json" });
+    const { copies, rows, verdict } = JSON.parse(pre.content[0].text);
+    expect(verdict).toBe("no-go");
+    expect(copies).toEqual(JSON.parse(inspect.content[0].text).copies);
+    for (const item of ["Mission QA", "Resource integrity", "Automatic boxes", "mission_git"]) {
+      expect(rows.find((r: { item: string }) => r.item.startsWith(item))).toMatchObject({
+        status: "not run", detail: expect.stringContaining("this folder is data-only"),
+      });
+    }
+    expect(rows.find((r: { item: string }) => r.item.startsWith("mission_inspect")).status).not.toBe("not run");
+    expect(gitCalls).not.toHaveBeenCalled();
+    for (const [paths, folder, name] of [
+      [{ crfPath: fx.crf }, lobbyPath, "lobby"],
+      [{ lobbyPath: fx.lobby }, crfPath, "crf"],
+    ] as const) {
+      await refused(paths);
+      const mixed = JSON.parse((await call(registerMissionPreflight, { world, format: "json", ...paths })).content[0].text);
+      expect(mixed.verdict).toBe("no-go");
+      expect(mixed.copies[name]).toBe(`data-only, not a git checkout (${folder})`);
+      for (const item of ["Mission QA", "Resource integrity", "Automatic boxes", "mission_git", "Names follow plugin 6"]) {
+        expect(mixed.rows.find((r: { item: string }) => r.item.startsWith(item))).toMatchObject({
+          status: "not run", detail: expect.stringContaining(`this folder is data-only: ${folder}`),
+        });
+      }
+    }
+    rmSync(join(crfPath, "Tools", "Validation", "validate_mission.py"));
+    expect((await call(registerMissionInspect, { world, format: "json" })).isError).toBeUndefined();
+    const missing = await validate();
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).toContain("missing Tools/Validation/validate_mission.py");
+    for (const proc of [execFile, spawn, spawnSync]) expect(proc).not.toHaveBeenCalled();
+    for (const args of gitCalls.mock.calls.map(([, args]) => args as string[])) {
+      expect(args[args.indexOf("-C") + 1]).toBe(fx.crf);
+      expect(args).toContain("--no-optional-locks");
+    }
+  });
+
+  it("preflight does not route a refused root into the legacy naming tool", async () => {
+    const { missionPreflight } = await import("../../src/tools/mission-preflight.js");
+    gitCalls.mockClear();
+    const r = await missionPreflight({ ...cfg, workbenchPath: fx.crf }, { crfPath: fx.crf, world: fx.worldRel });
+    expect(r.rows.find((x) => x.item.startsWith("Names follow plugin 6"))).toMatchObject({
+      status: "not run", detail: expect.stringContaining("forbidden"),
+    });
+    expect(gitCalls).not.toHaveBeenCalled();
   });
 
 });

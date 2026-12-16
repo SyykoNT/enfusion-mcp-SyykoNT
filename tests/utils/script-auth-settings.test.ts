@@ -9,7 +9,6 @@ import { SERVER_INSTRUCTIONS } from "../../src/server-instructions.js";
 import { refusedArg } from "../../src/utils/process.js";
 import { logger } from "../../src/utils/logger.js";
 
-// loadConfig reads ~/.enfusion-mcp/config.json: point it at an empty folder so a real config cannot change the results.
 const home = vi.hoisted(() => ({ dir: "" }));
 vi.mock("node:os", async (orig) => {
   const actual = await orig<typeof import("node:os")>();
@@ -41,7 +40,7 @@ describe("ENFUSION_SCRIPT_AUTH", () => {
     expect(loadConfig().scriptAuth).toBe("rules");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"yes-to-all"'));
     loadConfig();
-    expect(warn.mock.calls.filter((c) => String(c[0]).includes("ENFUSION_SCRIPT_AUTH"))).toHaveLength(1); // once per process
+    expect(warn.mock.calls.filter((c) => String(c[0]).includes("ENFUSION_SCRIPT_AUTH"))).toHaveLength(1);
     expect(parseAuthMode("sometimes")).toEqual({ mode: "rules", invalid: "sometimes" });
     expect(parseAuthMode(true)).toEqual({ mode: "rules", invalid: "true" });
     expect(parseAuthMode(undefined)).toEqual({ mode: "rules" });

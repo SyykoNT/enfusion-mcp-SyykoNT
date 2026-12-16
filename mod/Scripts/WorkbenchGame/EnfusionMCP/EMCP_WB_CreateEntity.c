@@ -1,16 +1,3 @@
-/**
- * EMCP_WB_CreateEntity.c - Create entity from prefab in WorldEditor
- *
- * Creates a new entity from a prefab resource path at the specified position.
- * Position and rotation are passed as "x y z" strings.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_CreateEntity"
- *
- * NOTE: WorldEditorAPI.CreateEntity() is confirmed to exist in the 84-method API
- * (used by GameModeSetupConfigEntry and SCR_PrefabEditingPlugin internally).
- * The signature is: IEntitySource CreateEntity(string prefab, string name, int layerID,
- *                                              IEntitySource parent, vector pos, vector angles)
- */
-
 class EMCP_WB_CreateEntityRequest : JsonApiStruct
 {
 	string prefab;
@@ -40,6 +27,7 @@ class EMCP_WB_CreateEntityResponse : JsonApiStruct
 	string entityClass;
 	string position;
 	string layerPath;
+	string ancestor;
 
 	void EMCP_WB_CreateEntityResponse()
 	{
@@ -49,12 +37,12 @@ class EMCP_WB_CreateEntityResponse : JsonApiStruct
 		RegV("entityClass");
 		RegV("position");
 		RegV("layerPath");
+		RegV("ancestor");
 	}
 }
 
 class EMCP_WB_CreateEntity : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
 	static vector ParseVectorString(string str)
 	{
 		vector result = "0 0 0";
@@ -72,13 +60,97 @@ class EMCP_WB_CreateEntity : NetApiHandler
 		return result;
 	}
 
-	//------------------------------------------------------------------------------------------------
+	static string GuidOf(string resourceName)
+	{
+		if (!resourceName.StartsWith("{"))
+			return "";
+
+		int closePos = resourceName.IndexOf("}");
+		if (closePos < 1)
+			return "";
+
+		return resourceName.Substring(0, closePos + 1);
+	}
+
+	static string PathOf(string resourceName)
+	{
+		int guidLength = GuidOf(resourceName).Length();
+		return resourceName.Substring(guidLength, resourceName.Length() - guidLength);
+	}
+
+	static string LoadedName(string name)
+	{
+		if (name == "")
+			return "";
+
+		ResourceName resourceName = name;
+		Resource loaded = Resource.Load(resourceName);
+		if (!loaded || !loaded.IsValid())
+			return "";
+
+		BaseResourceObject loadedObject = loaded.GetResource();
+		if (!loadedObject)
+			return "";
+
+		return loadedObject.GetResourceName();
+	}
+
+	static string LoadedNameOfPath(string path)
+	{
+		ResourceName named = Workbench.GetResourceName(path);
+		string loaded = LoadedName(named);
+		if (loaded == "")
+			loaded = LoadedName(path);
+		return loaded;
+	}
+
+	static bool SameResource(string a, string b)
+	{
+		string guidA = GuidOf(a);
+		string guidB = GuidOf(b);
+		if (guidA != "" && guidB != "")
+		{
+			guidA.ToLower();
+			guidB.ToLower();
+			return guidA == guidB;
+		}
+
+		string pathA = PathOf(a);
+		string pathB = PathOf(b);
+		pathA.Replace("\\", "/");
+		pathB.Replace("\\", "/");
+		pathA.ToLower();
+		pathB.ToLower();
+		return pathA != "" && pathA == pathB;
+	}
+
+	static string ResolvedText(string loadedName)
+	{
+		if (loadedName == "")
+			return "nothing";
+		return "'" + loadedName + "'";
+	}
+
+	static string PrefabRefusal(string prefab)
+	{
+		string guid = GuidOf(prefab);
+		string path = PathOf(prefab);
+		if (guid == "" || path == "")
+			return "";
+
+		string byGuid = LoadedName(guid);
+		string byPath = LoadedNameOfPath(path);
+		if (byGuid != "" && byPath != "" && SameResource(byGuid, byPath))
+			return "";
+
+		return "The prefab GUID and path name different resources. GUID " + guid + " resolves to " + ResolvedText(byGuid) + "; path '" + path + "' resolves to " + ResolvedText(byPath) + ". Nothing was created.";
+	}
+
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_CreateEntityRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_CreateEntityRequest req = EMCP_WB_CreateEntityRequest.Cast(request);
@@ -110,12 +182,10 @@ class EMCP_WB_CreateEntity : NetApiHandler
 		vector pos = ParseVectorString(req.position);
 		vector rot = ParseVectorString(req.rotation);
 
-		// layerPath wins, then layerID (old callers), else the active layer (was always layer 0).
 		int subScene = api.GetCurrentSubScene();
 		int targetLayer = req.layerID;
 		if (req.layerPath != "")
 		{
-			// GetSubsceneLayerId returns an id >= 0 even for an unknown path (live 1.8), so check the sub-scene's own list.
 			array<string> layers = {};
 			api.GetSubsceneFolders(subScene, layers);
 			if (!layers.Contains(req.layerPath))
@@ -136,12 +206,26 @@ class EMCP_WB_CreateEntity : NetApiHandler
 		else if (targetLayer < 0)
 			targetLayer = api.GetCurrentEntityLayerId();
 
-		// Entity name defaults to empty (auto-generated)
+		string lockedText = EMCP_WB_Layers.LockedRefusal(api, subScene, targetLayer);
+		if (lockedText != "")
+		{
+			resp.status = "error";
+			resp.message = lockedText;
+			return resp;
+		}
+
+		string prefabText = PrefabRefusal(req.prefab);
+		if (prefabText != "")
+		{
+			resp.status = "error";
+			resp.message = prefabText;
+			return resp;
+		}
+
 		string entityName = req.name;
 
 		api.BeginEntityAction("CC: Create entity from prefab");
 
-		// CreateEntity(prefab, name, layerID, parent, position, angles)
 		IEntitySource entSrc = api.CreateEntity(req.prefab, entityName, targetLayer, null, pos, rot);
 
 		if (!entSrc)
@@ -152,10 +236,29 @@ class EMCP_WB_CreateEntity : NetApiHandler
 			return resp;
 		}
 
-		// If a name was requested but not set during creation, rename
 		if (entityName != "" && entSrc.GetName() != entityName)
 		{
 			api.RenameEntity(entSrc, entityName);
+		}
+
+		string ancestorName;
+		BaseContainer ancestor = entSrc.GetAncestor();
+		if (ancestor)
+			ancestorName = ancestor.GetResourceName();
+
+		string requestedGuid = GuidOf(req.prefab);
+		string ancestorGuid = GuidOf(ancestorName);
+		string requestedLower = requestedGuid;
+		string ancestorLower = ancestorGuid;
+		requestedLower.ToLower();
+		ancestorLower.ToLower();
+		if (requestedGuid != "" && ancestorGuid != "" && requestedLower != ancestorLower)
+		{
+			api.DeleteEntity(entSrc);
+			api.EndEntityAction();
+			resp.status = "error";
+			resp.message = "The new entity's ancestor is '" + ancestorName + "', which carries a different GUID than the requested " + requestedGuid + ". The entity was removed.";
+			return resp;
 		}
 
 		api.EndEntityAction();
@@ -164,8 +267,11 @@ class EMCP_WB_CreateEntity : NetApiHandler
 		resp.entityClass = entSrc.GetClassName();
 		resp.layerPath = api.GetEntitySubsceneLayer(subScene, entSrc);
 		resp.position = pos[0].ToString() + " " + pos[1].ToString() + " " + pos[2].ToString();
+		resp.ancestor = ancestorName;
 		resp.status = "ok";
 		resp.message = "Entity created from prefab: " + req.prefab;
+		if (ancestorName != "")
+			resp.message = resp.message + ". Ancestor used: " + ancestorName;
 
 		return resp;
 	}

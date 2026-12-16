@@ -1,20 +1,16 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Config } from "../config.js";
 import { closure, installedAddons, rdbOf, type AddonInfo } from "../pak/stack.js";
-import { parseResourceDatabase } from "../pak/rdb.js";
 import { classifyRefs, collectRefs, metaGuids, type ClassifiedRef } from "../release/refs.js";
 import { addonScripts, baseGameNames, declaredNames, usedNames } from "../release/script-use.js";
-import { resolveGproj, workbenchProfileDir } from "../workbench/cli.js";
+import { fileRevision } from "../utils/coalition-paths.js";
+import { defaultAddon, laneWorkbenchLogs, resolveGproj } from "../workbench/cli.js";
 import { sameRealPath } from "../utils/safe-path.js";
-
-/**
- * Offline dependency report for an addon: names, versions and sources of its dependencies,
- * missing, undeclared and dangling references, unused and redundant dependencies, cycles,
- * incomplete downloads, gameVersion drift, override stacks and load order. Read only.
- */
+import { pinLog } from "../workbench/own-log.js";
+import { laneLogNames, laneLogSession } from "./log-watch.js";
 
 export interface DepsArgs {
   addonName?: string;
@@ -33,7 +29,6 @@ interface DepRow {
   version: string;
   source: string;
   refs: number;
-  /** Resource GUIDs of this dependency that the target ships again (overrides) */
   overrides: number;
   scriptNames: string[] | null;
   gameVersion: string;
@@ -44,22 +39,32 @@ const LIST = 20;
 
 const label = (a: AddonInfo) => `${a.name} {${a.guid}}`;
 const majorMinor = (v: string) => v.match(/^(\d+\.\d+)/)?.[1] ?? "";
-// real paths, so a junction or an 8.3 spelling of the same folder matches; an unreadable path falls back to the typed spelling
 export const samePath = (a: string, b: string) => sameRealPath(a, b, resolve(a).toLowerCase() === resolve(b).toLowerCase());
 const inDocs = (file: string) => file.split("/").some((s) => s.startsWith("!Docs"));
 
-/** Game version from the newest Workbench console.log (the Tools build; equal to the game while both are one release). */
 function workbenchVersion(config: Config): string {
   try {
-    const logs = join(workbenchProfileDir(config), "logs");
+    const version = (console: string) => console.match(/version (\d+\.\d+\.\d+\.\d+)/)?.[1] ?? "";
+    const lane = config.laneLogs;
+    if (lane) {
+      for (const name of laneLogNames(lane)) {
+        const s = laneLogSession(lane, name);
+        if (!s) continue;
+        const pin = pinLog(s.dir, "console", s.valid);
+        if (!pin) continue;
+        const fd = pin.open();
+        try { return version(readFileSync(fd, "utf-8")); } finally { closeSync(fd); }
+      }
+      return "";
+    }
+    const logs = laneWorkbenchLogs(config);
     const latest = readdirSync(logs).sort().reverse().find((d) => existsSync(join(logs, d, "console.log")));
-    return latest ? readFileSync(join(logs, latest, "console.log"), "utf-8").match(/version (\d+\.\d+\.\d+\.\d+)/)?.[1] ?? "" : "";
+    return latest ? version(readFileSync(join(logs, latest, "console.log"), "utf-8")) : "";
   } catch {
     return "";
   }
 }
 
-/** Resource GUIDs an addon ships: its rdb, plus its .meta files when unpacked. */
 function ownedGuids(a: AddonInfo, warnings: string[]): Set<string> {
   const out = a.source === "loose" ? metaGuids(a.dir) : new Set<string>();
   try {
@@ -72,7 +77,7 @@ function ownedGuids(a: AddonInfo, warnings: string[]): Set<string> {
 
 export function addonDepsReport(config: Config, args: DepsArgs): { text: string; json: unknown; isError: boolean } {
   const fail = (text: string) => ({ text, json: { error: text }, isError: true });
-  const gproj = resolveGproj(config, args.addonName ?? config.defaultMod, args.gprojPath);
+  const gproj = resolveGproj(config, args.addonName ?? defaultAddon(config), args.gprojPath);
   if (!gproj) return fail(`Addon not found. Pass addonName (a folder under ${config.projectPath}) or gprojPath.`);
   if (!config.workshopPath || !existsSync(config.workshopPath)) return fail(`Workshop cache not found at ${config.workshopPath}; set ENFUSION_WORKSHOP_PATH`);
 
@@ -84,7 +89,6 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
   const findings: Finding[] = [];
   const add = (id: string, level: Finding["level"], text: string) => findings.push({ id, level, text });
 
-  // Resource GUID -> closure addons shipping it, in load order
   const ownGuids = ownedGuids(target, warnings);
   const owners = new Map<string, string[]>();
   for (const a of c.order) for (const g of a === target ? ownGuids : ownedGuids(a, warnings)) owners.set(g, [...(owners.get(g) ?? []), a.guid]);
@@ -95,11 +99,10 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
   const installed = installedAddons(config);
   const unresolved = new Set(refs.map((r) => r.guid).filter((g) => !ownGuids.has(g) && !closureOwners.has(g)));
   if (unresolved.size && args.searchInstalled !== false) {
-    // shortcut: rdbs only, so an installed project whose rdb is stale is missed; rescan it in Workbench first
     for (const a of installed.values()) {
-      if (byGuid.has(a.guid) || !existsSync(join(a.dir, "resourceDatabase.rdb"))) continue;
+      if (byGuid.has(a.guid)) continue;
       try {
-        for (const e of parseResourceDatabase(readFileSync(join(a.dir, "resourceDatabase.rdb"))).values()) {
+        for (const e of rdbOf(a.dir).values()) {
           if (unresolved.has(e.guid) && !installedOwners.has(e.guid)) installedOwners.set(e.guid, a.guid);
         }
       } catch (e) {
@@ -110,12 +113,10 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
   const classified = classifyRefs(refs, ownGuids, closureOwners, installedOwners);
   const of = (kind: ClassifiedRef["kind"]) => classified.filter((x) => x.kind === kind);
 
-  // D1, D6
   const names = Object.assign({}, ...c.order.map((a) => a.depNames)) as Record<string, string>;
   for (const g of c.missing) add("D1", "blocker", `Dependency {${g}}${names[g] ? ` (${names[g]})` : ""} is not installed: not in the projects, the Workshop cache or the base game`);
   for (const cy of c.cycles) add("D6", "blocker", `Dependency cycle: ${cy.map((g) => byGuid.get(g)?.name ?? g).join(" -> ")}`);
 
-  // D2: grouped by the mod that owns the refs
   const undeclared = new Map<string, ClassifiedRef[]>();
   for (const x of of("undeclared")) undeclared.set(x.owner!, [...(undeclared.get(x.owner!) ?? []), x]);
   for (const [g, xs] of undeclared) {
@@ -124,16 +125,13 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
       `${xs.slice(0, 3).map((x) => `{${x.ref.guid}}${x.ref.path} in ${x.ref.file}`).join("; ")}. Add it to Dependencies (for a mission, to the framework addon that loads it)`);
   }
 
-  // D3: docs folders are not loaded by the game (unverified), so they are counted apart
   const dangling = of("dangling");
   const live = dangling.filter((x) => !inDocs(x.ref.file));
   for (const x of live.slice(0, LIST)) add("D3", "warning", `Dangling ref {${x.ref.guid}}${x.ref.path} in ${x.ref.file}: no installed addon ships this GUID`);
   if (live.length > LIST) add("D3", "warning", `${live.length - LIST} more dangling refs`);
   if (dangling.length > live.length) add("D3", "info", `${dangling.length - live.length} dangling refs in !Docs folders (not counted above)`);
 
-  // Direct dependencies: refs into each, script use, D4, D5, D7, D8, D10, D11
   const gameVersion = workbenchVersion(config);
-  // A file subset (one mission) need not use every dependency of the whole addon
   const whole = !args.files;
   const doScripts = args.scripts !== false && whole;
   let targetScripts: string[] | undefined;
@@ -154,7 +152,6 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
     const n = of("closure").filter((x) => x.owner === g).length;
     const overrides = [...ownGuids].filter((x) => owners.get(x)?.includes(g)).length;
     let scriptNames: string[] | null = null;
-    // Script use can only clear D4, so it is read only where refs and overrides found no use (CRF: 4 s saved)
     if (doScripts && a.source !== "vanilla" && n + overrides === 0) {
       const s = addonScripts(a);
       if (s.unreadable) notes.push(`scripts unreadable (${s.unreadable})`);
@@ -164,7 +161,6 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
       notes.push("D4");
       add("D4", "info", `${label(a)}: no resource refs, overrides or script names used ("no use found"); it may still be needed for behaviour or for its own dependencies`);
     }
-    // Every addon reaches the base game, so its direct line is not worth a note
     const via = a.source === "vanilla" ? undefined : target.deps.find((o) => o !== g && o !== target.guid && reach(o).has(g));
     if (via) {
       notes.push("D5");
@@ -202,8 +198,6 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
   }
   if (emptyGameVersion) add("D8", "info", `${emptyGameVersion} Workshop dependencies leave gameVersion empty; compared against ${gameVersion || "an unknown game version (no Workbench console.log)"}`);
 
-  // D9: resource GUIDs shipped by more than one closure addon (override stacks), grouped by stack;
-  // overlaps inside the base game are not the author's to act on
   const stacks = new Map<string, string[]>();
   for (const [g, o] of owners) {
     if (o.length < 2 || o.every((x) => byGuid.get(x)?.source === "vanilla")) continue;
@@ -219,7 +213,7 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
   findings.sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
   const counts = { guids: new Set(refs.map((r) => r.guid)).size, danglingGuids: new Set(dangling.map((x) => x.ref.guid)).size, total: refs.length, own: of("own").length, closure: of("closure").length, undeclared: of("undeclared").length, dangling: dangling.length };
   const json = {
-    target: { name: target.name, guid: target.guid, gproj: target.gproj, files: args.files ?? null },
+    target: { name: target.name, guid: target.guid, gproj: target.gproj, dir: target.dir, revision: fileRevision(config, target.dir), files: args.files ?? null },
     gameVersion,
     refs: counts,
     dependencies: rows,
@@ -231,6 +225,7 @@ export function addonDepsReport(config: Config, args: DepsArgs): { text: string;
 
   const text = [
     `addon_deps ${label(target)}  ${target.gproj}${args.files ? `  files: ${args.files.join(", ")}` : ""}`,
+    `${json.target.dir} (${json.target.revision})`,
     `refs: ${counts.total} to ${counts.guids} GUIDs (own ${counts.own}, dependencies ${counts.closure}, undeclared ${counts.undeclared}, dangling ${counts.dangling} to ${counts.danglingGuids} GUIDs); ` +
       `closure ${c.order.length} addons; game ${gameVersion || "unknown"}`,
     ...(whole ? [] : ["files set: script use and D4 skipped (they describe the whole addon)"]),

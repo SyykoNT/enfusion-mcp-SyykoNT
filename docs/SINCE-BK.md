@@ -27,18 +27,18 @@ On Workbench 1.8.0.13, 27 BK tool calls that worked in real sessions and 17 enfu
 - `wb_launch`: `worldPath` opens a world in the World Editor at start.
 - `wb_launch`, `mod`: `ENFUSION_ADDONS_DIR` and per-call `addonsDirs` pass `-addonsDir`, so addons that depend on other local projects load.
 - `wb_launch`, headless `mod` runs: Report to Steam as Arma Reforger Tools (app 1874910).
-- `wb_close` **(ma)**: Saves the world and exits Workbench. This fork made it exit in edit mode, open no Save As dialog for a world without a file, skip the save in prefab edit mode, and close only a Workbench this server started.
+- `wb_close` **(ma)**: Saves the world and exits Workbench. This fork made it exit in edit mode, open no Save As dialog for a world without a file, skip the save in prefab edit mode, and close only a Workbench whose `wb_launch` ownership record matches (started by this server or one that has ended).
 - `server stop`, `game stop`: Act only on servers and game clients this server started, never the user's own game.
 - A Workbench whose process exists but whose NET API does not answer is reported, and no second copy is started.
 
 ## Workbench reliability
 
-- `wb_watch`: A watcher attaches by itself to the Workbench on the NET API port, whoever started it. It reports a blocking dialog, a hang, an unfinished script reload or a crash in its own status and in the footer of every live tool.
+- `wb_watch`: A watcher attaches by itself to the Workbench on the NET API port, whoever started it. It reports a blocking dialog, a hang, an unfinished script reload or a crash in its own status and in the footer of every live tool of a session on that Workbench's port.
 - Watcher: Answers "Script Authorization Required" by rule (`ENFUSION_SCRIPT_AUTH`): Yes for scripts from loaded addons, program runs left open for the agent with `wb_watch answer`. It never uses `-scriptAuthorizeAll` or No to All.
 - Watcher: Presses Ignore on the diag build's "Resources are leaking!" assert, which otherwise blocks every reload.
 - Watcher: Reports profile settings blocks that disappear between Workbench runs.
-- Crash logs: A crashed Workbench's `crash.log`, dumps and logs are copied to `ENFUSION_CRASH_LOGS_DIR` and only its own CrashReporter is closed. Finished runs that crashed are also copied before any Workbench start, since Workbench prunes old log folders when it starts.
-- Timeouts name the open dialog (title, text, buttons) instead of only "timed out". A timeout that finds no Workbench but a CrashReporter on the port says Workbench appears to have crashed.
+- Crash logs: A crashed Workbench's `crash.log`, dumps and logs are copied to `ENFUSION_CRASH_LOGS_DIR`. Only its own CrashReporter is closed, and only when the watcher saw that Workbench owned as it started and knows its start time, never while [per-profile ownership is active](SAFETY.md#the-watcher). Finished runs that crashed are also copied before any Workbench start, since Workbench prunes old log folders when it starts.
+- Timeouts name the open dialog (title, text, buttons) of the Workbench on this session's port, when this session owns the process that did not answer, instead of only "timed out". A timeout that finds no such Workbench, but the CrashReporter of a run `wb_launch` recorded on the port, says Workbench appears to have crashed.
 - Unsaved-world guard: An `.ent` open is refused when it would raise Workbench's "Loading world" prompt, matched against what 1.9.0.37 really prompts for. A `.gproj` open through `wb_open_resource` or `wb_projects`, which 1.9 refuses and which leaves the world unstable, is refused before it is sent.
 - Refused-open guard: After Workbench refuses an open, the state-reading tools refuse until a `.ent` opens or Workbench restarts. In the recorded checks, a state read at that point crashed Workbench in 3 of 3 runs.
 - `wb_save`: Refuses what would open a dialog (unnamed world, prefab edit mode, a world in the game, Tools or Workshop folders) and lists the files it wrote.
@@ -60,7 +60,8 @@ On Workbench 1.8.0.13, 27 BK tool calls that worked in real sessions and 17 enfu
 - `server` **(ma)**: Install, start, stop, status, logs, and config validated against the game's own `DSConfigSchema.json`. This fork added `-server` mode for local addons so the client can join, a `127.0.0.1` bind and a `bindAddress` setting, `-addonDownloadDir` away from the Workshop cache, `cpuMask`, a start that waits for the online line, and refusal of flags the tool sets itself or that write elsewhere.
 - `mission_server`: Runs a mission world from an unpacked addon on a local dedicated server without Workbench, the way the Dedicated Server Tool does, with game clients that join it. Each client needs 4 GB free, and the server and each client can be pinned to their own cores.
 - `game` **(ma)**: `launch` with addons, connect and world. This fork added `{GUID}Missions/Name.conf` mission headers and stops only clients it started.
-- Servers and clients this server starts run with `-noThrow`. A process watcher ends one only when the "Virtual machine exception" window stays open on it, and copies its logs to a crash folder. Status replies show the first script exception in full.
+- `game`, `server`, `mission_server`: Report the recorded PID and OS creation time in launch replies when available. Remove the background game and server watcher; use status, the original run logs and the matching `stop` action instead.
+- Servers and clients this MCP starts run with `-noThrow`. Status replies still show the first logged script exception in full.
 - `script_errors`: Groups runtime errors from Workbench, client and server logs with counts, first and last time, and the addon that owns the top frame.
 - `log_watch`: Waits for or scans patterns in any of those logs and returns a cursor to resume from.
 - `env_check` **(ma)**: Checks the setup and says what to set for anything missing. This fork added the build stamp, game and server versions read from their exe files, and the crash logs folder.
@@ -82,7 +83,7 @@ On Workbench 1.8.0.13, 27 BK tool calls that worked in real sessions and 17 enfu
 
 - `release_audit`: Read-only report for one addon before a commit or publish: handler files, git state, `.gproj`, metas, `resourceDatabase.rdb`, GUIDs shared with dependencies, leftovers, BOMs, size, preview image. Stable finding IDs and a verdict.
 - `addon_deps`: Each dependency's version and source, the references into it, and undeclared, missing, unused or redundant dependencies, cycles and game version drift.
-- `addon_git_guard`: Local pre-commit and commit-msg hooks that keep handler files, folder metas, `resourceDatabase.rdb`, BOM-prefixed scripts and AI tool attribution lines out of commits.
+- `addon_git_guard`: A local pre-commit hook keeps handler files, folder metas, `resourceDatabase.rdb` and BOM-prefixed scripts out of commits. Strict mode enables install of the optional commit-msg attribution stripper.
 - `workshop_info`: Lints the planned Workshop name, summary and description, and checks the preview image's format, size and pixels.
 - `wb_launch`: Adds the handler folder to a git repo's `.git/info/exclude` and refuses if handler files are already committed.
 

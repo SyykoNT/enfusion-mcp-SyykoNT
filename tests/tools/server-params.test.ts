@@ -25,7 +25,6 @@ describe("server_params", () => {
   });
 
   it("follows a OneDrive Documents folder through the shared myGamesDir (Windows shell folder)", () => {
-    // myGamesDir's own tests cover the shell folder read (COAL-WS); here a OneDrive Documents folder with Workbench in it is used.
     const docs = join(mkdtempSync(join(tmpdir(), "emcp-sp-od-")), "OneDrive", "Documents");
     mkdirSync(join(docs, "My Games", "ArmaReforgerWorkbench"), { recursive: true });
     const out = serverParams({}, config, () => myGamesDir(docs));
@@ -61,11 +60,9 @@ describe("server_params", () => {
   it("refuses folders that would break the Params line", () => {
     let schema: Record<string, ZodTypeAny> = {};
     registerServerParams({ registerTool: (_n: string, def: { inputSchema: typeof schema }) => (schema = def.inputSchema) } as unknown as McpServer, config as Config);
-    // Absolute on the running system: a C:\ path is relative off Windows.
     const abs = (s: string) => resolve("/", s);
     expect(schema.modsFolder.safeParse(abs('Mods" -addons "Evil')).success).toBe(false);
     expect(schema.modsFolder.safeParse("Mods").success).toBe(false);
-    // A comma would split the -addonsDir list into two folders (review GI-12 N2).
     expect(schema.modsFolder.safeParse(abs("My,Mods")).success).toBe(false);
     expect(schema.modsFolder.safeParse(abs("Mods")).success).toBe(true);
   });

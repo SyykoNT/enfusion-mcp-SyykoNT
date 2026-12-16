@@ -1,6 +1,7 @@
-import { writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { logger } from "../utils/logger.js";
+import { rewriteFile } from "../utils/rewrite-file.js";
 import type {
   ClassInfo,
   GroupInfo,
@@ -21,7 +22,7 @@ function writeJson(filePath: string, data: unknown): void {
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
-  writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
+  rewriteFile(filePath, JSON.stringify(data, null, 2));
   logger.info(`Wrote ${filePath}`);
 }
 
@@ -39,17 +40,14 @@ export function writeOutput(dataDir: string, output: ScrapeOutput): void {
   );
   writeJson(resolve(apiDir, "hierarchy.json"), output.hierarchy);
   writeJson(resolve(apiDir, "groups.json"), output.groups);
-  // Merge wiki pages: preserve existing BI wiki pages, replace only Doxygen-sourced pages
   const pagesPath = resolve(wikiDir, "pages.json");
   let existingPages: WikiPage[] = [];
   if (existsSync(pagesPath)) {
     try {
       existingPages = JSON.parse(readFileSync(pagesPath, "utf-8")) as WikiPage[];
     } catch {
-      // Corrupted file — will be overwritten
     }
   }
-  // Keep pages from sources NOT in the current scrape output
   const scrapedSources = new Set(output.wikiPages.map((p) => p.source));
   const preservedPages = existingPages.filter((p) => !scrapedSources.has(p.source));
   const mergedPages = [...preservedPages, ...output.wikiPages];

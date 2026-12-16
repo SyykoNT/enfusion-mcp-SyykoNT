@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus, ensureMode } from "../workbench/status.js";
 
@@ -8,12 +9,11 @@ export function registerWbLocalization(server: McpServer, client: WorkbenchClien
     "wb_localization",
     {
       description:
-        "Manage localization entries in the Workbench Localization Editor. Insert, delete, or modify string table entries, or get the full localization table.",
+        "Default action: getTable. Manage localization entries in the Workbench Localization Editor. Insert, delete, or modify string table entries, or list the localization table (the first 500 entries, with the table's real size).",
       inputSchema: {
-        action: z
-          .enum(["insert", "delete", "modify", "getTable", "listLanguages"])
+        action: actionArg(["insert", "delete", "modify", "getTable", "listLanguages"], "getTable")
           .describe(
-            "Action: insert (add new entry), delete (remove entry), modify (update entry), getTable (list all entries), listLanguages (list available language columns)"
+            "Action: insert (add new entry), delete (remove entry), modify (update entry), getTable (list the first 500 entries), listLanguages (list available language columns)"
           ),
         itemId: z
           .string()
@@ -26,12 +26,11 @@ export function registerWbLocalization(server: McpServer, client: WorkbenchClien
         value: z
           .string()
           .optional()
-          .describe("Value to set for insert/modify"),
+          .describe("modify: the value to set; pass \"\" to clear. Not taken by insert, which creates the entry empty: set its text with modify afterwards"),
       },
     },
     async ({ action, itemId, property, value }) => {
       try {
-        // Mutating actions require edit mode
         const MUTATING_ACTIONS = ["insert", "delete", "modify"];
         if (MUTATING_ACTIONS.includes(action)) {
           const modeErr = await ensureMode(client, "edit", `${action} localization entry`);
@@ -48,6 +47,20 @@ export function registerWbLocalization(server: McpServer, client: WorkbenchClien
                 text: `Error: \`itemId\` is required for the "${action}" action.`,
               },
             ],
+            isError: true,
+          };
+        }
+
+        if (action === "insert" && value !== undefined) {
+          return {
+            content: [{ type: "text" as const, text: "Error: insert creates the entry empty and does not take `value`. Call insert without value, then modify with itemId, property (for example 'en_us') and value. Nothing was inserted." }],
+            isError: true,
+          };
+        }
+
+        if (action === "modify" && value === undefined) {
+          return {
+            content: [{ type: "text" as const, text: 'Error: `value` is required for the modify action. To clear the entry, pass value: "" explicitly.' }],
             isError: true,
           };
         }
@@ -72,7 +85,7 @@ export function registerWbLocalization(server: McpServer, client: WorkbenchClien
         const result = await client.call<Record<string, unknown>>("EMCP_WB_Localization", params);
 
         if (action === "getTable") {
-          const entries = Array.isArray(result.entries) ? result.entries : [];
+          const entries = (Array.isArray(result.entries) ? result.entries : []).filter((e) => !!e && typeof e === "object" && Object.keys(e).length > 0);
           if (entries.length === 0) {
             return {
               content: [
@@ -81,7 +94,10 @@ export function registerWbLocalization(server: McpServer, client: WorkbenchClien
             };
           }
 
-          const lines = [`**Localization Table** (${entries.length} entries)\n`];
+          const total = typeof result.tableItemCount === "number" ? result.tableItemCount : entries.length;
+          const lines = [total > entries.length
+            ? `**Localization Table** (${total} entries; only the first ${entries.length} are listed, the handler stops at 500 and the rest cannot be listed here)\n`
+            : `**Localization Table** (${entries.length} entries)\n`];
           lines.push("| ID | en_us | Target |");
           lines.push("|---|---|---|");
           for (const entry of entries) {

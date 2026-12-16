@@ -7,7 +7,7 @@
       "className": "{PREFIX}_WeaponMod",
       "scriptType": "modded",
       "parentClass": "SCR_WeaponAttachmentsStorageComponent",
-      "methods": ["void OnInit(IEntity owner)"],
+      "methods": ["bool CanStoreItem(IEntity item, int slotID)"],
       "description": "Modded weapon component for custom properties"
     }
   ],

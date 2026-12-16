@@ -2,12 +2,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve, join, relative } from "node:path";
+import { entityTemplateMeta } from "../formats/config-override.js";
 import type { Config } from "../config.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
-import { isContained, realPathOf } from "../utils/safe-path.js";
-
-// ── Manifest schema ──────────────────────────────────────────────────────────
+import { assertWritable, isContained, realPathOf } from "../utils/safe-path.js";
 
 const PhaseSchema = z.object({
   index: z.number().int().min(1),
@@ -37,20 +36,15 @@ export const ManifestSchema = z.object({
 export type BuildingManifest = z.infer<typeof ManifestSchema>;
 export type BuildingPart = z.infer<typeof PartSchema>;
 
-// ── Prefab generation helpers ────────────────────────────────────────────────
-
-/** Generate a random Enfusion-style GUID (16 hex uppercase). */
 export function generateGuid(): string {
   return randomBytes(8).toString("hex").toUpperCase();
 }
 
-/** Convert FBX relative path to .xob resource path with mod prefix. */
 export function fbxToXob(fbxPath: string, modPrefix: string): string {
   const xob = fbxPath.replace(/\.fbx$/i, ".xob");
   return `${modPrefix}${xob}`;
 }
 
-/** Format a prefab resource path with a GUID prefix: {GUID}path */
 export function guidPrefabPath(relativePath: string): string {
   return `{${generateGuid()}}${relativePath}`;
 }
@@ -142,8 +136,6 @@ ${slotComponents.join("\n")}
 }`;
 }
 
-// ── Tool registration ────────────────────────────────────────────────────────
-
 export function registerBuildingSetup(server: McpServer, config: Config): void {
   server.registerTool(
     "building_setup",
@@ -178,12 +170,11 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
         return { content: [{ type: "text" as const, text: `Refused: outputDir ${outputDir} is outside the target addon ${target.dir}.` }], isError: true };
       }
 
-      // Read and parse manifest
       let rawManifest: string;
       try {
         rawManifest = readFileSync(manifestPath, "utf-8");
       } catch (err) {
-        return { content: [{ type: "text" as const, text: `Error reading manifest: ${err}` }] };
+        return { content: [{ type: "text" as const, text: `Error reading manifest: ${err}` }], isError: true };
       }
 
       let manifest: BuildingManifest;
@@ -197,6 +188,14 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
         ? resolve(outputDir)
         : resolve(target.dir, "Prefabs", "Structures", manifest.building_name);
 
+      if (!dryRun) {
+        try {
+          assertWritable(config, target.dir, ...manifest.parts.flatMap((p) => [join(outDir, "Parts", `${p.name}.et`), join(outDir, "Parts", `${p.name}.et.meta`)]), join(outDir, `${manifest.building_name}.et`));
+        } catch (err) {
+          return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
+        }
+      }
+
       const lines: string[] = [];
       lines.push(`=== Building Setup: ${manifest.building_name} ===`);
       lines.push(`Parts: ${manifest.parts.length}`);
@@ -206,20 +205,19 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
 
       const partPrefabPaths = new Map<string, string>();
       const createdFiles: string[] = [];
-      // Existing files are never overwritten; they are reported so the caller knows
-      // the generated set is incomplete rather than assuming a clean write.
       const skipped: string[] = [];
 
-      // Create part prefabs
       for (const part of manifest.parts) {
         const partDir = join(outDir, "Parts");
         const partFile = `${part.name}.et`;
         const partPath = join(partDir, partFile);
         const partContent = generatePartPrefab(part, modPrefix);
 
-        // Store GUID-prefixed prefab path for slot wiring
-        const relativePath = `Prefabs/Structures/${manifest.building_name}/Parts/${partFile}`;
-        partPrefabPaths.set(part.name, guidPrefabPath(relativePath));
+        const relativePath = relative(target.dir, partPath).replace(/\\/g, "/");
+        const metaPath = `${partPath}.meta`;
+        const guid = existsSync(metaPath) ? readFileSync(metaPath, "utf-8").match(/^\s*Name\s+"\{([0-9A-Fa-f]{16})\}/m)?.[1] : generateGuid();
+        if (guid) partPrefabPaths.set(part.name, `{${guid}}${relativePath}`);
+        else lines.push(`[Warning] ${metaPath} has no GUID: the building does not reference ${part.name}`);
 
         const slotType = part.unique ? "BaseSlotComponent" : "SlotBoneMappingObject";
         const phaseInfo = part.phases.length > 0
@@ -229,21 +227,20 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
         lines.push(`[Part] ${part.name} -> ${slotType}${phaseInfo}`);
 
         if (!dryRun) {
-          // Every other generator in this repo refuses rather than overwriting
-          // (script_create, config_create, layout_create, menu_create, prefab, ...).
-          // This one wrote N part prefabs plus the structure unconditionally, so a
-          // re-run silently destroyed hand-edits made in Workbench since the export.
           if (existsSync(partPath)) {
             skipped.push(partPath);
           } else {
             mkdirSync(partDir, { recursive: true });
-            writeFileSync(partPath, partContent, "utf-8");
+            writeFileSync(partPath, partContent, { encoding: "utf-8", flag: "wx" });
             createdFiles.push(partPath);
+          }
+          if (guid && !existsSync(metaPath)) {
+            writeFileSync(metaPath, entityTemplateMeta(guid, relativePath), { encoding: "utf-8", flag: "wx" });
+            createdFiles.push(metaPath);
           }
         }
       }
 
-      // Create building structure prefab
       const buildingContent = generateBuildingPrefab(
         manifest,
         manifest.parts,
@@ -260,7 +257,7 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
           skipped.push(buildingPath);
         } else {
           mkdirSync(outDir, { recursive: true });
-          writeFileSync(buildingPath, buildingContent, "utf-8");
+          writeFileSync(buildingPath, buildingContent, { encoding: "utf-8", flag: "wx" });
           createdFiles.push(buildingPath);
         }
       }
@@ -272,7 +269,7 @@ export function registerBuildingSetup(server: McpServer, config: Config): void {
         lines.push(`Created ${createdFiles.length} prefab files.`);
         if (skipped.length > 0) {
           lines.push("");
-          lines.push(`Skipped ${skipped.length} existing file(s) — NOT overwritten:`);
+          lines.push(`Skipped ${skipped.length} existing file(s), NOT overwritten:`);
           for (const s of skipped) lines.push(`  ${s}`);
           lines.push("Delete them first, or set outputDir to a fresh folder, to regenerate.");
         }

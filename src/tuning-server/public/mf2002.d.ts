@@ -1,4 +1,3 @@
-/** Coefficients by key (`PCX1`, `NominalLoad`, `b0`, ...); a missing key counts as 0. */
 export type Coefficients = Record<string, number | undefined>;
 
 export interface KeyInfo {
@@ -10,7 +9,6 @@ export interface KeyInfo {
 
 export interface Curve {
   pts: { x: number; y: number }[];
-  /** True when a needed coefficient was missing; every y is then 0. */
   missing: boolean;
 }
 

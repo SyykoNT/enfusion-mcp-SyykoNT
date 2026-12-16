@@ -11,7 +11,6 @@ export function registerClassResource(
     new ResourceTemplate("enfusion://class/{className}", {
       list: async () => {
         const names = searchEngine.getAllClassNames();
-        // Return first 100 alphabetically to avoid overwhelming the list
         const sorted = [...names].sort();
         return {
           resources: sorted.slice(0, 100).map((name) => ({

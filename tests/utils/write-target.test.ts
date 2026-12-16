@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../../src/config.js";
@@ -90,8 +90,8 @@ describe("resolveWriteAddon", () => {
   });
 
   it("refuses an unknown modName, a folder without .gproj and the projects folder", () => {
-    expect(err(resolveWriteAddon(cfg(), { modName: "Nope" }))).toMatch(/modName "Nope" not found/);
-    expect(err(resolveWriteAddon(cfg(), { modName: "NoGproj" }))).toMatch(/^Not an addon/);
+    expect(err(resolveWriteAddon(cfg(), { modName: "Nope" }))).toMatch(/No addon "Nope"/);
+    expect(err(resolveWriteAddon(cfg(), { modName: "NoGproj" }))).toMatch(/Not an addon: .*NoGproj has no \.gproj/);
     expect(err(resolveWriteAddon(cfg(), { projectPath: projects }))).toMatch(/is the projects folder/);
   });
 
@@ -104,5 +104,40 @@ describe("resolveWriteAddon", () => {
 
   it("refuses an addon inside a forbidden root reached through a junction", () => {
     expect(err(resolveWriteAddon(cfg(), { projectPath: join(root, "link", "Cached") }))).toMatch(/^Refused: .* is inside/);
+  });
+});
+
+const drive = root[0];
+const adminShare = `\\\\localhost\\${drive}$\\`;
+const shareReachable = process.platform === "win32" && existsSync(adminShare);
+const viaShare = (p: string) => adminShare + p.slice(3);
+const viaUncDevice = (p: string) => `\\\\?\\UNC\\localhost\\${drive}$\\` + p.slice(3);
+
+describe("UNC and device paths on Windows", () => {
+  it.skipIf(!shareReachable)("refuses a UNC path to a forbidden fixture folder, in both UNC spellings", () => {
+    const target = join(root, "game", "addons", "x.pak");
+    expect(forbiddenRoot(cfg(), target)).toBe(join(root, "game"));
+    expect(forbiddenRoot(cfg(), viaShare(target))).toBe(viaShare(target));
+    expect(forbiddenRoot(cfg(), viaUncDevice(target))).toBe(viaUncDevice(target));
+  });
+
+  it.skipIf(!shareReachable)("refuses a UNC path to an ordinary allowed folder", () => {
+    expect(forbiddenRoot(cfg(), mine)).toBeNull();
+    expect(forbiddenRoot(cfg(), viaShare(mine))).toBe(viaShare(mine));
+    expect(forbiddenRoot(cfg(), viaUncDevice(mine))).toBe(viaUncDevice(mine));
+    expect(forbiddenRoot(cfg(), join(viaShare(mine), "Scripts", "New.c"))).not.toBeNull();
+  });
+
+  it.skipIf(!shareReachable)("resolveWriteAddon names a network share or device path in the refusal", () => {
+    expect(err(resolveWriteAddon(cfg(), { projectPath: viaShare(mine) }))).toMatch(/^Refused: .* is a network share or device path, or cannot be read\./);
+    expect(err(resolveWriteAddon(cfg(), { projectPath: viaUncDevice(mine) }))).not.toContain("is inside");
+  });
+
+  it.skipIf(process.platform !== "win32")("keeps accepting the device forms that name a drive (the real path is a drive letter path)", () => {
+    for (const prefix of ["\\\\?\\", "\\\\.\\"]) {
+      expect(forbiddenRoot(cfg(), prefix + mine)).toBeNull();
+      expect(forbiddenRoot(cfg(), prefix + join(root, "game", "addons", "x.pak"))).toBe(join(root, "game"));
+      expect(err(resolveWriteAddon(cfg(), { projectPath: prefix + mine }))).toBe("");
+    }
   });
 });

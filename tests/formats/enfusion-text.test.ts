@@ -146,7 +146,6 @@ describe("enfusion-text serializer", () => {
     });
     const text = serialize(node);
     expect(text).toContain("GameProject {");
-    // Bare identifiers are emitted unquoted in Enfusion format
     expect(text).toContain("ID TestMod");
     expect(text).toContain("GUID AAAA0000BBBB1111");
     expect(text).toContain("}");
@@ -211,7 +210,6 @@ describe("round-trip", () => {
 }`;
     const node = parse(input);
     const output = serialize(node);
-    // Re-parse the output to verify structural equivalence
     const node2 = parse(output);
     expect(node2.type).toBe(node.type);
     expect(getProperty(node2, "ID")).toBe(getProperty(node, "ID"));
@@ -247,7 +245,6 @@ describe("round-trip", () => {
 });
 
 describe("string escape handling", () => {
-  // Only \" is an escape; any other backslash is part of the text
   it("keeps \\n in a string as a backslash and n", () => {
     const input = `MyNode {\n  key "line1\\nline2"\n}`;
     const node = parse(input);
@@ -332,20 +329,12 @@ describe("createNode / setProperty / getProperty helpers", () => {
     const text = serialize(node);
     expect(text).toContain('has \\"quotes\\"');
     expect(text).toContain('"C:\\path\\to \\"base\\".et"');
-    // Round-trip
     const parsed = parse(text);
     expect(parsed.id).toBe('has "quotes"');
     expect(parsed.inheritance).toBe('C:\\path\\to "base".et');
   });
 });
 
-// ---------------------------------------------------------------------------
-// Round-trip fidelity against the shapes real game files actually use.
-//
-// Both bugs below silently LOST data when reading a real .et/.conf, which
-// matters because prefab (inspect/ancestry), mod and workshop_info all parse
-// real files. Verified against the extracted base game data.
-// ---------------------------------------------------------------------------
 describe("enfusion-text round-trip fidelity", () => {
   const stable = (src: string) => {
     const once = serialize(parse(src));
@@ -353,7 +342,6 @@ describe("enfusion-text round-trip fidelity", () => {
   };
 
   it("keeps every element of a numeric tuple", () => {
-    // `coords 0 0 0` previously parsed as `coords 0` — Y and Z silently dropped.
     const { once, isStable } = stable("X { coords 0 0 0 }");
     expect(once).toContain("coords 0 0 0");
     expect(isStable).toBe(true);
@@ -374,7 +362,6 @@ describe("enfusion-text round-trip fidelity", () => {
   });
 
   it("parses a quoted multi-word key with a bare value as a property", () => {
-    // `"Transmitting Range" 2000` was read as two loose values, losing the property.
     const { once, isStable } = stable('R { ChannelFrequency 48000 "Transmitting Range" 2000 }');
     expect(once).toContain("ChannelFrequency 48000");
     expect(once).toContain('"Transmitting Range" 2000');
@@ -382,7 +369,6 @@ describe("enfusion-text round-trip fidelity", () => {
   });
 
   it("does not replay the value token after a quoted key follows it", () => {
-    // The rewind bug emitted a bogus `"48000" "Transmitting Range"` property.
     const { once } = stable('R { ChannelFrequency 48000 "Transmitting Range" 2000 }');
     expect(once).not.toContain('"48000"');
   });

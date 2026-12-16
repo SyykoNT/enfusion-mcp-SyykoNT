@@ -1,5 +1,6 @@
 import { afterAll, describe, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -12,12 +13,6 @@ import { registerWbLayers } from "../../src/tools/wb-layers.js";
 import { registerWbResources } from "../../src/tools/wb-resources.js";
 import type { Config } from "../../src/config.js";
 
-// A layer the MCP creates does not put * in the World Editor title, so the client remembers it until a wb_save call succeeds.
-// Workbench 1.9.0.37 asks "Loading world" for it on a .ent open but not on play or exit, so an open refuses and play warns.
-// Nothing here runs netstat or PowerShell or reads a window: worldProbe and rawCall are stubbed on every client.
-
-// The footer reads WATCH_DIR, which is fixed from the home folder when the module loads: a fake home before any import keeps
-// the watch state of a real watched Workbench on this PC out of the replies.
 const home = await vi.hoisted(async () => {
   const fs = await import("node:fs");
   const os = await import("node:os");
@@ -31,7 +26,7 @@ type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (args: Record<string, unknown>) => Promise<Result>;
 
 const PORT = 5775;
-const listening = (pid: number) => `  TCP    0.0.0.0:${PORT}    0.0.0.0:0    LISTENING    ${pid}\r\n`;
+const listening = (pid: number, port = PORT) => `  TCP    0.0.0.0:${port}    0.0.0.0:0    LISTENING    ${pid}\r\n`;
 const DIRTY = { cls: "Qt683QWindowIcon", text: "World Editor - MCPParity/Worlds/MCPParity.ent*" };
 const CLEAN = { cls: "Qt683QWindowIcon", text: "World Editor - MCPParity/Worlds/MCPParity.ent" };
 const dir = mkdtempSync(join(tmpdir(), "emcp-mark-"));
@@ -43,14 +38,15 @@ afterAll(() => {
 
 const OPEN_PATH = "Worlds/Other.ent";
 const OPEN_MARK =
-  "Refused: this MCP created a layer in the world open in Workbench since the last wb_save, so the world may have unsaved changes. " +
-  `Opening ${OPEN_PATH} now would show Workbench's "Loading world" save prompt, which blocks every MCP call until a person answers it. Run wb_save, even if you already saved the world in Workbench, then try again.`;
+  "Refused: this MCP created a layer in the world open in Workbench that is not shown to be saved, so the world may have unsaved changes. " +
+  `Opening ${OPEN_PATH} now would show Workbench's "Loading world" save prompt, which blocks every MCP call until a person answers it. ` +
+  "Get a confirmed save with wb_save, or save the world in Workbench so that the new layer's .layer file is on disk and the World Editor title shows no *, then try again.";
 const LAYER_NOTE = "A layer this MCP created is not saved yet and is dropped unless wb_save runs first.";
 const savableWorld = { worldPath: "$T:W.ent", absPath: WORLD };
 
-function setup(host = "127.0.0.1") {
+function setup(host = "127.0.0.1", port = PORT) {
   const env = {
-    netstat: async (): Promise<string> => listening(4242),
+    netstat: async (): Promise<string> => listening(4242, port),
     wins: [CLEAN] as { cls: string; text: string }[],
     titles: undefined as undefined | (() => Promise<TitleProbe>),
     world: savableWorld as Record<string, unknown>,
@@ -60,7 +56,7 @@ function setup(host = "127.0.0.1") {
     openFails: false,
     resourcesOpenMessage: "done",
   };
-  const client = new WorkbenchClient(host, PORT);
+  const client = new WorkbenchClient(host, port);
   const netstat = vi.fn(() => env.netstat());
   const titles = vi.fn(() => (env.titles ? env.titles() : Promise.resolve({ wins: env.wins })));
   client.worldProbe = { netstat, titles };
@@ -69,11 +65,12 @@ function setup(host = "127.0.0.1") {
   vi.spyOn(client as unknown as { rawCall: (f: string, p: Record<string, unknown>) => Promise<unknown> }, "rawCall").mockImplementation(async (f, p) => {
     sent.push(`${f}:${p.action}`);
     if (f === "EMCP_WB_GetState") return { status: "ok", mode: env.mode };
-    if (p.action === "worldInfo") return { status: "ok", ...env.world };
+    if (p.action === "worldInfo") return { status: "ok", entityCount: 3, ...env.world };
+    if (p.action === "play") env.mode = "game";
     if (p.action === "save") {
       if (env.saveFails) return { status: "error", message: "save refused by the handler" };
       if (env.saveWrites) writeFileSync(WORLD, `saved ${++n}`);
-      return { status: "ok", saved: false }; // 1.9.0.37 returns false even when it writes
+      return { status: "ok", saved: false };
     }
     if (f === "EMCP_WB_Layers") return { status: "ok", layerPath: "L1", activeLayer: "default" };
     if (p.action === "openResource" && env.openFails) return { status: "error", message: "Workbench could not open" };
@@ -87,11 +84,19 @@ function setup(host = "127.0.0.1") {
   } as unknown as McpServer;
   registerWbEditorTools(server, client, {} as Config);
   registerWbLayers(server, client, {} as Config);
-  registerWbResources(server, client);
+  registerWbResources(server, client, {} as Config);
   return {
     env, client, netstat, titles, sent, descriptions,
     layer: () => tools.wb_layers({ action: "create", name: "L1" }),
-    open: (path = OPEN_PATH) => tools.wb_open_resource({ path }),
+    open: async (path = OPEN_PATH) => {
+      const before = env.world;
+      env.world = { worldPath: `$T:${path}`, absPath: "" };
+      try {
+        return await tools.wb_open_resource({ path });
+      } finally {
+        env.world = before;
+      }
+    },
     resOpen: (path = OPEN_PATH) => tools.wb_resources({ action: "open", path }),
     save: () => tools.wb_save({}),
     play: () => tools.wb_play({}),
@@ -109,7 +114,7 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toBe(OPEN_MARK);
     expect(s.opens()).toBe(0);
-    expect(s.titles).not.toHaveBeenCalled(); // the mark decides; no window read
+    expect(s.titles).not.toHaveBeenCalled();
   });
 
   it("a wb_save that wrote files clears the mark, so the open goes ahead", async () => {
@@ -122,15 +127,14 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
     expect(s.opens()).toBe(1);
   });
 
-  it("a wb_save that wrote no file (the world was saved by hand) clears the mark too", async () => {
+  it("a wb_save that wrote no file confirms nothing about the layer, so the mark stays", async () => {
     const s = setup();
     await s.layer();
     s.env.saveWrites = false;
     const saved = await s.save();
     expect(saved.content[0].text).toContain("no file changed");
-    const r = await s.open();
-    expect(r.isError).toBeUndefined();
-    expect(s.opens()).toBe(1);
+    expect((await s.open()).content[0].text).toBe(OPEN_MARK);
+    expect(s.opens()).toBe(0);
   });
 
   it("a wb_save call that errors keeps the mark", async () => {
@@ -147,7 +151,7 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
   it("a wb_resources open that answers ok but opened nothing keeps the mark", async () => {
     const s = setup();
     await s.layer();
-    s.env.netstat = async () => ""; // cannot tell: the open is sent
+    s.env.netstat = async () => "";
     s.env.resourcesOpenMessage = "SetOpenedResource returned false for: Worlds/Other.ent";
     expect((await s.resOpen()).isError).toBe(true);
     s.env.netstat = async () => listening(4242);
@@ -162,17 +166,17 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
   it("a successful .ent open clears the mark; a failed one does not", async () => {
     const s = setup();
     await s.layer();
-    s.env.netstat = async () => ""; // cannot tell: the open is sent with a warning, and this one fails
+    s.env.netstat = async () => "";
     s.env.openFails = true;
     expect((await s.open()).isError).toBe(true);
     s.env.netstat = async () => listening(4242);
     expect((await s.open()).content[0].text).toBe(OPEN_MARK);
-    s.env.netstat = async () => ""; // cannot tell again: the open is sent and succeeds
+    s.env.netstat = async () => "";
     s.env.openFails = false;
     expect((await s.open()).isError).toBeUndefined();
     expect(s.opens()).toBe(2);
     s.env.netstat = async () => listening(4242);
-    const r = await s.open(); // the mark is gone and the title is clean
+    const r = await s.open();
     expect(r.isError).toBeUndefined();
     expect(s.opens()).toBe(3);
   });
@@ -180,8 +184,8 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
   it("a successful .gproj open clears the mark too: the project reload drops the world", async () => {
     const s = setup();
     await s.layer();
-    s.env.netstat = async () => ""; // cannot tell: the open is sent
-    expect((await s.resOpen("C:/mods/Other/addon.gproj")).isError).toBeUndefined(); // wb_open_resource refuses a .gproj; wb_resources still sends it
+    s.env.netstat = async () => "";
+    expect((await s.resOpen("C:/mods/Other/addon.gproj")).isError).toBeUndefined();
     s.env.netstat = async () => listening(4242);
     expect((await s.open()).isError).toBeUndefined();
   });
@@ -189,17 +193,19 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
   it("a new PID on the port clears the mark", async () => {
     const s = setup();
     await s.layer();
-    s.env.netstat = async () => listening(5151); // Workbench restarted
+    s.env.netstat = async () => listening(5151);
     const r = await s.open();
     expect(r.isError).toBeUndefined();
     expect(s.opens()).toBe(1);
-    // A check that sends no open: only the PID change can have cleared the mark when the old PID answers again.
     s.env.netstat = async () => listening(4242);
     await s.layer();
     s.env.netstat = async () => listening(5151);
     expect((await s.play()).content[0].text).not.toContain(LAYER_NOTE);
+    s.env.mode = "edit";
     s.env.netstat = async () => listening(4242);
-    expect((await s.play()).content[0].text).not.toContain(LAYER_NOTE);
+    const again = await s.play();
+    expect(again.isError).toBeUndefined();
+    expect(again.content[0].text).not.toContain(LAYER_NOTE);
   });
 
   it("a layer create with no readable PID marks nothing, and the title check still runs", async () => {
@@ -219,7 +225,7 @@ describe("a layer created by the MCP counts as unsaved for a world open", () => 
   });
 });
 
-describe("the mark cannot block an open for good", () => {
+describe("only a confirmed save drops the mark", () => {
   it.each([
     ["unnamed", { worldPath: "" }],
     ["packed (no file on disk)", { worldPath: "$T:W.ent", absPath: "" }],
@@ -233,12 +239,12 @@ describe("the mark cannot block an open for good", () => {
     expect(s.opens()).toBe(1);
   });
 
-  it("a wb_save that refuses because the world is not a savable file drops a stale mark, so the open can go ahead", async () => {
+  it("a wb_save that refuses because the world is not a savable file keeps the mark", async () => {
     const s = setup();
-    await s.layer(); // marked in a savable world
-    s.env.world = { worldPath: "$T:Packed.ent", absPath: "" }; // the user then opened a packed world by hand
+    await s.layer();
+    s.env.world = { worldPath: "$T:Packed.ent", absPath: "" };
     expect((await s.save()).isError).toBe(true);
-    expect((await s.open()).isError).toBeUndefined();
+    expect((await s.open()).content[0].text).toBe(OPEN_MARK);
   });
 
   it("a wb_save that refuses for play mode keeps the mark: the layer may still be waiting", async () => {
@@ -249,18 +255,18 @@ describe("the mark cannot block an open for good", () => {
     expect((await s.open()).content[0].text).toBe(OPEN_MARK);
   });
 
-  it("with no world open the mark is dropped: wb_save cannot run, and the open is the way to get a world", async () => {
+  it("with no world open the mark stays: nothing was saved", async () => {
     const s = setup();
     await s.layer();
     s.env.mode = "no_world";
     expect((await s.save()).isError).toBe(true);
-    expect((await s.open()).isError).toBeUndefined();
+    expect((await s.open()).content[0].text).toBe(OPEN_MARK);
   });
 });
 
 describe("the footer after a world open", () => {
-  const entOpen = async () => {
-    const s = setup();
+  const entOpen = async (port?: number) => {
+    const s = setup(undefined, port);
     s.client.setMode("no_world");
     const r = await s.open();
     expect(r.content[0].text.endsWith("`Workbench: edit mode`")).toBe(true);
@@ -268,8 +274,8 @@ describe("the footer after a world open", () => {
     expect((await s.resOpen()).content[0].text.endsWith("`Workbench: edit mode`")).toBe(true);
   };
 
-  const refusedResOpen = async () => {
-    const s = setup();
+  const refusedResOpen = async (port?: number) => {
+    const s = setup(undefined, port);
     s.client.setMode("no_world");
     s.env.resourcesOpenMessage = "SetOpenedResource returned false for: Worlds/Other.ent";
     const r = await s.resOpen();
@@ -277,36 +283,33 @@ describe("the footer after a world open", () => {
     expect(r.content[0].text.endsWith("`Workbench: no world open`")).toBe(true);
   };
 
-  const gprojOpen = async () => {
-    const s = setup();
+  const gprojOpen = async (port?: number) => {
+    const s = setup(undefined, port);
     s.client.setMode("no_world");
     const r = await s.resOpen("C:/mods/Other/addon.gproj");
     expect(r.content[0].text.endsWith("`Workbench: no world open`")).toBe(true);
   };
 
-  it("a .ent open that opened says edit mode, from any cached mode", entOpen);
-  it("a Resources open that answers SetOpenedResource returned false leaves the cached mode as it was", refusedResOpen);
-  it("a .gproj open loads no world, so it does not say edit mode", gprojOpen);
+  it("a .ent open that opened says edit mode, from any cached mode", () => entOpen());
+  it("a Resources open that answers SetOpenedResource returned false leaves the cached mode as it was", () => refusedResOpen());
+  it("a .gproj open loads no world, so it does not say edit mode", () => gprojOpen());
 
   it("reads the watch folder of the temp home, not of the real profile", () => {
     expect(WATCH_DIR).toBe(join(home, ".enfusion-mcp", "watch"));
     expect(WATCH_DIR.startsWith(join(userInfo().homedir, ".enfusion-mcp"))).toBe(false);
   });
 
-  it("the three cases above also pass with something listening on port 5775", async (ctx) => {
+  it("the three cases above also pass with something listening on the client's port", async () => {
     const server = createServer((socket) => socket.destroy());
-    const listened = await new Promise<boolean>((done, fail) => {
-      server.once("error", (e: NodeJS.ErrnoException) => (e.code === "EADDRINUSE" ? done(false) : fail(e)));
-      server.listen(PORT, "127.0.0.1", () => done(true));
+    await new Promise<void>((done, fail) => {
+      server.once("error", fail);
+      server.listen(0, "127.0.0.1", done);
     });
-    if (!listened) {
-      console.warn(`Skipped: 127.0.0.1:${PORT} is already in use, so no throwaway listener was opened.`);
-      return ctx.skip();
-    }
     try {
-      await entOpen();
-      await refusedResOpen();
-      await gprojOpen();
+      const { port } = server.address() as { port: number };
+      await entOpen(port);
+      await refusedResOpen(port);
+      await gprojOpen(port);
     } finally {
       await new Promise<void>((done) => server.close(() => done()));
     }
@@ -351,6 +354,7 @@ describe("wb_play and unsaved changes", () => {
     await s.layer();
     s.env.netstat = async () => "";
     expect((await s.play()).content[0].text).toContain(LAYER_NOTE);
+    s.env.mode = "edit";
     s.env.netstat = () => Promise.reject(new Error("only Windows can be checked"));
     expect((await s.play()).content[0].text).toContain(LAYER_NOTE);
   });

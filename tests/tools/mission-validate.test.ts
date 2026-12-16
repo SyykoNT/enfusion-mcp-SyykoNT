@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -89,8 +90,6 @@ describe("parseResources", () => {
   });
 });
 
-// ── Tool handler with a mocked execFile ─────────────────────────────────────
-
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (p: Record<string, unknown>) => Promise<Result>;
 type Reply = { code?: number | null; killed?: boolean; stdout?: string; stderr?: string };
@@ -111,6 +110,7 @@ beforeAll(() => {
   mkdirSync(join(root, "Other", "Worlds"), { recursive: true });
   writeFileSync(join(root, "Other", "Worlds", "Stray.ent"), "");
   mkdirSync(lobby);
+  writeFileSync(join(lobby, "addon.gproj"), 'GameProject {\n GUID "69EA43E490A50DBE"\n}\n');
   registerMissionValidate(
     { registerTool: (_n: string, _d: unknown, h: Handler) => void (handler = h) } as unknown as McpServer,
     { projectPath: root } as Config
@@ -119,7 +119,6 @@ beforeAll(() => {
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-/** Answer each script by file name; a non-zero code or killed builds the error execFile would pass. */
 function reply(byScript: Record<string, Reply>) {
   vi.mocked(execFile).mockImplementation(((_cmd: string, args: string[], _opts: unknown, cb: Function) => {
     const r = byScript[args.find((a) => a.endsWith(".py"))!.split(/[\\/]/).pop()!];
@@ -136,6 +135,20 @@ beforeEach(() => {
 });
 
 describe("mission_validate", () => {
+  it("does not report PASS for successful exits with no completed checks", async () => {
+    reply(Object.fromEntries(["validate_mission.py", "mission_synopsis.py", "validate_resources.py"].map((name) => [name, { stdout: "" }])));
+    const r = await call({ world: "Worlds/Testland/Fixture.ent", checks: ["qa", "synopsis", "resources"] });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toMatch(/^\*\*Mission check: .+\*\*  ERROR/);
+    expect(r.content[0].text.match(/did not report completed checks/g)).toHaveLength(3);
+  });
+
+  it("says NOT RUN when a valid base comparison finds no worlds", async () => {
+    vi.mocked(execFileSync).mockReturnValueOnce("");
+    reply({ "validate_mission.py": { stdout: "No .ent world specified or found - nothing to check.\n" } });
+    const result = await call({ baseRef: "origin/release", checks: ["qa"] });
+    expect(result.content[0].text).toContain("NOT RUN (nothing changed against origin/release)");
+  });
   it("runs both scripts like CI and reports the verdict, title and synopsis", async () => {
     reply({
       "validate_mission.py": { code: 1, stdout: fixture("qa_fail.txt") },
@@ -241,7 +254,7 @@ describe("mission_validate", () => {
     vi.mocked(findPython).mockReturnValueOnce(null);
     const r = await call({ world: "Worlds/Testland/Fixture.ent" });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toBe("Python 3 not found. Set ENFUSION_PYTHON to python.exe, or install Python 3.11+.");
+    expect(r.content[0].text).toBe(`Python 3 not found. Set ENFUSION_PYTHON to python.exe, or install Python 3.11+.\nCRF: trusted clone not a git checkout (${crf}). Lobby: trusted clone not a git checkout (${lobby})`);
     expect(execFile).not.toHaveBeenCalled();
   });
 });

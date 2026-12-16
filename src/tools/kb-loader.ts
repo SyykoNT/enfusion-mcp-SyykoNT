@@ -54,7 +54,6 @@ export function searchKb(
 ): { files: Array<{ title: string; content: string }>; usedIndex: boolean } {
   const index = loadIndex(kbDir);
 
-  // Empty query or "index"/"list" → return index summary
   const q = query.trim().toLowerCase();
   if (!q || q === "index" || q === "list") {
     return { files: [], usedIndex: true };
@@ -90,7 +89,6 @@ export function searchKb(
   return { files, usedIndex: false };
 }
 
-/** One KB file by its exact index title (case-insensitive), or null. */
 export function getKbEntry(kbDir: string, title: string): { title: string; content: string } | null {
   const entry = loadIndex(kbDir).find((e) => e.title.toLowerCase() === title.trim().toLowerCase());
   if (!entry) return null;
@@ -102,5 +100,5 @@ export function getIndexSummary(kbDir: string): string {
   const index = loadIndex(kbDir);
   if (index.length === 0) return "No KB entries found.";
   const lines = index.map((e) => `- **${e.title}**: ${e.description}`);
-  return `# Arma Reforger KB — Available Topics\n\n${lines.join("\n")}`;
+  return `# Arma Reforger KB: Available Topics\n\n${lines.join("\n")}`;
 }

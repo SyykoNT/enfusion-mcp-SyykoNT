@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { myGamesDir } from "../../src/utils/game-paths.js";

@@ -1,10 +1,3 @@
-/**
- * EMCP_WB_Reload.c - Script and plugin reload handler
- *
- * Triggers script compilation via ScriptEditor module.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Reload"
- */
-
 class EMCP_WB_ReloadRequest : JsonApiStruct
 {
 	string target;
@@ -50,18 +43,15 @@ class EMCP_WB_Reload : NetApiHandler
 			ScriptEditor scriptEditor = Workbench.GetModule(ScriptEditor);
 			if (scriptEditor)
 			{
-				// Try known menu paths for script compilation in ScriptEditor
 				array<string> menuPath = {};
 				bool compiled = false;
 
-				// Try "Script, Compile" first
 				menuPath.Insert("Script");
 				menuPath.Insert("Compile");
 				compiled = scriptEditor.ExecuteAction(menuPath);
 
 				if (!compiled)
 				{
-					// Try "Build, Compile All"
 					menuPath.Clear();
 					menuPath.Insert("Build");
 					menuPath.Insert("Compile All");
@@ -70,7 +60,6 @@ class EMCP_WB_Reload : NetApiHandler
 
 				if (!compiled)
 				{
-					// Try "Script, Compile All"
 					menuPath.Clear();
 					menuPath.Insert("Script");
 					menuPath.Insert("Compile All");
@@ -79,7 +68,6 @@ class EMCP_WB_Reload : NetApiHandler
 
 				if (!compiled)
 				{
-					// Try via WorldEditor as fallback
 					WorldEditor worldEditor = Workbench.GetModule(WorldEditor);
 					if (worldEditor)
 					{

@@ -1,16 +1,26 @@
-/**
- * Logger that writes exclusively to stderr — safe for stdio MCP transport.
- * console.log is FORBIDDEN in stdio servers as it corrupts JSON-RPC messages.
- */
+let held: unknown[][] | undefined;
+const write = (...line: unknown[]) => {
+  if (held) held.push(line);
+  else console.error(...line);
+};
+export function holdLogs(): void {
+  held = [];
+}
+export function releaseLogs(print: boolean): void {
+  const lines = held ?? [];
+  held = undefined;
+  if (print) for (const line of lines) write(...line);
+}
+
 export const logger = {
   info: (msg: string, ...args: unknown[]) =>
-    console.error(`[enfusion-mcp] ${msg}`, ...args),
+    write(`[enfusion-mcp] ${msg}`, ...args),
   warn: (msg: string, ...args: unknown[]) =>
-    console.error(`[enfusion-mcp] WARN: ${msg}`, ...args),
+    write(`[enfusion-mcp] WARN: ${msg}`, ...args),
   error: (msg: string, ...args: unknown[]) =>
-    console.error(`[enfusion-mcp] ERROR: ${msg}`, ...args),
+    write(`[enfusion-mcp] ERROR: ${msg}`, ...args),
   debug: (msg: string, ...args: unknown[]) => {
     if (process.env.ENFUSION_MCP_DEBUG)
-      console.error(`[enfusion-mcp] DEBUG: ${msg}`, ...args);
+      write(`[enfusion-mcp] DEBUG: ${msg}`, ...args);
   },
 };

@@ -8,11 +8,8 @@ import { attributeDefaults, progress, replacements, settings, standards, worldCh
 import { loadMission, type Mission, type MissionEntity } from "../../src/coalition/mission-model.js";
 import type { Classified } from "../../src/coalition/mission-prefabs.js";
 
-// Hand-written fixtures only: CRF and the Lobby are under the Arma Public License, so nothing is copied from them.
-
 const config = { projectPath: join(tmpdir(), "emcp-no-such-dir"), gamePath: join(tmpdir(), "emcp-no-game") } as Config;
 
-/** A copy held in memory, standing in for a clone or a Workshop pak. */
 function memCopy(files: Record<string, string>): Layer {
   const keys = Object.keys(files);
   return {
@@ -32,7 +29,6 @@ const group = (callsign: string, roles: string[]) =>
 const briefing = (text: string, key: string, title = `${key} Briefing`) =>
   `  COA_MissionDescriptor "{4000000000000001}" {\n   m_sTitle "${title}"\n   m_sTextData "${text}"\n   m_aFactionKeys {\n    "${key}"\n   }\n  }\n`;
 const conf = (name: string) => [`Missions/Test/${name}.conf`, `SCR_MissionHeader {\n World "{8000000000000001}${WORLD}"\n}\n`];
-// What COA_Lobby.et would hold: default briefings, a faction manager keyed by GUID
 const PREFAB = parseAll(
   `COA_Gamemode {\n m_iTimeLimitMinutes 45\n m_aDefaultMissionDescriptors {\n${briefing("Add the briefing.", "BLUFOR")} }\n {\n  SCR_FactionManager "6A39" {\n   Factions {\n    SCR_Faction "{628B}" {\n     FactionKey "BLUFOR"\n    }\n   }\n  }\n }\n}\n`
 )[0];
@@ -43,15 +39,13 @@ function mission(files: Record<string, string>): Mission & { lobby: MissionEntit
 }
 const nodesOf = (m: Mission & { lobby: MissionEntity }) => [m.lobby.node, PREFAB];
 
-describe("progress (GI-03)", () => {
+describe("progress", () => {
   it("names the next guide step at three stages of a mission", () => {
-    // Fresh: plugin 1 ran, nothing else
     const fresh = mission({ [`${LAYERS}/_INIT.layer`]: lobbyEntity() });
     let p = progress(fresh, nodesOf(fresh));
     expect(p.steps[0]).toMatchObject({ done: true, detail: expect.stringContaining("guide layers not in the world: MARKERS, SPAWNPOINTS") });
     expect(p.next).toBe("Drag the terrain's own AI World (else SCR_AIWorld) into _INIT.");
 
-    // Settings, factions and slots done; only the default briefing text
     const ai = `SCR_AIWorld : "{1000000000000001}Prefabs/AI/SCR_AIWorld.et" {\n}\n`;
     const middle = { m_iTimeLimitMinutes: " m_iTimeLimitMinutes 60\n", tickets: " m_iBLUFORTickets 0\n", slots: ` m_BLUFORSlots {\n${group("1-1", ["SQUAD_LEAD"])} }\n` };
     const partial = mission({
@@ -62,7 +56,6 @@ describe("progress (GI-03)", () => {
     expect(p.steps[5].detail).toBe("briefing written for no side; missing for BLUFOR");
     expect(p.next).toBe("Run plugin 5 Configure Descriptions (Plugins > Coalition Lobby Mission Plugins).");
 
-    // Briefing written and one .conf: done
     const [cf, cfText] = conf("Me_1101_TVT1_Test");
     const done = mission({
       [`${LAYERS}/_INIT.layer`]: ai + lobbyEntity(Object.values(middle).join("") + ` m_aMissionDescriptors {\n${briefing("Hold the bridge.", "BLUFOR")} }\n`),
@@ -133,7 +126,7 @@ describe("progress (GI-03)", () => {
   });
 });
 
-describe("settings (GI-04)", () => {
+describe("settings", () => {
   it("reads values from the mission, then COA_Lobby.et, then the script defaults, with enum names and faction keys", () => {
     const m = mission({
       [`${LAYERS}/_INIT.layer`]: lobbyEntity(
@@ -152,7 +145,6 @@ describe("settings (GI-04)", () => {
     expect(rows["BLUFOR friendly with"]).toBe("OPFOR [mission]");
   });
 
-  // A prefab whose faction manager lists four factions, the 4th (CIV) without a FactionKey, then BLUFOR
   const faction = (id: string, key?: string) => `    SCR_Faction "{${id}}" {\n${key ? `     FactionKey "${key}"\n` : ""}    }\n`;
   const prefabWith = (factions: string) =>
     parseAll(`COA_Gamemode {\n {\n  SCR_FactionManager "6A39" {\n   Factions {\n${factions}   }\n  }\n }\n}\n`)[0];
@@ -168,7 +160,6 @@ describe("settings (GI-04)", () => {
     const rows = Object.fromEntries(settings(m, [m.lobby.node, prefab], new Map(), new Map()).map((r) => [r.name, r.value]));
     expect(rows["CIVILIAN friendly with"]).toBe("BLUFOR, OPFOR, INDFOR");
     expect(rows["BLUFOR friendly with"]).toBe("CIVILIAN");
-    // a prefab with fewer than four factions cannot name it: the GUID stays
     const short = Object.fromEntries(settings(m, [m.lobby.node, prefabWith(faction("628B", "BLUFOR"))], new Map(), new Map()).map((r) => [r.name, r.value]));
     expect(short["faction {607A} friendly with"]).toBe("BLUFOR, OPFOR, INDFOR");
   });
@@ -206,14 +197,12 @@ describe("settings (GI-04)", () => {
     expect(rows["BLUFOR Enable GI Radios"]).toBe("yes [mission]");
     expect(rows["BLUFOR Enable RTO Radios"]).toBe("no [mission]");
     expect(rows["BLUFOR Enable BFT"]).toBe("no [mission]");
-    // saved container without the flags: the script defaults (COA_GearscriptConfig.c:14-24)
     expect(rows["OPFOR Enable Leadership Radios"]).toBe("yes [script default]");
     expect(rows["OPFOR Enable GI Radios"]).toBe("no [script default]");
     expect(rows["OPFOR Enable RTO Radios"]).toBe("yes [script default]");
     expect(rows["OPFOR Enable BFT"]).toBe("yes [script default]");
     expect(rows["CIV Enable Leadership Radios"]).toBe("no [COA_Lobby.et]");
     expect(rows["CIV Enable GI Radios"]).toBe("no [script default]");
-    // without the Lobby script there is no default to show
     expect(flagRows(m, [m.lobby.node, prefab], [])["OPFOR Enable BFT"]).toBe(" [unset]");
   });
 
@@ -231,7 +220,7 @@ describe("settings (GI-04)", () => {
   });
 });
 
-describe("standards (GI-05)", () => {
+describe("standards", () => {
   it("checks callsigns, the Rule of Twos from callsigns and the 9-man squad, as warnings and info only", () => {
     const nine = ["SQUAD_LEAD", "MEDIC", "TEAM_LEAD", "AUTOMATIC_RIFLEMAN", "ASSISTANT_AUTOMATIC_RIFLEMAN", "TEAM_LEAD", "RIFLEMAN_ANTITANK", "RIFLEMAN_ANTITANK"];
     const m = mission({
@@ -248,7 +237,7 @@ describe("standards (GI-05)", () => {
   });
 });
 
-describe("safe composition replacements (GI-06)", () => {
+describe("safe composition replacements", () => {
   it("maps each avoid-list category and slot size to the guide's safe list", () => {
     expect(replacements("Prefabs/Compositions/Slotted/SlotRoadLarge/Barricade_L_US_01.et")).toEqual(["COAL_Barricade_L", "COAL_Checkpoint_L_USSR", "CheckpointUnderConstruction_L_US"]);
     expect(replacements("Prefabs/Compositions/Slotted/SlotRoadLarge/Checkpoint_L_USSR_01.et")).toEqual(["COAL_Checkpoint_L_USSR", "CheckpointUnderConstruction_L_US"]);
@@ -260,7 +249,7 @@ describe("safe composition replacements (GI-06)", () => {
   });
 });
 
-describe("world structure (GI-07)", () => {
+describe("world structure", () => {
   const init = (ai: string) => ({ [`${LAYERS}/_INIT.layer`]: `SCR_AIWorld : "{1}${ai}" {\n}\n` + lobbyEntity() });
   const run = (files: Record<string, string>, world = WORLD, copies: Layer[] = []) => {
     const copy = memCopy(files);
@@ -292,8 +281,7 @@ describe("world structure (GI-07)", () => {
   });
 });
 
-describe("zone geometry (GI-08)", () => {
-  // Squares of half-size h around (x, z), written as a zone entity: coords plus ShapePoint offsets
+describe("zone geometry", () => {
   const square = (type: string, x: number, z: number, h: number, extra = "") =>
     `${type} : "{1}P.et" {\n coords ${x} 0 ${z}\n${extra} Points {\n${[[-h, -h], [h, -h], [h, h], [-h, h]].map(([a, b]) => `  ShapePoint "{2}" {\n   Position ${a} 0 ${b}\n  }\n`).join("")} }\n}\n`;
   const point = (name: string, x: number, z: number) => `GenericEntity ${name} {\n coords ${x} 0 ${z}\n}\n`;

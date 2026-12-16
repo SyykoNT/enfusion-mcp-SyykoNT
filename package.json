@@ -1,46 +1,53 @@
 {
   "name": "enfusion-mcp-syykont",
-  "version": "0.16.0",
+  "version": "0.17.0",
+  "workbenchBuilds": [
+    "A81DD4CA52EBBCA584D56FE4968C4A12F2F80F2AC7A0C0A176B68EA23294C9B6"
+  ],
   "type": "module",
   "description": "MCP server for Arma Reforger 1.9 modding: API + game data knowledge, headless compile/pack, game & dedicated server control, economy/config overrides",
   "bin": {
     "enfusion-mcp-syykont": "./dist/index.js"
   },
   "scripts": {
-    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/build-info.mjs",
+    "clean": "node scripts/clean-dist.mjs",
+    "build": "node scripts/check-dist.mjs && node scripts/check-workbench-builds.mjs && tsc -p tsconfig.build.json --noEmitOnError && node scripts/build-info.mjs",
+    "prepack": "npm run clean",
     "dev": "tsx src/index.ts",
     "tuning-server": "tsx src/tuning-server/index.ts",
     "scrape": "tsx scripts/scrape.ts",
     "scrape:remote": "tsx scripts/scrape.ts --source remote",
     "scrape:local": "tsx scripts/scrape.ts --source local",
+    "check:comments": "node scripts/check-comments.mjs",
     "check:recipes": "tsx scripts/check-recipes.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "smoke": "npm run build && node scripts/smoke.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0",
-    "adm-zip": "^0.5.16",
-    "cheerio": "^1.0.0",
+    "@modelcontextprotocol/sdk": "1.26.0",
     "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",
     "@types/node": "^22.0.0",
+    "adm-zip": "^0.5.16",
+    "cheerio": "^1.0.0",
     "playwright": "^1.58.2",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.12.0"
   },
   "files": [
     "dist",
     "data",
     "!data/wiki/export.xml",
     "mod",
+    "scripts/new-workbench-lane.ps1",
     "README.md",
     "LICENSE"
   ],

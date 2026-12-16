@@ -122,7 +122,6 @@ describe("server.json follows the 1.8 schema", () => {
   });
 });
 
-// Output of the 4676c38 template for { name: "T", rconPassword: "x" }, before bindAddress existed.
 const BASE_JSON = `{
   "bindAddress": "0.0.0.0",
   "bindPort": 2001,
@@ -177,7 +176,6 @@ describe("bindAddress", () => {
   });
 
   it("passes the game's schema rules for the three address fields", () => {
-    // The three address definitions copied from backend/DSConfigSchema.json (1.9.0.37).
     const ipv4 = "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$";
     const schema = { type: "object", additionalProperties: false, properties: {
       bindAddress: { type: "string", pattern: "^([0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3})?$", patternDesc: "Param should contain IPv4 address or be removed for default value" },

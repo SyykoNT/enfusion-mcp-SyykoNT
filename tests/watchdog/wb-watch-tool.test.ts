@@ -5,11 +5,10 @@ import { dirname, join } from "node:path";
 import type { Config } from "../../src/config.js";
 import { answerAction, registerWbWatch, watchAction, type WatchArgs, type WatchToolDeps } from "../../src/tools/wb-watch-tool.js";
 import { formatConnectionStatus, watchAlerts } from "../../src/workbench/status.js";
-import { alertLine, autoBlocked, createWatcher, formatReport, type WatchState } from "../../src/watchdog/wb-watch.js";
+import { alertLine, alerts, autoBlocked, formatReport, type WatchState } from "../../src/watchdog/wb-watch.js";
 import { profileRoots } from "../../src/watchdog/settings-drift.js";
 import type { WorkbenchClient } from "../../src/workbench/client.js";
 
-// A fake home before any module loads, so the watch dir and the instance registry are temp folders; the watcher spawn is a stub.
 const home = await vi.hoisted(async () => {
   const fs = await import("node:fs");
   const os = await import("node:os");
@@ -23,23 +22,27 @@ vi.mock("../../src/utils/process.js", async (orig) => ({
   ...(await orig<typeof import("../../src/utils/process.js")>()),
   spawnDetached,
   processInfo: (pid: number) => ({ pid, ppid: 1, cmd: "\"C:\\Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe\" -gproj x", created: 1 }),
+  readProcessIdentity: async (pid: number) => ({ state: "present", identity: { pid, created: 2, exe: "C:\\Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe" } }),
 }));
 
-// Temp state dir and lock file; processes, ownership and the watcher spawn are stubs.
-const lockPath = join(mkdtempSync(join(tmpdir(), "emcp-wt-lock-")), "WORKBENCH_LOCK.txt");
 const at = (hms: string) => new Date(`2026-10-31T${hms}`).getTime();
 const WB = "\"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Arma Reforger Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe\" -gproj x";
+const stateText = (over: Partial<WatchState> = {}) => JSON.stringify({
+  pid: 19524, watcherPid: 600, owned: false, state: "ok", since: 1, updated: 1,
+  dismiss: "watched", autoRecover: false, lastLines: [], actions: [], ...over,
+});
 
 function deps(over: Partial<WatchToolDeps> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "emcp-wt-"));
   const procs: Record<number, string> = { 19524: WB, 600: "node.exe C:\\x\\dist\\watchdog\\wb-watch.js --pid 19524", 4242: "notepad.exe" };
   const d: WatchToolDeps = {
     stateDir: dir,
-    proc: (pid) => (procs[pid] ? { pid, ppid: 1, cmd: procs[pid], created: at("06:12:43.000") } : undefined),
+    proc: (pid) => (procs[pid] ? { pid, ppid: 1, cmd: procs[pid], created: at("06:12:43.000"), exe: process.execPath } : undefined),
     owned: () => false,
     alive: (pid) => pid === 600 || pid === 19524,
     start: vi.fn(() => 700),
     kill: vi.fn(),
+    identity: async () => ({ state: "absent" }),
     base: { host: "127.0.0.1", port: 5775 },
     ...over,
   };
@@ -51,8 +54,14 @@ describe("wb_watch start", () => {
     const d = deps();
     const r = await watchAction({ action: "start", pid: 19524, autoRecover: true }, d);
     expect(r.isError).toBeUndefined();
-    expect(r.text).toContain("not owned: never closed or killed");
-    expect(d.start).toHaveBeenCalledWith(expect.objectContaining({ pid: 19524, owned: false, autoRecover: false, dismiss: "watched", startTime: at("06:12:43.000") }));
+    expect(r.text).toBe("Watching Workbench PID 19524 (not owned: never closed or killed) with watcher PID 700. dismissLeakAssert = watched, authorizeScripts = watched. autoRecover only observes and reports when manual action is needed. Check it with wb_watch status.");
+    expect(d.start).toHaveBeenCalledWith(expect.objectContaining({ pid: 19524, owned: false, autoRecover: false, dismiss: "watched", startTime: at("06:12:43.000"), exe: process.execPath }));
+  });
+
+  it.each(["ArmaReforgerSteam.exe", "ArmaReforgerServerDiag.exe", undefined])("refuses %s without a lane hint", async (cmd) => {
+    const d = deps({ proc: (pid) => cmd ? { pid, cmd, created: 1, ppid: 1 } : undefined });
+    expect(await watchAction({ action: "start", pid: 4242 }, d)).toEqual({ text: "PID 4242 is not a Workbench process.", isError: true });
+    expect(d.start).not.toHaveBeenCalled();
   });
 
   it("refuses a PID that is not Workbench, and a second watcher", async () => {
@@ -63,35 +72,13 @@ describe("wb_watch start", () => {
     expect(d.start).not.toHaveBeenCalled();
   });
 
-  it("review B1: a person's lock text never makes a Workbench owned; hung for 5 min with autoRecover, no Exit and no kill", async () => {
+  it("caller arguments cannot make a Workbench owned", async () => {
     const d = deps();
-    writeFileSync(lockPath, "owner: Alex (AM test)\r\npid: 19524\r\nsince: 2026-10-31 06:12\r\n");
-    // The old adopt arguments are ignored: ownership comes only from isOwned (stubbed false here).
-    await watchAction({ action: "start", pid: 19524, adopt: true, owner: "Alex (AM test)", autoRecover: true } as WatchArgs, d);
+    await watchAction({ action: "start", pid: 19524, adopt: true, owner: "Example Tester", autoRecover: true } as WatchArgs, d);
     const started = vi.mocked(d.start).mock.calls[0][0];
     expect(started).toMatchObject({ owned: false, autoRecover: false });
     expect(started).not.toHaveProperty("owner");
 
-    // Run those options, and also an owned watcher (as if started with --owned), against a person's lock and a window hung for 6 min.
-    const run = async (opts: { owned: boolean; autoRecover: boolean; session?: string }) => {
-      let now = at("10:00:00.000");
-      const recover = vi.fn(async () => "");
-      const hung = { hwnd: 1, cls: "Qt5QWindowIcon", text: "Workbench", visible: true, hung: true, children: [] };
-      const w = createWatcher(
-        { pid: 19524, stateDir: d.stateDir, lock: lockPath, dismiss: "watched", recoverAfterMin: 5, host: "127.0.0.1", port: 5775, ...opts },
-        { sample: () => ({ t: 0, alive: true, start: at("06:12:43.000"), ws: 4e9, cpu: 1, wins: [hung], crs: [], port: 19524 }),
-          alive: () => true, now: () => now, dismiss: vi.fn(async () => ""), recover }
-      );
-      let s;
-      for (let i = 0; i <= 72; i++, now += 5000) s = await w.tick();
-      expect(s!.state).toBe("not_responding");
-      return recover.mock.calls.length;
-    };
-    expect(await run({ owned: started.owned, autoRecover: !!started.autoRecover })).toBe(0);
-    expect(await run({ owned: true, autoRecover: true })).toBe(0);
-    // Control: an owned Workbench whose lock names this session is recovered once.
-    writeFileSync(lockPath, "owner: overnight-boats\r\nsession: s1\r\npid: 19524\r\n");
-    expect(await run({ owned: true, autoRecover: true, session: "s1" })).toBe(1);
   });
 
   it("passes dismissLeakAssert never through", async () => {
@@ -105,11 +92,10 @@ describe("wb_watch stop", () => {
   it("ends only a real watcher and clears its files", async () => {
     const d = deps();
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 600 }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText());
     expect((await watchAction({ action: "stop", pid: 19524 }, d)).text).toBe("Stopped watcher PID 600 for Workbench PID 19524.");
-    expect(d.kill).toHaveBeenCalledWith(600);
+    expect(d.kill).toHaveBeenCalledWith({ pid: 600, created: at("06:12:43.000"), exe: process.execPath });
     expect(existsSync(join(d.stateDir, "19524.json"))).toBe(false);
-    // The lock names a live process that is not a watcher (the Workbench itself): never killed.
     writeFileSync(join(d.stateDir, "19524.lock"), "19524");
     expect((await watchAction({ action: "stop", pid: 19524 }, d)).isError).toBe(true);
     expect(d.kill).toHaveBeenCalledTimes(1);
@@ -120,14 +106,12 @@ describe("wb_watch stop", () => {
       19524: WB, 600: "node.exe C:\\x\\dist\\watchdog\\wb-watch.js --pid 19524", 601: "node.exe C:\\x\\dist\\watchdog\\wb-watch.js --pid 195240",
     };
     const d = deps({ alive: (pid) => pid in procs, proc: (pid) => (procs[pid] ? { pid, ppid: 1, cmd: procs[pid], created: 1 } : undefined) });
-    // Holder 600 runs wb-watch for this PID, but the state names watcher 650 (600 is a reused PID).
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 650, auto: true }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText({ watcherPid: 650, auto: true }));
     expect(await watchAction({ action: "stop", pid: 19524 }, d)).toEqual({ text: "PID 600 holds the watch lock for 19524 but is not its watcher. Not stopped; check wb_watch status.", isError: true });
     expect(await watchAction({ action: "start", pid: 19524 }, d)).toEqual({ text: "already watched by watcher PID 600", isError: true });
-    // Holder 601 is named by the state, but watches Workbench 195240: --pid must match as a whole argument.
     writeFileSync(join(d.stateDir, "19524.lock"), "601");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 601, auto: true }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText({ watcherPid: 601, auto: true }));
     expect((await watchAction({ action: "stop", pid: 19524 }, d)).isError).toBe(true);
     expect((await watchAction({ action: "start", pid: 19524 }, d)).text).toBe("already watched by watcher PID 601");
     expect(d.kill).not.toHaveBeenCalled();
@@ -153,25 +137,26 @@ describe("status line and reports", () => {
 
   it("the footer adds one line only while a watcher reports trouble", () => {
     const d = deps();
-    const client = { state: { connected: true, mode: "edit" } } as unknown as WorkbenchClient;
+    const id = { host: "127.0.0.1", port: 5775, started: 1 };
+    const here = { host: "127.0.0.1", port: 5775 };
+    const client = { state: { connected: true, mode: "edit" }, watchScope: here } as unknown as WorkbenchClient;
     expect(formatConnectionStatus(client, d.stateDir)).toBe("\n\n---\n`Workbench: edit mode`");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("ok")));
-    expect(watchAlerts(d.stateDir, now)).toBe("");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("blocked_dialog", { kind: "leak_assert" })));
-    expect(watchAlerts(d.stateDir, now)).toBe("\n`Watchdog: Workbench PID 19524 blocked by leak_assert since 09:32:58 (2 h 28 min). Run wb_watch status.`");
-    // A watcher that died says nothing in the footer (wb_watch status still shows its last report).
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("blocked_dialog", { watcherPid: 999999 })));
-    expect(watchAlerts(d.stateDir, now)).toBe("");
+    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("ok", id)));
+    expect(watchAlerts(here, d.stateDir, now)).toBe("");
+    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("blocked_dialog", { kind: "leak_assert", ...id })));
+    expect(watchAlerts(here, d.stateDir, now)).toBe("\n`Watchdog: Workbench PID 19524 blocked by leak_assert since 09:32:58 (2 h 28 min). Run wb_watch status.`");
+    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("blocked_dialog", { watcherPid: 999999, ...id })));
+    expect(watchAlerts(here, d.stateDir, now)).toBe("");
   });
 
   it("the report names the dialog, the open reload, the trigger and what was done", () => {
     const r = formatReport(st("blocked_dialog", {
       kind: "leak_assert", dialog: { title: "Assertion Failed", text: "Reason: Resources are leaking! Check log! | &Ignore" },
-      reloadOpenSince: at("09:32:52.901"), trigger: ["C:\\p\\SYK_VDD_BoatRouteData.c"],
+      reloadOpenSince: at("09:32:52.901"), trigger: ["C:\\p\\Example_BoatRouteData.c"],
     }), now);
     expect(r).toContain("Workbench PID 19524 (not owned): BLOCKED by dialog (leak_assert) since 09:32:58 (2 h 28 min)");
     expect(r).toContain("open operation: script reload started 09:32:52, not finished");
-    expect(r).toContain("likely trigger: C:\\p\\SYK_VDD_BoatRouteData.c");
+    expect(r).toContain("likely trigger: C:\\p\\Example_BoatRouteData.c");
     expect(r).toContain("actions: none (dismissLeakAssert = owned; this PID is not owned)");
     expect(r).toContain("never Abort or Retry");
   });
@@ -188,13 +173,50 @@ describe("status line and reports", () => {
     writeFileSync(join(d.stateDir, "1.json"), "{broken");
     const text = (await watchAction({ action: "status" }, d)).text;
     expect(text).toContain("WATCHER DEAD (last state BUSY at 09:32:58)");
-    expect(text).toMatch(/watch state unreadable: .*1\.json/);
+    expect(text).toMatch(/watch state malformed: .*1\.json/);
+  });
+
+  it.each([
+    ["actions", undefined], ["lastLines", undefined], ["lastLines", ["valid line", 1]], ["trigger", 1],
+    ["crashReporters", [1]], ["dialog", "x"], ["crash", 1],
+  ])("Z2: status skips a watch state with invalid %s (%j)", async (field, value) => {
+    const d = deps();
+    const path = join(d.stateDir, "19524.json");
+    writeFileSync(path, JSON.stringify({ ...st("blocked_dialog"), [field]: value }));
+    const text = (await watchAction({ action: "status" }, d)).text;
+    expect(text).toBe(["actions", "lastLines"].includes(field) ? `watch state malformed: ${path}` : "");
+  });
+
+  it("machine-wide status names the actual malformed file, not its payload PID", async () => {
+    const d = deps();
+    const path = join(d.stateDir, "4040.json");
+    writeFileSync(path, JSON.stringify({ ...st("blocked_dialog", { pid: 303 }), actions: 1 }));
+    expect((await watchAction({ action: "status" }, d)).text).toBe(`watch state malformed: ${path}`);
+  });
+
+  it("Z2: status prints a long well-typed log tail", async () => {
+    const d = deps();
+    const lastLines = Array<string>(200_000).fill("log line");
+    lastLines[lastLines.length - 1] = "final log line";
+    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("exited", { lastLines })));
+    const { text } = await watchAction({ action: "status" }, d);
+    expect(text).toContain("last log lines:\n    log line");
+    expect(text).toContain("\n    final log line\n  actions:");
+  });
+
+  it("Z2: the alerts hook skips malformed states without dropping valid alerts", () => {
+    const d = deps();
+    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify(st("blocked_dialog", { kind: "valid dialog" })));
+    writeFileSync(join(d.stateDir, "19525.json"), JSON.stringify({ ...st("blocked_dialog", { pid: 19525 }), actions: 1 }));
+    const text = alerts(d.stateDir, "test", "PostToolUse", now, () => true);
+    expect(text).toContain("PID 19524 blocked by valid dialog");
+    expect(text).not.toContain("19525");
   });
 
   it("status lists live watchers and the newest finished ones, then counts the older finished ones", async () => {
     const d = deps({ alive: (pid) => pid === process.pid });
     const put = (pid: number, state: WatchState["state"], updated: number) => writeFileSync(join(d.stateDir, pid + ".json"), JSON.stringify(st(state, { pid, updated })));
-    put(100, "ok", at("01:00:00.000")); // the oldest file, but still running
+    put(100, "ok", at("01:00:00.000"));
     for (let i = 0; i < 5; i++) put(200 + i, "exited", at("0" + (2 + i) + ":00:00.000"));
     put(300, "crashed", at("08:00:00.000"));
     const text = (await watchAction({ action: "status" }, d)).text;
@@ -208,7 +230,7 @@ describe("status line and reports", () => {
 describe("automatic watchers: replace, refuse, stop and noauto", () => {
   const autoState = (d: WatchToolDeps, auto: boolean) => {
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 600, owned: false, state: "ok", ...(auto ? { auto: true } : {}) }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText({ auto }));
   };
   const alive = (pid: number) => [600, 700, 800, 19524].includes(pid);
 
@@ -222,7 +244,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
     const r = await watchAction({ action: "start", pid: 19524 }, d);
     expect(r.isError).toBeUndefined();
     expect(r.text).toContain("Replaced the automatic watcher PID 600 with watcher PID 700.");
-    expect(d.kill).toHaveBeenCalledExactlyOnceWith(600);
+    expect(d.kill).toHaveBeenCalledExactlyOnceWith({ pid: 600, created: at("06:12:43.000"), exe: process.execPath });
     expect(d.start).toHaveBeenCalledOnce();
     expect(vi.mocked(d.start).mock.calls[0][0]).not.toHaveProperty("auto");
     expect(existsSync(join(d.stateDir, "19524.json"))).toBe(false);
@@ -240,7 +262,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
   it("another watcher took the PID first: the reply names it neutrally (T1 finding 2)", async () => {
     const d = deps({ alive, settleMs: 50 });
     d.start = vi.fn(() => {
-      writeFileSync(join(d.stateDir, "19524.lock"), "800"); // the other MCP's watcher won the claim; ours would exit with code 3
+      writeFileSync(join(d.stateDir, "19524.lock"), "800");
       return 700;
     });
     autoState(d, true);
@@ -256,11 +278,9 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
     const o = deps({ owned: () => true });
     await watchAction({ action: "start", pid: 19524 }, o, { auto: true });
     expect(vi.mocked(o.start).mock.calls[0][0]).not.toHaveProperty("auto");
-    // A prefetched ProcInfo replaces the lookup
     const p = deps({ proc: () => undefined });
     const proc = { pid: 19524, ppid: 1, cmd: WB, created: at("06:12:43.000") };
     expect((await watchAction({ action: "start", pid: 19524 }, p, { auto: true, proc })).isError).toBeUndefined();
-    // An automatic attach finds a live automatic watcher: refused, not replaced
     const r = deps({ alive });
     autoState(r, true);
     expect((await watchAction({ action: "start", pid: 19524 }, r, { auto: true })).isError).toBe(true);
@@ -275,7 +295,7 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
       seen.push(existsSync(file) ? readFileSync(file, "utf-8") : "no file at kill time");
     });
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 600 }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText());
     await watchAction({ action: "stop", pid: 19524 }, d);
     expect(seen).toEqual([String(at("06:12:43.000"))]);
     expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000") + 9_000)).toBe(true);
@@ -285,31 +305,30 @@ describe("automatic watchers: replace, refuse, stop and noauto", () => {
 
   it("autoBlocked is true only for the same Workbench run", () => {
     const d = deps();
-    expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000"))).toBe(false); // no file
+    expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000"))).toBe(false);
     writeFileSync(join(d.stateDir, "19524.noauto"), String(at("06:12:43.000")));
     expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000"))).toBe(true);
     expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000") - 10_000)).toBe(true);
-    expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000") + 10_001)).toBe(false); // a reused PID
-    expect(autoBlocked(d.stateDir, 4242, at("06:12:43.000"))).toBe(false); // another PID
+    expect(autoBlocked(d.stateDir, 19524, at("06:12:43.000") + 10_001)).toBe(false);
+    expect(autoBlocked(d.stateDir, 4242, at("06:12:43.000"))).toBe(false);
   });
 
   it("a stop does not write noauto when the Workbench process is already gone", async () => {
-    const d = deps({ proc: (pid) => (pid === 600 ? { pid, ppid: 1, cmd: "node wb-watch.js --pid 19524", created: 1 } : undefined) });
+    const d = deps({ proc: (pid) => (pid === 600 ? { pid, ppid: 1, cmd: "node wb-watch.js --pid 19524", created: 1, exe: process.execPath } : undefined) });
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 600 }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText());
     await watchAction({ action: "stop", pid: 19524 }, d);
-    expect(d.kill).toHaveBeenCalledExactlyOnceWith(600);
+    expect(d.kill).toHaveBeenCalledExactlyOnceWith({ pid: 600, created: 1, exe: process.execPath });
     expect(existsSync(join(d.stateDir, "19524.noauto"))).toBe(false);
   });
 });
 
-describe("an unreadable watch lock (B-099 items 1 and 4)", () => {
-  // A directory in place of the lock makes the read fail with EISDIR, standing in for EBUSY/EPERM from a scanner.
+describe("an unreadable watch lock", () => {
   const unreadable = (d: WatchToolDeps) => mkdirSync(join(d.stateDir, "19524.lock"));
   const alive = (pid: number) => [600, 700, 800, 19524].includes(pid);
   const watched = (d: WatchToolDeps) => {
     writeFileSync(join(d.stateDir, "19524.lock"), "600");
-    writeFileSync(join(d.stateDir, "19524.json"), JSON.stringify({ pid: 19524, watcherPid: 600, owned: false, state: "ok", auto: true }));
+    writeFileSync(join(d.stateDir, "19524.json"), stateText({ auto: true }));
   };
 
   it("start refuses with that text and starts nothing", async () => {
@@ -335,7 +354,7 @@ describe("an unreadable watch lock (B-099 items 1 and 4)", () => {
     const press = vi.fn(async () => "answered Yes");
     const d = deps();
     unreadable(d);
-    const ad = { stateDir: d.stateDir, alive: () => true, dialogs: async () => [], press, loadSet: () => undefined, mode: "rules" as const, now: Date.now };
+    const ad = { stateDir: d.stateDir, alive: () => true, dialogs: async () => [], press, created: () => 1000, refusal: () => undefined, loadSet: () => undefined, mode: "rules" as const, now: Date.now };
     const r = await answerAction({ action: "answer", pid: 19524, choice: "no", reason: "x" }, ad);
     expect(r.isError).toBe(true);
     expect(r.text).toContain("the watch lock for PID 19524 cannot be read right now");
@@ -358,7 +377,6 @@ describe("an unreadable watch lock (B-099 items 1 and 4)", () => {
     watched(same);
     await watchAction({ action: "stop", pid: 19524 }, same);
     expect(existsSync(lock(same))).toBe(false);
-    // Another MCP's watcher took the lock while this one was killed.
     const other = deps({ alive });
     watched(other);
     other.kill = vi.fn(() => writeFileSync(lock(other), "800"));
@@ -373,10 +391,9 @@ describe("an unreadable watch lock (B-099 items 1 and 4)", () => {
     watched(same);
     await watchAction({ action: "stop", pid: 19524 }, same);
     expect(existsSync(json(same))).toBe(false);
-    // Another MCP's watcher rewrote the state file while this one was killed.
     const other = deps({ alive });
     watched(other);
-    const rival = JSON.stringify({ pid: 19524, watcherPid: 800, owned: false, state: "ok", auto: true });
+    const rival = stateText({ watcherPid: 800, auto: true });
     other.kill = vi.fn(() => writeFileSync(json(other), rival));
     await watchAction({ action: "stop", pid: 19524 }, other);
     expect(readFileSync(json(other), "utf-8")).toBe(rival);
@@ -391,13 +408,16 @@ describe("wb_watch start as registered: the profile roots reach the watcher", ()
     const r = await handler({ action: "start", pid: 4321 });
     expect(r.content[0].text).toContain("Watching Workbench PID 4321");
     const args = spawnDetached.mock.calls.at(-1)![1];
+    expect(args[args.indexOf("--start-time") + 1]).toBe("2");
+    expect(args[args.indexOf("--exe") + 1]).toBe("C:\\Tools\\Workbench\\ArmaReforgerWorkbenchSteamDiag.exe");
+    expect(args).toContain("--no-dialog-controls");
     const roots = args.flatMap((a, i) => (a === "--settings-root" ? [args[i + 1]] : []));
     expect(roots).toEqual(profileRoots(config));
     expect(roots[0]).toBe(dirname(config.workshopPath!));
   });
 });
 
-describe("the watcher listing (B-190)", () => {
+describe("the watcher listing", () => {
   const now = at("12:01:00.000");
   const st = (state: WatchState["state"]): WatchState => ({
     pid: 19524, watcherPid: 600, owned: false, state, since: at("09:00:00.000"), lastLines: [], actions: [],

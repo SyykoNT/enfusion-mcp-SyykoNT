@@ -4,8 +4,10 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkbenchClient } from "../../src/workbench/client.js";
+import { pidInstanceFile } from "../../src/utils/instances.js";
 import { eventLines, formatConnectionStatus, ensureMode, portOwnerLines } from "../../src/workbench/status.js";
 import type { Config } from "../../src/config.js";
+import { ownWorkbench } from "../helpers/own-workbench.js";
 import { encodePascalString, decodePascalString, decodeInt32LE } from "../../src/workbench/protocol.js";
 
 function createMockWorkbench(
@@ -53,7 +55,6 @@ function createMockWorkbench(
 }
 
 describe("formatConnectionStatus", () => {
-  // An empty temp watch dir: a real watcher reporting trouble on this PC must not change the footer text.
   const noWatch = mkdtempSync(join(tmpdir(), "emcp-status-watch-"));
 
   it("shows disconnected for fresh client", () => {
@@ -106,7 +107,6 @@ describe("ensureMode", () => {
     expect(await ensureMode(clientInMode("edit"), "edit", "create entity")).toBeNull();
   });
 
-  // B-013: the gate reads the state itself (22e2bee, 489ed99); a refusal never says "mode unknown, run wb_state".
   it("reads the state itself: a fresh client knows no mode until the gate's own query, which records it", async () => {
     const client = clientInMode("edit");
     expect(client.state.mode).toBe("unknown");
@@ -117,7 +117,7 @@ describe("ensureMode", () => {
   it("when the state query fails, the refusal says why", async () => {
     mock = createMockWorkbench(() => { throw new Error("Undefined API func"); });
     const noHandlers = await ensureMode(new WorkbenchClient("127.0.0.1", mock.port), "edit", "save");
-    expect(noHandlers).toBe("Cannot save: the MCP handlers are not loaded in this Workbench; run wb_diagnose.");
+    expect(noHandlers).toMatch(/^Cannot save: handlers not loaded in the Workbench on port \d+: it answered "Undefined API func" for EMCP_WB_GetState\./);
     await mock.close();
     mock = createMockWorkbench((apiFunc) => (apiFunc === "EMCP_WB_GetState" ? { status: "error", message: "boom" } : {}));
     const failed = await ensureMode(new WorkbenchClient("127.0.0.1", mock.port), "edit", "save");
@@ -141,7 +141,7 @@ describe("ensureMode", () => {
 
   it("refuses when Workbench is not running and never launches it", async () => {
     const client = new WorkbenchClient("127.0.0.1", 1, {} as Config);
-    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue(undefined);
+    const launch = vi.spyOn(client, "ensureRunning").mockResolvedValue({ outcome: "launched" });
     const result = await ensureMode(client, "edit", "save");
     expect(result).toContain("not running on 127.0.0.1:1");
     expect(launch).not.toHaveBeenCalled();
@@ -150,7 +150,8 @@ describe("ensureMode", () => {
   it("on a timeout, adds the automatic watch check's line", async () => {
     const client = new WorkbenchClient("127.0.0.1", 1, { autoWatch: true } as Config);
     vi.spyOn(client, "probeMode").mockResolvedValue("timeout");
-    client.watchCheck = async () => ({ ok: true, text: "Workbench PID 19524 is watched by watcher PID 600." });
+    client.watchCheck = async () => ({ ok: true, text: "Workbench PID 19524 is watched by watcher PID 600.", run: { pid: 19524, created: 1_000 } });
+    ownWorkbench(client, 19524);
     const result = await ensureMode(client, "edit", "save");
     expect(result).toContain("Cannot save: Workbench did not answer within 3 s");
     expect(result).toContain("\nWatchdog: Workbench PID 19524 is watched by watcher PID 600.\n");
@@ -172,12 +173,17 @@ describe("ensureMode", () => {
 describe("formatConnectionStatus: a Workbench that does not hold the NET API port", () => {
   const dir = mkdtempSync(join(tmpdir(), "emcp-status-owner-"));
   const state = (pid: number, extra: Record<string, unknown>) =>
-    writeFileSync(join(dir, `${pid}.json`), JSON.stringify({ pid, watcherPid: process.pid, owned: false, state: "ok", since: 0, lastLines: [], actions: [], dismiss: "watched", autoRecover: false, updated: 0, ...extra }));
-  const footer = () => formatConnectionStatus(new WorkbenchClient("127.0.0.1", 5775), dir);
+    writeFileSync(join(dir, `${pid}.json`), JSON.stringify({ pid, watcherPid: process.pid, owned: false, state: "ok", since: 0, lastLines: [], actions: [], dismiss: "watched", autoRecover: false, updated: 0, host: "127.0.0.1", port: 5775, started: 1, stockImage: true, ...extra }));
+  const footer = () => {
+    const client = new WorkbenchClient("127.0.0.1", 5775);
+    client.ownerProbe.root = dir;
+    return formatConnectionStatus(client, dir);
+  };
 
-  it("names the PID that answers, only for a live state whose owner differs", () => {
+  it("says its own Workbench does not hold the port, naming no other process, only for a live state whose owner differs", () => {
     state(100, { portOwner: 200 });
-    expect(footer()).toContain("Workbench PID 100 does not hold NET API port 5775; PID 200 answers it.");
+    expect(footer()).toContain("Workbench PID 100 does not hold NET API port 5775.");
+    expect(footer()).not.toContain("200");
     for (const extra of [{ portOwner: 100 }, { portOwner: null }, {}, { state: "exited", portOwner: 200 }]) {
       state(100, extra);
       expect(footer()).not.toContain("does not hold");
@@ -186,8 +192,18 @@ describe("formatConnectionStatus: a Workbench that does not hold the NET API por
 
   it("gives no line when the watcher of the state is dead", () => {
     state(100, { portOwner: 200 });
-    expect(portOwnerLines(dir, 5775, () => true)).toContain("does not hold");
-    expect(portOwnerLines(dir, 5775, () => false)).toBe("");
+    const here = { host: "127.0.0.1", port: 5775 };
+    expect(portOwnerLines(here, dir, () => true)).toContain("does not hold");
+    expect(portOwnerLines(here, dir, () => false)).toBe("");
+  });
+
+  it("F11: the W1 port-owner line requires a stock run with no conflicting launch record", () => {
+    state(101, { portOwner: 200, stockImage: undefined, stock: true, started: 2 });
+    expect(footer()).not.toContain("does not hold");
+    state(101, { portOwner: 200, started: 2 });
+    expect(footer()).toContain("Workbench PID 101 does not hold");
+    writeFileSync(pidInstanceFile(dir, 101), JSON.stringify({ kind: "workbench", pid: 101, created: 2, port: 5775, ownerPid: 123 }));
+    expect(footer()).not.toContain("does not hold");
   });
 });
 
@@ -196,7 +212,7 @@ describe("eventLines: the settings kind", () => {
     const dir = mkdtempSync(join(tmpdir(), "emcp-status-settings-"));
     const line = (kind: string, action: string, t: number) => JSON.stringify({ t, pid: 1, action, kind });
     writeFileSync(join(dir, "events.jsonl"), [line("settings", "SETTINGS 10:00:00 f.conf: blocks gone: CSI_X (restore from your own backup)", 5), line("other", "not shown", 6), ""].join("\n"));
-    expect(eventLines(dir, 0)).toEqual({ lines: ["SETTINGS 10:00:00 f.conf: blocks gone: CSI_X (restore from your own backup)"], last: 5 });
-    expect(eventLines(dir, 5).lines).toEqual([]);
+    expect(eventLines(dir, { since: 0, offset: 0 })).toEqual(["SETTINGS 10:00:00 f.conf: blocks gone: CSI_X (restore from your own backup)"]);
+    expect(eventLines(dir, { since: 5, offset: 0 })).toEqual([]);
   });
 });

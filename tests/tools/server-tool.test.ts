@@ -1,20 +1,20 @@
-import { afterAll, afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, it, expect, onTestFinished, vi } from "vitest";
+import { appendFileSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync, truncateSync, utimesSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
+import { sparseFile } from "../helpers/sparse-file.js";
+import { openSync, writeSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { crashLogsDir } from "../../src/workbench/cli.js";
 import { MCP_HOME, SERVER_DOWNLOAD_DIR, type Config } from "../../src/config.js";
 import { registerServer, unpack } from "../../src/tools/server.js";
-import { isAlive, killPids, limitProcess, serverProcesses, sleep, spawnDetached } from "../../src/utils/process.js";
+import { isAlive, killPids, limitProcess, processInfo, serverProcesses, sleep, spawnDetached } from "../../src/utils/process.js";
 import { INSTANCE_FILE, OWNER } from "../../src/utils/instances.js";
-import { PROC_WATCH_DIR } from "../../src/watchdog/proc-watch.js";
 import { MISSION_ROOT, SETTLE_MS } from "../../src/tools/mission-server.js";
 
-// A fake home before any module loads: the watcher state folder, the downloads and the instance registry are temp folders.
 const home = await vi.hoisted(async () => {
-  const fs = await import("node:fs");
+  const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
   const os = await import("node:os");
   const path = await import("node:path");
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "emcp-srv-home-"));
@@ -23,44 +23,54 @@ const home = await vi.hoisted(async () => {
 });
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-// The real startProcWatcher runs, but its spawn is recorded here and the platform is set per test: no watcher process starts.
-const watch = vi.hoisted(() => ({ spawns: [] as { args: string[]; instanceThere: boolean }[], platform: "win32" }));
-vi.mock("../../src/watchdog/proc-watch.js", async (importActual) => {
-  const actual = await importActual<typeof import("../../src/watchdog/proc-watch.js")>();
-  const fs = await import("node:fs");
-  return {
-    ...actual,
-    startProcWatcher: (w: Parameters<typeof actual.startProcWatcher>[0], spawn?: Parameters<typeof actual.startProcWatcher>[1], platform?: string) =>
-      actual.startProcWatcher(w, spawn ?? ((_exe, args) => (watch.spawns.push({ args, instanceThere: fs.existsSync(w.instance) }), 7777)), platform ?? watch.platform),
-  };
-});
-const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
-
-// The downloads folder moves to a temp path that does not exist yet, so start creating it is visible and the real home stays untouched.
-vi.mock("../../src/config.js", async (importActual) => {
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  return { ...(await importActual<typeof import("../../src/config.js")>()), SERVER_DOWNLOAD_DIR: join(tmpdir(), `emcp-srv-dl-${process.pid}-${Date.now()}`) };
+const fsReads = vi.hoisted(() => ({ paths: undefined as string[] | undefined }));
+vi.mock("node:fs", async (importActual) => {
+  const actual = await importActual<typeof import("node:fs")>();
+  const track = <T extends (...args: never[]) => unknown>(fn: T): T => new Proxy(fn, {
+    apply(target, self, args) {
+      fsReads.paths?.push(String(args[0]));
+      return Reflect.apply(target, self, args);
+    },
+  });
+  return { ...actual, existsSync: track(actual.existsSync),
+    readdirSync: track(actual.readdirSync), readFileSync: track(actual.readFileSync) };
 });
 
-// A 16-core Windows PC (watch.platform, per test), so the cpuMask checks do not depend on the machine running the suite.
+vi.mock("../../src/utils/generic-proc.js", async (orig) => ({
+  ...(await orig<typeof import("../../src/utils/generic-proc.js")>()),
+  takeGameStart: (await import("../helpers/game-start.js")).fakeStart,
+  gameCollision: async () => undefined,
+}));
+
+
+const PROC_WATCH_DIR = join(home, ".enfusion-mcp", "watch", "proc");
+const osState = vi.hoisted(() => ({ platform: "win32" }));
 vi.mock("node:os", async (orig) => {
   const actual = await orig<typeof import("node:os")>();
-  const stubs = { availableParallelism: () => 16, platform: () => watch.platform };
+  const stubs = { availableParallelism: () => 16, platform: () => osState.platform };
   return { ...actual, ...stubs, default: { ...actual, ...stubs } };
 });
 
-// No real process is started or queried: start "spawns" a fake PID that is already gone.
-vi.mock("../../src/utils/process.js", async (importActual) => ({
+const spawned = vi.hoisted(() => ({ exe: "ArmaReforgerServer.exe", created: 1_761_890_000_000 as number | undefined }));
+vi.mock("../../src/utils/process.js", async (importActual) => {
+  const mocks = {
   ...(await importActual<typeof import("../../src/utils/process.js")>()),
-  spawnDetached: vi.fn(() => 424242),
+  spawnDetached: vi.fn((exe: string, _a?: string[], _c?: string, _l?: string, id?: { created?: number }) => {
+    spawned.exe = exe;
+    if (id && spawned.created !== undefined) id.created = spawned.created;
+    return 424242;
+  }),
   serverProcesses: vi.fn(() => []),
+  launchProcessSnapshot: async () => [],
   findPids: vi.fn(() => []),
   isAlive: vi.fn(() => false),
+  processInfo: vi.fn((pid: number) => ({ pid, ppid: 1, cmd: `"${spawned.exe}" -x`, created: spawned.created ?? 1_761_890_000_000 })),
   sleep: vi.fn(async () => {}),
   limitProcess: vi.fn(() => true),
   killPids: vi.fn(),
-}));
+  };
+  return mocks;
+});
 
 const root = mkdtempSync(join(tmpdir(), "emcp-srv-"));
 const config = {
@@ -74,7 +84,27 @@ const config = {
 } as Config;
 mkdirSync(config.gamePath, { recursive: true });
 
-// Lines 337-347 of a real ConflictGen19 server console.log, then a second block in the server form (no blank lines, the stack ends at the next timestamped line).
+function serverInstall(dir: string, baseGame = true) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+  if (baseGame) {
+    mkdirSync(join(dir, "addons", "data"), { recursive: true });
+    writeFileSync(join(dir, "addons", "data", "ArmaReforger.gproj"), 'GameProject {\n ID "ArmaReforger"\n GUID "58D0FB3206B6F859"\n}\n');
+  }
+}
+
+const NOT_THE_SPAWNED = [["X2: created 1 s after the recorded time", 1000], ["X3: created 1 ms after the recorded time", 1], ["created 60 s after the recorded time", 60_000], ["X4: the creation time could not be read at the spawn", null]] as const;
+function notTheSpawned(delta: number | null) {
+  const read = spawned.created;
+  vi.mocked(spawnDetached).mockImplementationOnce((exe, _a, _c, _l, id) => {
+    spawned.exe = exe;
+    if (delta !== null) id!.created = read;
+    return 424242;
+  });
+  vi.mocked(processInfo).mockImplementation((pid) => ({ pid, ppid: 1, cmd: `"${spawned.exe}" -x`, created: read! + (delta ?? 0) }));
+  onTestFinished(() => void vi.mocked(processInfo).mockImplementation((pid) => ({ pid, ppid: 1, cmd: `"${spawned.exe}" -x`, created: spawned.created ?? 1_761_890_000_000 })));
+}
+
 const VME_LOG = [
   "Log C:/x/logs_2026-11-09_12-14-01/console.log started at 2026-11-09 12:14:01 (2026-11-09 17:14:01 UTC)",
   "12:14:03.000 DEFAULT      : Entered online game state.",
@@ -161,6 +191,51 @@ describe("server config", () => {
     expect(existsSync(p)).toBe(false);
   });
 
+  it("keeps the line endings of its own CRLF server.json", async () => {
+    writeFileSync(join(config.serverProfilePath, "server.json"), "{\r\n}\r\n");
+    expect((await tool({ action: "config", name: "C" })).isError).toBeFalsy();
+    const text = readFileSync(join(config.serverProfilePath, "server.json"), "latin1");
+    expect(text).toContain("\r\n");
+    expect(text).not.toMatch(/[^\r]\n/);
+  });
+
+  it("refuses its own server.json when the profile folder leads into a protected addon", async () => {
+    const locked = join(root, "projects", "LockedProfile");
+    mkdirSync(join(locked, "Profile"), { recursive: true });
+    writeFileSync(join(locked, "addon.gproj"), 'GameProject {\n ID "Locked"\n GUID "EEEEEEEEEEEEEEEE"\n}\n');
+    const link = join(root, "profile-link");
+    try { symlinkSync(join(locked, "Profile"), link, "junction"); } catch { return; }
+    let h!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, { ...config, serverProfilePath: link, protectedAddons: ["EEEEEEEEEEEEEEEE"] } as Config);
+    const r = await h({ action: "config" });
+    expect(r.content[0].text).toMatch(/not written.*protected addon/);
+    expect(existsSync(join(locked, "Profile", "server.json"))).toBe(false);
+  });
+
+  it("says a path it cannot read is a network share or device path, or unreadable, not inside itself", async () => {
+    const p = join(root, "bad\0folder", "server.json");
+    const r = await tool({ action: "config", configPath: p });
+    expect(r.content[0].text).toContain(`not written**: ${p} is a network share or device path, or cannot be read.`);
+    expect(r.content[0].text).not.toContain("is inside");
+  });
+
+  it("refuses its own server.json inside a folder listed in ENFUSION_FORBIDDEN_DIRS (config and start)", async () => {
+    const own = join(config.serverProfilePath, "server.json");
+    mkdirSync(config.serverProfilePath, { recursive: true });
+    writeFileSync(own, "{\"mine\":true}");
+    vi.stubEnv("ENFUSION_FORBIDDEN_DIRS", config.serverProfilePath);
+    try {
+      for (const action of ["config", "start"]) {
+        const r = await tool({ action, name: "X" });
+        expect(r.isError).toBe(true);
+        expect(r.content[0].text).toMatch(/(not written|not started).*is inside/);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(readFileSync(own, "utf-8")).toBe("{\"mine\":true}");
+  });
+
   it("refuses a new file inside the game install", async () => {
     const p = join(config.gamePath, "server.json");
     const r = await tool({ action: "config", configPath: p });
@@ -170,6 +245,44 @@ describe("server config", () => {
 });
 
 describe("server install/update", () => {
+  it.each(["serverPath", "steamcmdPath"] as const)("refuses a relative %s before anything is downloaded", async (key) => {
+    const cfg = { ...config, serverPath: join(root, "rel", "server"), steamcmdPath: join(root, "rel", "steamcmd"), [key]: "relative-dir" } as Config;
+    let h!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
+    const download = vi.fn(async () => { throw new Error("no download in tests"); });
+    vi.stubGlobal("fetch", download);
+    try {
+      const r = await h({ action: "install" });
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toContain("relative-dir is not an absolute path");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(download).not.toHaveBeenCalled();
+    expect(existsSync(join(root, "rel"))).toBe(false);
+  });
+
+  it.each(["serverPath", "steamcmdPath"] as const)("refuses when the %s is inside ENFUSION_FORBIDDEN_DIRS", async (key) => {
+    const cfg = { ...config, serverPath: join(root, "fb", "server"), steamcmdPath: join(root, "fb", "steamcmd") } as Config;
+    let h!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
+    vi.stubEnv("ENFUSION_FORBIDDEN_DIRS", `${join(root, "elsewhere")},${cfg[key]}`);
+    const download = vi.fn(async () => { throw new Error("no download in tests"); });
+    vi.stubGlobal("fetch", download);
+    try {
+      for (const action of ["install", "update"]) {
+        const r = await h({ action });
+        expect(r.isError).toBe(true);
+        expect(r.content[0].text).toContain(`${cfg[key]} is inside`);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+    expect(download).not.toHaveBeenCalled();
+    expect(existsSync(join(root, "fb"))).toBe(false);
+  });
+
   it("refuses a server path inside Steam's own steamapps/common", async () => {
     const steam = { ...config, serverPath: join(root, "steamapps", "common", "Arma Reforger Server"), steamcmdPath: join(root, "steamcmd-x") } as Config;
     let h!: Handler;
@@ -181,10 +294,23 @@ describe("server install/update", () => {
     }
     expect(existsSync(steam.steamcmdPath)).toBe(false);
   });
+
+  it("replaces a leftover SteamCMD archive over 2 GiB", async () => {
+    const cfg = { ...config, serverPath: join(root, "srv-big"), steamcmdPath: join(root, "steamcmd-big") } as Config;
+    const archive = join(cfg.steamcmdPath, process.platform === "win32" ? "steamcmd.zip" : "steamcmd.tar.gz");
+    mkdirSync(cfg.steamcmdPath, { recursive: true });
+    writeFileSync(archive, "");
+    truncateSync(archive, 2 ** 31);
+    vi.stubGlobal("fetch", async () => new Response("not an archive"));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    let h!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
+    expect((await h({ action: "install" })).isError).toBe(true);
+    expect(statSync(archive).size).toBe("not an archive".length);
+  });
 });
 
 describe("unpack", () => {
-  // The zip path is Windows only (SteamCMD for Linux ships as .tar.gz).
   it.runIf(process.platform === "win32")("extracts a zip into a path with an apostrophe", () => {
     const src = join(root, "zipsrc");
     mkdirSync(src);
@@ -200,8 +326,7 @@ describe("unpack", () => {
 
 describe("server start ports", () => {
   const cfg = { ...config, serverPath: join(root, "srv2"), serverProfilePath: join(root, "prof2"), packedPath: join(root, "packed2") } as Config;
-  mkdirSync(cfg.serverPath, { recursive: true });
-  writeFileSync(join(cfg.serverPath, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+  serverInstall(cfg.serverPath);
   mkdirSync(join(cfg.packedPath, "TestAddon"), { recursive: true });
   writeFileSync(join(cfg.packedPath, "TestAddon", "data.pak"), "");
   writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \"1111111111111111\"\n}\n");
@@ -223,7 +348,150 @@ describe("server start ports", () => {
     expect(t).toContain("connect=127.0.0.1:2402");
   });
 
-  it("refuses the flags the tool sets, and the Workshop repair switches, in extraArgs; nothing is spawned (B-046)", async () => {
+  it("refuses start options an existing server.json would override, naming both values; nothing written or spawned", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    const own = join(cfg.serverProfilePath, "server.json");
+    const before = JSON.stringify({ bindAddress: "0.0.0.0", bindPort: 2001, game: { mods: [] } });
+    writeFileSync(own, before);
+    vi.mocked(spawnDetached).mockClear();
+    const r = await h({ action: "start", bindAddress: "127.0.0.1", port: 2412, workshopMods: [{ modId: "ABC" }], password: "pw" });
+    expect(r.isError).toBe(true);
+    const t = r.content[0].text;
+    expect(t).toMatch(/^\*\*Server not started\*\*: these start options would be ignored/);
+    expect(t).toContain('bindAddress: given "127.0.0.1", server.json has "0.0.0.0"');
+    expect(t).toContain("port: given 2412, server.json has 2001");
+    expect(t).toContain('workshopMods: given [{"modId":"ABC"}], server.json has []');
+    expect(t).toContain("password: given (set), server.json has (not set)");
+    expect(t).not.toContain('"pw"');
+    expect(readFileSync(own, "utf-8")).toBe(before);
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect((await h({ action: "start", port: 2001 })).content[0].text).not.toContain("would be ignored");
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses options -server mode ignores with local addons, also when a new server.json is written", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    const own = join(cfg.serverProfilePath, "server.json");
+    writeFileSync(own, JSON.stringify({ bindPort: 2001, game: {} }));
+    vi.mocked(spawnDetached).mockClear();
+    const r = await h({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf", name: "N", bindAddress: "0.0.0.0", maxPlayers: 4 });
+    expect(r.isError).toBe(true);
+    const t = r.content[0].text;
+    expect(t).toContain('bindAddress: given "0.0.0.0", -server mode binds "127.0.0.1"');
+    expect(t).toContain('name: given "N", -server mode does not use it');
+    expect(t).toContain("maxPlayers: given 4, -server mode does not use it");
+    expect(readFileSync(own, "utf-8")).toBe(JSON.stringify({ bindPort: 2001, game: {} }));
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect((await h({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf", bindAddress: "127.0.0.1", port: 2303 })).content[0].text).not.toContain("would be ignored");
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an old packed build whose GUID is not the project's, and spawns nothing", async () => {
+    const projects = join(root, "guid-projects");
+    mkdirSync(join(projects, "TestAddon"), { recursive: true });
+    writeFileSync(join(projects, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \"BBBBBBBBBBBBBBBB\" // kept\n}\n");
+    let g!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { g = f; } } as unknown as McpServer, { ...cfg, projectPath: projects } as Config);
+    vi.mocked(spawnDetached).mockClear();
+    const r = await g({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("1111111111111111");
+    expect(r.content[0].text).toContain("BBBBBBBBBBBBBBBB");
+    expect(spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it("refuses a start whose server profile is relative or inside a protected addon, also in -server mode", async () => {
+    const locked = join(root, "projects", "LockedStart");
+    mkdirSync(join(locked, "Profile"), { recursive: true });
+    writeFileSync(join(locked, "addon.gproj"), 'GameProject {\n ID "LockedStart"\n GUID "DDDDDDDDDDDDDDDD"\n}\n');
+    vi.mocked(spawnDetached).mockClear();
+    for (const [profile, says] of [[join(locked, "Profile"), "protected addon"], ["TestProfile", "not an absolute path"], ...(process.platform === "win32" ? [["\\Projects\\Profile", "not an absolute path"], ["///Projects/Profile", "not an absolute path"], ["//Projects/", "not an absolute path"], ["\\\\?\\UNC\\Projects", "not an absolute path"]] : [])]) {
+      let g!: Handler;
+      registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { g = f; } } as unknown as McpServer, { ...cfg, serverProfilePath: profile, protectedAddons: ["LockedStart"] } as Config);
+      const r = await g({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" });
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toContain(says);
+    }
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect(readdirSync(join(locked, "Profile"))).toEqual([]);
+  });
+
+  it("-server mode leaves an existing server.json as it is", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    const own = join(cfg.serverProfilePath, "server.json");
+    const before = JSON.stringify({ bindPort: 2402, game: { password: "secret" } });
+    writeFileSync(own, before);
+    vi.mocked(spawnDetached).mockClear();
+    const t = (await h({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" })).content[0].text;
+    expect(t).toContain("-addr 127.0.0.1:2402");
+    expect(readFileSync(own, "utf-8")).toBe(before);
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a start whose server profile or download folder is listed in ENFUSION_FORBIDDEN_DIRS", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindPort: 2402, game: {} }));
+    vi.mocked(spawnDetached).mockClear();
+    for (const dir of [cfg.serverProfilePath, SERVER_DOWNLOAD_DIR]) {
+      vi.stubEnv("ENFUSION_FORBIDDEN_DIRS", dir);
+      try {
+        const r = await h({ action: "start" });
+        expect(r.isError).toBe(true);
+        expect(r.content[0].text).toContain(`${dir} is inside ${dir} (ENFUSION_FORBIDDEN_DIRS)`);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+    expect(spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it("compares bindAddress with every socket of server.json and Workshop mods without key order", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindAddress: "127.0.0.1", bindPort: 2001, a2s: { address: "127.0.0.1" }, rcon: { address: "0.0.0.0" }, game: { mods: [{ name: "Map", modId: "ABC" }] } }));
+    vi.mocked(spawnDetached).mockClear();
+    const r = await h({ action: "start", bindAddress: "127.0.0.1" });
+    expect(r.content[0].text).toContain('bindAddress: given "127.0.0.1", server.json has ["127.0.0.1","0.0.0.0"]');
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindPort: 2001, a2s: { address: "127.0.0.1" }, game: {} }));
+    expect((await h({ action: "start", bindAddress: "127.0.0.1" })).content[0].text).toContain('server.json has ["0.0.0.0","127.0.0.1"]');
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindAddress: "127.0.0.1", bindPort: 2001, rcon: { address: null }, game: {} }));
+    expect((await h({ action: "start", bindAddress: "127.0.0.1" })).content[0].text).toContain('server.json has ["127.0.0.1",null]');
+    rmSync(join(cfg.packedPath, "TestAddon", "addon.gproj"));
+    writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n /* GUID \"1111111111111111\" */\n}\n");
+    try {
+      expect((await h({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" })).content[0].text).toContain("has no readable GUID");
+      writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \",\"\n}\n");
+      expect((await h({ action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" })).content[0].text).toContain("has no readable GUID");
+    } finally {
+      writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \"1111111111111111\"\n}\n");
+    }
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindAddress: "127.0.0.1", bindPort: 2001, a2s: { address: "127.0.0.1" }, rcon: { address: "0.0.0.0" }, game: { mods: [{ name: "Map", modId: "ABC" }] } }));
+    expect((await h({ action: "start", workshopMods: [{ modId: "ABC", name: "Map" }] })).content[0].text).not.toContain("would be ignored");
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+  });
+
+  it("regenerating a CRLF server.json on start keeps CRLF", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindPort: 2402, game: {} }, null, 2).replace(/\n/g, "\r\n"));
+    await h({ action: "start", name: "Updated" });
+    const text = readFileSync(join(cfg.serverProfilePath, "server.json"), "latin1");
+    expect(text).toContain("Updated");
+    expect(text).not.toMatch(/[^\r]\n/);
+  });
+
+  it.each([{ mode: "config", addons: [] }, { mode: "local", addons: ["TestAddon"] }])("I14: a server install without base game data never spawns ($mode)", async ({ addons }) => {
+    const serverPath = join(root, "missing-base");
+    serverInstall(serverPath, false);
+    let launch!: Handler;
+    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { launch = f; } } as unknown as McpServer, { ...cfg, serverPath });
+    vi.mocked(spawnDetached).mockClear();
+    const r = await launch({ action: "start", addons, scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("Missing 58D0FB3206B6F859");
+    expect(r.content[0].text).toContain(`${join(serverPath, "addons")}: not found`);
+    expect(spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it("refuses the flags the tool sets, and the Workshop repair switches, in extraArgs; nothing is spawned", async () => {
     vi.mocked(spawnDetached).mockClear();
     const forms = ["-config", "-server", "-addonsDir", "-addons", "-addr", "-addonsRepair", "-addonsVerify",
       "-CONFIG", "--Server", "/addonsdir", "-ADDONS=x", "-addr:127.0.0.1:1", "-ADDONSREPAIR", "–addonsVerify", "​-addonsRepair"];
@@ -236,14 +504,14 @@ describe("server start ports", () => {
     expect(spawnDetached).not.toHaveBeenCalled();
   });
 
-  it("-config mode and -server mode both pass -addonDownloadDir with the downloads folder, and create it (B-046)", async () => {
+  it("-config mode and -server mode both pass -addonDownloadDir with the downloads folder, and create it", async () => {
     mkdirSync(cfg.serverProfilePath, { recursive: true });
     writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindPort: 2402, game: {} }));
     const starts: Record<string, unknown>[] = [{ action: "start" }, { action: "start", addons: ["TestAddon"], scenarioId: "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" }];
     for (const start of starts) {
       rmSync(SERVER_DOWNLOAD_DIR, { recursive: true, force: true });
       vi.mocked(spawnDetached).mockClear();
-      await h(start); // the stub server "exits early", so the reply is an error either way
+      await h(start);
       const argv = vi.mocked(spawnDetached).mock.calls[0][1];
       expect(argv[argv.indexOf("-addonDownloadDir") + 1]).toBe(SERVER_DOWNLOAD_DIR);
       expect(argv).toContain(start.addons ? "-server" : "-config");
@@ -251,7 +519,25 @@ describe("server start ports", () => {
     }
   });
 
-  it("the description sends Mission Header runs to mission_server; extraArgs names the refusals (B-046)", () => {
+  it("W4: refuses a linked downloads folder before spawning", async () => {
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    writeFileSync(join(cfg.serverProfilePath, "server.json"), JSON.stringify({ bindPort: 2402, game: {} }));
+    const outside = mkdtempSync(join(home, "downloads-target-"));
+    writeFileSync(join(outside, "keep.txt"), "keep");
+    rmSync(SERVER_DOWNLOAD_DIR, { recursive: true, force: true });
+    mkdirSync(MCP_HOME, { recursive: true });
+    symlinkSync(outside, SERVER_DOWNLOAD_DIR, "junction");
+    onTestFinished(() => rmSync(SERVER_DOWNLOAD_DIR, { recursive: true, force: true }));
+    vi.mocked(spawnDetached).mockClear();
+    const r = await h({ action: "start" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`${SERVER_DOWNLOAD_DIR} is a junction`);
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect(readdirSync(outside)).toEqual(["keep.txt"]);
+    expect(readFileSync(join(outside, "keep.txt"), "utf-8")).toBe("keep");
+  });
+
+  it("the description sends Mission Header runs to mission_server; extraArgs names the refusals", () => {
     let def!: { description: string; inputSchema: { extraArgs: { description?: string } } };
     registerServer({ registerTool: (_n: string, d: typeof def) => { def = d; } } as unknown as McpServer, cfg);
     expect(def.description).toContain("For a mission on unpacked addons that needs its Mission Header, use mission_server; `server` runs packed builds or a server.json.");
@@ -261,8 +547,7 @@ describe("server start ports", () => {
 
 describe("server start and status: -noThrow once, and the script error report", () => {
   const cfg = { ...config, serverPath: join(root, "srv3"), serverProfilePath: join(root, "prof3"), packedPath: join(root, "packed3") } as Config;
-  mkdirSync(cfg.serverPath, { recursive: true });
-  writeFileSync(join(cfg.serverPath, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+  serverInstall(cfg.serverPath);
   mkdirSync(join(cfg.packedPath, "TestAddon"), { recursive: true });
   writeFileSync(join(cfg.packedPath, "TestAddon", "data.pak"), "");
   writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \"1111111111111111\"\n}\n");
@@ -270,13 +555,13 @@ describe("server start and status: -noThrow once, and the script error report", 
   registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
   const SCENARIO = "{ECC61978EDCC2B5A}Missions/23_Campaign.conf";
 
-  /** The run's log folder holds the fixture (with a crash.log) or a clean log. */
   const putLogs = (vme: boolean) => {
     const dir = join(cfg.serverProfilePath, "logs", "logs_2026-11-09_12-14-01");
     rmSync(join(cfg.serverProfilePath, "logs"), { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "console.log"), vme ? VME_LOG : "12:00:00.000 DEFAULT      : Entered online game state.\r\n");
     if (vme) writeFileSync(join(dir, "crash.log"), CRASH_LOG);
+    return dir;
   };
 
   it("passes -noThrow once in -config mode and in -server mode", async () => {
@@ -296,6 +581,53 @@ describe("server start and status: -noThrow once, and the script error report", 
     expectClean((await h({ action: "status" })).content[0].text);
   });
 
+  it("reports the server log without reading or attributing old watcher output", async () => {
+    const logDir = putLogs(true);
+    const sentinel = putState(join(cfg.serverProfilePath, INSTANCE_FILE), { pid: 424242 });
+    onTestFinished(() => rmSync(sentinel, { force: true }));
+    const paths: string[] = [];
+    fsReads.paths = paths;
+    const legacyReads = () => paths.filter((path) => path.startsWith(PROC_WATCH_DIR));
+    try {
+      const t = (await h({ action: "status" })).content[0].text;
+      expectReport(t);
+      expect(t).not.toMatch(/^- Process watcher|ended after a VM exception/m);
+      expect(paths).toContain(join(logDir, "crash.log"));
+      expect(paths).toContain(join(cfg.steamcmdPath, "install-server.log"));
+      expect(legacyReads()).toEqual([]);
+
+      let control!: Handler;
+      registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { control = f; } } as unknown as McpServer,
+        { ...cfg, steamcmdPath: PROC_WATCH_DIR });
+      await control({ action: "status" });
+      expect(legacyReads()).toContain(join(PROC_WATCH_DIR, "install-server.log"));
+    } finally {
+      fsReads.paths = undefined;
+    }
+  });
+
+  it("logs reads only the tail of a 2 GB console log, and a runaway filter fails fast instead of hanging", async () => {
+    const dir = join(cfg.serverProfilePath, "logs", "logs_2026-11-09_14-00-00");
+    rmSync(join(cfg.serverProfilePath, "logs"), { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const log = sparseFile(join(dir, "console.log"), 2 * 1024 ** 3);
+    try {
+      const fd = openSync(log, "r+");
+      const end = Buffer.from("\n14:00:00.000 DEFAULT      : aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!\n");
+      writeSync(fd, end, 0, end.length, 2 * 1024 ** 3 - end.length);
+      closeSync(fd);
+      const t0 = Date.now();
+      expect((await h({ action: "logs", lines: 1 })).content[0].text).toContain("aaaa!");
+      expect(Date.now() - t0).toBeLessThan(2000);
+      const slow = await h({ action: "logs", lines: 1, filter: ": (a+)+$" });
+      expect(slow.isError).toBe(true);
+      expect(slow.content[0].text).toMatch(/ran past \d+ ms/);
+      expect(Date.now() - t0).toBeLessThan(6000);
+    } finally {
+      rmSync(log, { force: true });
+    }
+  });
+
   it("a closing fence inside the console tail cannot close the reply's code block, in start and in logs", async () => {
     const dir = join(cfg.serverProfilePath, "logs", "logs_2026-11-09_13-00-00");
     rmSync(join(cfg.serverProfilePath, "logs"), { recursive: true, force: true });
@@ -308,7 +640,7 @@ describe("server start and status: -noThrow once, and the script error report", 
     }
   });
 
-  it("a closing fence inside the install log tail cannot close the status reply's code block (B-165)", async () => {
+  it("a closing fence inside the install log tail cannot close the status reply's code block", async () => {
     const log = join(cfg.steamcmdPath, "install-server.log");
     mkdirSync(cfg.steamcmdPath, { recursive: true });
     writeFileSync(log, "Update state\r\n``` **not bold** [link](x)\r\nSuccess\r\n");
@@ -328,7 +660,6 @@ describe("server start and status: -noThrow once, and the script error report", 
   });
 });
 
-/** A watcher state file as the watcher writes it, into the watch folder the tools read. */
 let stateSeq = 0;
 function putState(instance: string, over: Record<string, unknown> = {}) {
   const s = {
@@ -336,14 +667,14 @@ function putState(instance: string, over: Record<string, unknown> = {}) {
     dialog: { title: "Virtual machine exception", text: "NULL pointer to instance" }, saved: "C:\\crash\\server_x", ...over,
   };
   mkdirSync(PROC_WATCH_DIR, { recursive: true });
-  writeFileSync(join(PROC_WATCH_DIR, `${s.pid}_${stateSeq++}.json`), JSON.stringify(s));
+  const file = join(PROC_WATCH_DIR, `${s.pid}_${stateSeq++}.json`);
+  writeFileSync(file, JSON.stringify(s));
+  return file;
 }
-const HOUR = 3600_000;
 
-describe("server start: waits for the online line, then settles (B-156)", () => {
+describe("server start: waits for the online line, then settles", () => {
   const cfg = { ...config, serverPath: join(root, "srv-on"), serverProfilePath: join(root, "prof-on"), packedPath: join(root, "packed-on") } as Config;
-  mkdirSync(cfg.serverPath, { recursive: true });
-  writeFileSync(join(cfg.serverPath, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+  serverInstall(cfg.serverPath);
   let h!: Handler;
   registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
   const logDir = join(cfg.serverProfilePath, "logs", "logs_2026-11-09_12-14-01");
@@ -388,7 +719,7 @@ describe("server start: waits for the online line, then settles (B-156)", () => 
       const r = await h({ action: "start" });
       expect(r.isError).toBe(true);
       expect(r.content[0].text).toContain("**Server exited early**");
-      expect(sleeps).toEqual([]); // no settle, and no fixed wait either
+      expect(sleeps).toEqual([]);
     }
   });
 
@@ -409,11 +740,10 @@ describe("server start: waits for the online line, then settles (B-156)", () => 
   });
 });
 
-describe("server start: the process watcher", () => {
+describe("server start: publication", () => {
   const mk = (name: string, exe = true) => {
     const cfg = { ...config, serverPath: join(root, `${name}-srv`), serverProfilePath: join(root, `${name}-prof`), packedPath: join(root, `${name}-packed`) } as Config;
-    mkdirSync(cfg.serverPath, { recursive: true });
-    if (exe) writeFileSync(join(cfg.serverPath, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+    if (exe) serverInstall(cfg.serverPath);
     mkdirSync(join(cfg.packedPath, "TestAddon"), { recursive: true });
     writeFileSync(join(cfg.packedPath, "TestAddon", "data.pak"), "");
     writeFileSync(join(cfg.packedPath, "TestAddon", "addon.gproj"), "GameProject {\n ID \"TestAddon\"\n GUID \"1111111111111111\"\n}\n");
@@ -423,8 +753,7 @@ describe("server start: the process watcher", () => {
   };
   const SCENARIO = "{ECC61978EDCC2B5A}Missions/23_Campaign.conf";
   beforeEach(() => {
-    watch.spawns.length = 0;
-    watch.platform = "win32";
+    osState.platform = "win32";
     vi.mocked(spawnDetached).mockClear();
   });
   afterEach(() => {
@@ -432,24 +761,7 @@ describe("server start: the process watcher", () => {
     rmSync(PROC_WATCH_DIR, { recursive: true, force: true });
   });
 
-  it("starts one watcher in -config mode and in -server mode: the PID, its instance file (already written), this MCP, the logs root and the kind", async () => {
-    const { cfg, h } = mk("w1");
-    for (const start of [{ action: "start" }, { action: "start", addons: ["TestAddon"], scenarioId: SCENARIO }]) {
-      watch.spawns.length = 0;
-      await h(start);
-      expect(watch.spawns).toHaveLength(1);
-      const { args, instanceThere } = watch.spawns[0];
-      expect(instanceThere).toBe(true);
-      expect(args.slice(args.indexOf("--pid"))).toEqual(expect.arrayContaining([
-        "--pid", "424242", "--kind", "server", "--instance", join(cfg.serverProfilePath, INSTANCE_FILE),
-        "--owner-pid", String(OWNER.pid), "--owner-started", String(OWNER.startedAt), "--logs-root", join(cfg.serverProfilePath, "logs"),
-      ]));
-      expect(flag(args, "--state-dir")).toBe(PROC_WATCH_DIR);
-      expect(args.includes("--crash-dir") ? flag(args, "--crash-dir") : undefined).toBe(crashLogsDir(cfg));
-    }
-  });
-
-  it("starts none for a start that is refused or fails before the instance file is written", async () => {
+  it("spawns nothing for a start that is refused or fails before the instance file is written", async () => {
     const a = mk("w2");
     const refused: [string, Record<string, unknown>, Handler?][] = [
       ["extraArgs", { action: "start", extraArgs: ["-config", "x"] }],
@@ -460,106 +772,152 @@ describe("server start: the process watcher", () => {
       const r = await (handler ?? a.h)(args);
       expect(r.isError, why).toBe(true);
     }
-    // A server already running in the profile folder.
     vi.mocked(serverProcesses).mockReturnValueOnce([{ pid: 55, ppid: 1, cmd: `ArmaReforgerServer.exe -profile "${a.cfg.serverProfilePath}"`, created: Date.now() }]);
     const busy = await a.h({ action: "start" });
     expect(busy.content[0].text).toContain("already running");
     expect(spawnDetached).not.toHaveBeenCalled();
-    expect(watch.spawns).toEqual([]);
   });
 
-  it("starts none when the instance file cannot be written, although the server was spawned", async () => {
+  it("omits the launch receipt when the instance file cannot be written, although the server was spawned: the server is not ended and the folder is left alone", async () => {
     const { cfg, h } = mk("w3");
-    mkdirSync(join(cfg.serverProfilePath, INSTANCE_FILE), { recursive: true }); // a folder where the file goes
+    vi.mocked(killPids).mockClear();
+    const record = join(cfg.serverProfilePath, INSTANCE_FILE);
+    mkdirSync(join(record, "keep"), { recursive: true });
+    const r = await h({ action: "start" });
+    expect(r.content[0].text).not.toContain("Launch recorded:");
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`**Server not recorded** (pid 424242): ${record} is not a regular file, so no launch record is written there. ${NOEND}`);
+    expect(spawnDetached).toHaveBeenCalledTimes(1);
+    expect(killPids).not.toHaveBeenCalled();
+    expect(existsSync(join(record, "keep"))).toBe(true);
+  });
+
+  it("P3: a file symbolic link at the record path is not written through: its target is unchanged and the server is not ended", async (ctx) => {
+    const { cfg, h } = mk("w3-link");
+    vi.mocked(killPids).mockClear();
+    const record = join(cfg.serverProfilePath, INSTANCE_FILE);
+    const target = join(root, "w3-link-target.txt");
+    writeFileSync(target, "keep");
+    utimesSync(target, new Date(2020, 0, 1), new Date(2020, 0, 1));
+    const before = [readFileSync(target, "utf-8"), statSync(target).mtimeMs];
+    mkdirSync(cfg.serverProfilePath, { recursive: true });
+    onTestFinished(() => {
+      if (lstatSync(record, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(record, { recursive: false, force: true });
+    });
+    try {
+      symlinkSync(target, record, "file");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? "";
+      if (["EPERM", "EACCES"].includes(code)) return ctx.skip(`file links cannot be created by this account (${code})`);
+      throw e;
+    }
     const r = await h({ action: "start" });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toContain("server start failed");
-    expect(spawnDetached).toHaveBeenCalledTimes(1);
-    expect(watch.spawns).toEqual([]);
+    expect(r.content[0].text).toContain(`**Server not recorded** (pid 424242): ${record} is a junction or symbolic link, so no launch record is written there. ${NOEND}`);
+    expect(killPids).not.toHaveBeenCalled();
+    expect([readFileSync(target, "utf-8"), statSync(target).mtimeMs]).toEqual(before);
   });
 
-  it("on a platform other than Windows starts no watcher and the start reply is the same", async () => {
-    const { h } = mk("w4");
-    const onWindows = (await h({ action: "start" })).content[0].text;
-    expect(watch.spawns).toHaveLength(1);
-    watch.spawns.length = 0;
-    watch.platform = "linux";
-    const elsewhere = (await h({ action: "start" })).content[0].text;
-    expect(watch.spawns).toEqual([]);
-    expect(elsewhere).toBe(onWindows);
-  });
-
-  it("a watcher that cannot start does not fail the start", async () => {
-    const { cfg, h } = mk("w5");
-    rmSync(PROC_WATCH_DIR, { recursive: true, force: true });
-    mkdirSync(join(PROC_WATCH_DIR, ".."), { recursive: true });
-    writeFileSync(PROC_WATCH_DIR, "a file where the state folder goes");
+  it("E-Q2b: a junction that replaces the server profile folder after the spawn is not written through: its target is unchanged and the server just started is not ended", async (ctx) => {
+    const { cfg, h } = mk("w3-junction");
+    vi.mocked(killPids).mockClear();
+    const target = join(root, "w3-junction-target");
+    mkdirSync(target);
+    writeFileSync(join(target, "keep.txt"), "keep");
+    onTestFinished(() => {
+      if (lstatSync(cfg.serverProfilePath, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(cfg.serverProfilePath, { recursive: false, force: true });
+    });
+    let failed: NodeJS.ErrnoException | undefined;
+    vi.mocked(spawnDetached).mockImplementationOnce((exe, _a, _c, _l, id) => {
+      spawned.exe = exe;
+      id!.created = spawned.created;
+      rmSync(cfg.serverProfilePath, { recursive: true, force: true });
+      try {
+        symlinkSync(target, cfg.serverProfilePath, "junction");
+      } catch (e) {
+        failed = e as NodeJS.ErrnoException;
+      }
+      return 424242;
+    });
     const r = await h({ action: "start" });
-    rmSync(PROC_WATCH_DIR);
-    expect(r.content[0].text).toContain("(pid 424242)");
-    expect(existsSync(join(cfg.serverProfilePath, INSTANCE_FILE))).toBe(true);
-    // B-176: the reply says why, in one line, as mission_server does.
-    expect(r.content[0].text.match(/^No process watcher: .+$/gm)).toHaveLength(1);
-    expect(r.content[0].text).toMatch(/\nNo process watcher: [^\n]*mkdir/);
+    if (failed) {
+      if (["EPERM", "EACCES"].includes(failed.code ?? "")) return ctx.skip(`junctions cannot be created by this account (${failed.code})`);
+      throw failed;
+    }
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`**Server not recorded** (pid 424242): ${cfg.serverProfilePath} is a junction or symbolic link, so no launch record is written under it`);
+    expect(r.content[0].text).toContain(NOEND);
+    expect(killPids).not.toHaveBeenCalled();
+    expect(readdirSync(target)).toEqual(["keep.txt"]);
   });
 
-  it("a start whose watcher starts has no watcher line (B-176)", async () => {
-    const { h } = mk("w6");
+  it("S2: a junction above a server profile folder that does not exist yet refuses start: nothing is created in its target, nothing is spawned or recorded", async (ctx) => {
+    const { cfg, h } = mk("w3-above");
+    const target = join(root, "w3-above-target");
+    mkdirSync(target);
+    writeFileSync(join(target, "keep.txt"), "keep");
+    const link = join(root, "w3-above-link");
+    cfg.serverProfilePath = join(link, "profile");
+    onTestFinished(() => {
+      if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(link, { recursive: false, force: true });
+    });
+    try {
+      symlinkSync(target, link, "junction");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? "";
+      if (["EPERM", "EACCES"].includes(code)) return ctx.skip(`junctions cannot be created by this account (${code})`);
+      throw e;
+    }
     const r = await h({ action: "start" });
-    expect(watch.spawns).toHaveLength(1);
-    expect(r.content[0].text).not.toContain("No process watcher");
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`${link} is a junction or symbolic link, so no server profile folder is made under it. Nothing was started.`);
+    expect(spawnDetached).not.toHaveBeenCalled();
+    expect(readdirSync(target, { recursive: true })).toEqual(["keep.txt"]);
   });
+
+  it("E-Q4: a server whose record failed and that is still running gets the neutral heading, is not ended and must be ended by hand", async () => {
+    const { cfg, h } = mk("w3-alive");
+    vi.mocked(killPids).mockClear();
+    const record = join(cfg.serverProfilePath, INSTANCE_FILE);
+    mkdirSync(join(record, "keep"), { recursive: true });
+    vi.mocked(isAlive).mockImplementation(() => true);
+    const r = await h({ action: "start" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`**Server not recorded** (pid 424242): ${record} is not a regular file, so no launch record is written there. ${NOEND}`);
+    expect(killPids).not.toHaveBeenCalled();
+  });
+
+  it("E-Q1b: a server PID with the same creation time but another exe is not confirmed after a failed record, and nothing is ended", async () => {
+    const { cfg, h } = mk("w3-otherexe");
+    vi.mocked(killPids).mockClear();
+    const record = join(cfg.serverProfilePath, INSTANCE_FILE);
+    mkdirSync(join(record, "keep"), { recursive: true });
+    vi.mocked(processInfo).mockImplementationOnce((pid) => ({ pid, ppid: 1, cmd: '"C:\\Windows\\notepad.exe"', created: Date.now() }));
+    const r = await h({ action: "start" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("The process could not be confirmed as the one this call started, and it was not ended (PID 424242)." + " Check that the process at that PID is the one you started before you end it by hand.");
+    expect(killPids).not.toHaveBeenCalled();
+  });
+
+  it.each(NOT_THE_SPAWNED)("X5: a failed record with %s ends nothing and the reply says it could not be confirmed and gives the PID", async (_what, delta) => {
+    const { cfg, h } = mk("w3-reused");
+    vi.mocked(killPids).mockClear();
+    const record = join(cfg.serverProfilePath, INSTANCE_FILE);
+    mkdirSync(join(record, "keep"), { recursive: true });
+    notTheSpawned(delta);
+    const r = await h({ action: "start" });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`**Server not recorded** (pid 424242): ${record} is not a regular file, so no launch record is written there. The process could not be confirmed as the one this call started, and it was not ended (PID 424242). Check that the process at that PID is the one you started before you end it by hand.`);
+    expect(killPids).not.toHaveBeenCalled();
+  });
+
 });
 
-describe("server status: the process watcher states", () => {
-  afterEach(() => {
-    vi.mocked(isAlive).mockImplementation(() => false);
-    rmSync(PROC_WATCH_DIR, { recursive: true, force: true });
-  });
-
-  it("shows the last 24 h of blocked_dialog, ending_vme, ended_vme and end_failed states under the server profile, and nothing else", async () => {
-    const cfg = { ...config, serverProfilePath: join(root, "w6-prof") } as Config;
-    let h!: Handler;
-    registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
-    vi.mocked(isAlive).mockImplementation((pid) => pid === 4242);
-    const mine = join(cfg.serverProfilePath, INSTANCE_FILE);
-    const now = Date.now();
-    // Shown: live blocked and ending states, final states with a dead watcher, one written by an earlier MCP process (another owner), one 23 h old.
-    putState(mine, { pid: 1001, state: "blocked_dialog", dialog: { title: "Script Authorization Required", text: "x" }, why: "not ended: it was not started by this MCP session", saved: undefined });
-    putState(mine, { pid: 1002, state: "ending_vme" });
-    putState(mine, { pid: 1003, watcherPid: 4343, ownerPid: 12345 });
-    putState(mine, { pid: 1004, watcherPid: 4343, state: "end_failed", saved: undefined });
-    putState(mine, { pid: 1005, watcherPid: 4343, updated: now - 23 * HOUR });
-    // Not shown: 25 h old; another tool's root (a mission_server run, a client folder, a sibling folder with the same name start); a non-final state whose watcher is dead; the watching and exited states; damaged fields.
-    putState(mine, { pid: 2001, watcherPid: 4343, updated: now - 25 * HOUR });
-    putState(join(MISSION_ROOT, "2521", "server", INSTANCE_FILE), { pid: 2002 });
-    putState(join(root, "w6-client", `2003.${INSTANCE_FILE}`), { pid: 2003, kind: "client" });
-    putState(join(`${cfg.serverProfilePath}-other`, INSTANCE_FILE), { pid: 2004 });
-    putState(mine, { pid: 2005, watcherPid: 4343, state: "blocked_dialog" });
-    putState(mine, { pid: 2006, watcherPid: 4343, state: "ending_vme" });
-    putState(mine, { pid: 2007, state: "watching" });
-    putState(mine, { pid: 2008, state: "exited" });
-    putState(mine, { pid: 2009, updated: "yesterday" });
-    putState(mine, { pid: 2010, watcherPid: "x" });
-    const t = (await h({ action: "status" })).content[0].text;
-    for (const pid of [1001, 1002, 1003, 1004, 1005]) expect(t, String(pid)).toContain(`server PID ${pid},`);
-    for (const pid of [2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010]) expect(t, String(pid)).not.toContain(`PID ${pid},`);
-    expect(t).toContain('blocked by a dialog "Script Authorization Required", not ended: it was not started by this MCP session');
-    expect(t).toContain('ended after a VM exception window "Virtual machine exception" stayed open; logs saved to C:\\crash\\server_x');
-    expect(t).toContain("could not be ended after a VM exception window stayed open");
-  });
-
-  it("the description says a VM exception window on a server it started ends that server and its logs are saved", () => {
-    let def!: { description: string };
-    registerServer({ registerTool: (_n: string, d: typeof def) => { def = d; } } as unknown as McpServer, config);
-    expect(def.description).toMatch(/VM exception window stays open on it, that process \(and only that one\) is ended and its logs are saved/);
-  });
-});
+const NOEND = "The process was not ended (PID 424242). It has no launch record, so it must be ended by hand.";
 
 describe("server start: cpuMask", () => {
   const cfg = { ...config, serverPath: join(root, "cpu-srv"), serverProfilePath: join(root, "cpu-prof"), packedPath: join(root, "cpu-packed") } as Config;
-  mkdirSync(cfg.serverPath, { recursive: true });
-  writeFileSync(join(cfg.serverPath, process.platform === "win32" ? "ArmaReforgerServer.exe" : "ArmaReforgerServer"), "");
+  serverInstall(cfg.serverPath);
   let h!: Handler;
   registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
   const instanceFile = join(cfg.serverProfilePath, INSTANCE_FILE);
@@ -568,7 +926,7 @@ describe("server start: cpuMask", () => {
     vi.mocked(limitProcess).mockClear();
     vi.mocked(limitProcess).mockImplementation(() => true);
     vi.mocked(killPids).mockClear();
-    watch.platform = "win32";
+    osState.platform = "win32";
     rmSync(cfg.serverProfilePath, { recursive: true, force: true });
   });
   afterEach(() => {
@@ -600,7 +958,7 @@ describe("server start: cpuMask", () => {
   });
 
   it("on a platform other than Windows refuses cpuMask before anything is written or spawned", async () => {
-    watch.platform = "linux";
+    osState.platform = "linux";
     const r = await h({ action: "start", cpuMask: "0x3000", name: "X" });
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toBe("cpuMask works on Windows only");
@@ -610,22 +968,22 @@ describe("server start: cpuMask", () => {
     expect(existsSync(instanceFile)).toBe(false);
   });
 
-  it("stops only the server's PID and returns an error when the mask cannot be applied", async () => {
+  it("ends nothing and returns an error that gives the PID and says `server stop` ends it when the mask cannot be applied", async () => {
     vi.mocked(limitProcess).mockImplementation(() => false);
     const r = await h({ action: "start", cpuMask: "0x3000" });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toBe("**Server stopped**: cpuMask 0x3000 could not be applied to server PID 424242.");
-    expect(killPids).toHaveBeenCalledTimes(1);
-    expect(killPids).toHaveBeenCalledWith([424242], true, true);
-    expect(existsSync(instanceFile)).toBe(false);
+    expect(r.content[0].text).toBe("**Server start failed**: cpuMask 0x3000 could not be applied to server PID 424242. The process was not ended (PID 424242). End it with `server stop`.");
+    expect(killPids).not.toHaveBeenCalled();
+    expect(existsSync(instanceFile)).toBe(true);
   });
 
-  it("says the server is still running, and keeps its instance file, when the kill did not end it", async () => {
+  it.each(NOT_THE_SPAWNED)("X5: a cpuMask failure with %s ends nothing, leaves the instance file and the reply gives the PID", async (_what, delta) => {
     vi.mocked(limitProcess).mockImplementation(() => false);
-    vi.mocked(isAlive).mockImplementation(() => true);
+    notTheSpawned(delta);
     const r = await h({ action: "start", cpuMask: "0x3000" });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toContain("It is still running: server stop.");
+    expect(r.content[0].text).toBe("**Server start failed**: cpuMask 0x3000 could not be applied to server PID 424242. The process could not be confirmed as the one this call started, and it was not ended (PID 424242).");
+    expect(killPids).not.toHaveBeenCalled();
     expect(existsSync(instanceFile)).toBe(true);
   });
 
@@ -640,7 +998,126 @@ describe("server start: cpuMask", () => {
   it("the description and the cpuMask parameter say what it does", () => {
     let def!: { description: string; inputSchema: { cpuMask: { description?: string } } };
     registerServer({ registerTool: (_n: string, d: typeof def) => { def = d; } } as unknown as McpServer, cfg);
-    expect(def.description).toContain("start takes an optional hex cpuMask that pins the server to those cores at BelowNormal priority; the server is stopped if that fails.");
+    expect(def.description).toContain("start takes an optional hex cpuMask that pins the server to those cores at BelowNormal priority; if that fails, the server just started is not ended by this call: the reply gives its PID, keeps its record, and says to end it with `server stop` when the process is confirmed, or says it could not be confirmed as the one this call started. A server whose launch record cannot be written is not ended by this call either: the reply gives its PID, says a confirmed process must be ended by hand, and for an unconfirmed PID only reports it, with a note to check that the process at that PID is the one you started before ending it by hand.");
+    expect(def.description).not.toMatch(/is ended alone|ended alone/);
     expect(def.inputSchema.cpuMask.description).toMatch(/Hex CPU mask for the server, e\.g\. 0x3000.*BelowNormal.*Refused when it is not hex, is zero or names a core this PC does not have/);
+  });
+});
+
+describe("server start and stop on a lane", () => {
+  const PORT = 5777;
+  const cfg = { ...config, workbenchPort: PORT, serverPath: join(root, "lane-srv"), serverProfilePath: join(root, "lane-prof"), packedPath: join(root, "lane-packed") } as Config;
+  serverInstall(cfg.serverPath);
+  let h!: Handler;
+  registerServer({ registerTool: (_n: string, _d: unknown, f: Handler) => { h = f; } } as unknown as McpServer, cfg);
+  const orphan = (pid: number, name: string, netApiPort?: unknown) => {
+    const dir = join(cfg.serverProfilePath, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, INSTANCE_FILE), JSON.stringify({ kind: "server", name, pid, ownerPid: 2_000_000_000, ownerStartedAt: 500, startedAt: 1000, created: 1000, exe: "x.exe", netApiPort }));
+    return { pid, ppid: 1, cmd: `x.exe -profile "${dir}"`, created: 1000 };
+  };
+  let ended: number[] = [];
+  const killed = () => ended;
+  type Proc = ReturnType<typeof orphan>;
+  let live: Proc[] = [];
+  const serve = (procs: Proc[]) => {
+    live = procs;
+    vi.mocked(serverProcesses).mockImplementation(() => procs.map((p) => ({ ...p })));
+  };
+  beforeEach(() => {
+    vi.mocked(spawnDetached).mockClear();
+    vi.mocked(killPids).mockReset();
+    vi.mocked(processInfo).mockImplementation((pid: number) => live.find((p) => p.pid === pid && !ended.includes(pid)));
+    ended = [];
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (signal === 0) {
+        if (pid === process.pid) return true;
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      ended.push(pid);
+      return true;
+    });
+    osState.platform = "win32";
+    rmSync(cfg.serverProfilePath, { recursive: true, force: true });
+  });
+  afterEach(() => {
+    vi.mocked(process.kill).mockRestore();
+    live = [];
+    vi.mocked(processInfo).mockImplementation((pid) => ({ pid, ppid: 1, cmd: `"${spawned.exe}" -x`, created: spawned.created ?? 1_761_890_000_000 }));
+    vi.mocked(serverProcesses).mockImplementation(() => []);
+    vi.mocked(isAlive).mockImplementation(() => false);
+    rmSync(PROC_WATCH_DIR, { recursive: true, force: true });
+  });
+
+  it("L9: server start writes the record with this MCP's NET API port", async () => {
+    await h({ action: "start" });
+    expect(JSON.parse(readFileSync(join(cfg.serverProfilePath, INSTANCE_FILE), "utf-8")).netApiPort).toBe(PORT);
+  });
+
+  it("T1, I11: server start writes created equal to the creation time the spawn read; with the read failed there is no created key and every other field is as before", async () => {
+    await h({ action: "start" });
+    const file = join(cfg.serverProfilePath, INSTANCE_FILE);
+    const { created, startedAt: _s, ...rest } = JSON.parse(readFileSync(file, "utf-8"));
+    expect(created).toBe(spawned.created);
+    expect(rest).toMatchObject({ kind: "server", name: "default", pid: 424242, ownerPid: OWNER.pid, ownerStartedAt: OWNER.startedAt, profileDir: cfg.serverProfilePath, netApiPort: PORT });
+    const read = spawned.created;
+    spawned.created = undefined;
+    try {
+      rmSync(file);
+      await h({ action: "start" });
+    } finally {
+      spawned.created = read;
+    }
+    const failed = JSON.parse(readFileSync(file, "utf-8"));
+    expect("created" in failed).toBe(false);
+    expect(failed).toMatchObject(rest);
+  });
+
+  it("L1, L2, L3: a bulk adopt names the orphan of this lane with its PID and ends nothing, and names the others as left alone", async () => {
+    const procs = [orphan(21, "mine", PORT), orphan(22, "w1", 5775), orphan(23, "old")];
+    serve(procs);
+    for (const force of [false, true]) {
+      const r = await h({ action: "stop", adoptOrphans: true, force, graceSec: 0 });
+      expect(killed()).toEqual([]);
+      expect(killPids).not.toHaveBeenCalled();
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toContain("No server started by this MCP is running.\nNot ended (a process of an ended MCP session): mine (pid 21). End it by hand.");
+      expect(r.content[0].text).not.toContain("Stopped");
+      expect(r.content[0].text).toContain("\nLeft alone (adoptOrphans): orphan(s) from another lane (pid 22); orphan(s) with no lane in the record (pid 23).");
+    }
+    expect(existsSync(join(cfg.serverProfilePath, "mine", INSTANCE_FILE))).toBe(true);
+  });
+
+  it("without adoptOrphans nothing is ended and no Left alone line is added", async () => {
+    serve([orphan(21, "mine", PORT), orphan(22, "w1", 5775)]);
+    const r = await h({ action: "stop", graceSec: 0 });
+    expect(killed()).toEqual([]);
+    expect(r.content[0].text).not.toContain("Left alone");
+  });
+
+  it("L5, L6, L7: a named orphan of another lane or with no lane is refused, one of this lane is named and never ended", async () => {
+    serve([orphan(21, "mine", PORT), orphan(22, "w1", 5775), orphan(23, "old")]);
+    for (const adoptOrphans of [false, true]) {
+      const other = await h({ action: "stop", instance: "w1", adoptOrphans, graceSec: 0 });
+      expect(other.isError).toBe(true);
+      expect(other.content[0].text).toContain('Instance "w1" was started on another lane (NET API port 5775). Not stopped.');
+      expect(other.content[0].text).not.toContain("Pass adoptOrphans=true");
+    }
+    const none = await h({ action: "stop", instance: "old", adoptOrphans: true, graceSec: 0 });
+    expect(none.content[0].text).toContain('Instance "old" has no lane in its launch record (written before lane scoping). Not stopped.');
+    expect((await h({ action: "stop", instance: "mine", graceSec: 0 })).content[0].text).toContain("Stop never ends it; pass adoptOrphans=true to have it named, and end it by hand.");
+    expect(killed()).toEqual([]);
+    const named = await h({ action: "stop", instance: "mine", adoptOrphans: true, force: true, graceSec: 0 });
+    expect(named.content[0].text).toContain("Not ended (a process of an ended MCP session): mine (pid 21). End it by hand.");
+    expect(killed()).toEqual([]);
+  });
+
+  it("L11: a stop of orphans removes no record and leaves every record as written", async () => {
+    serve([orphan(21, "a", PORT), orphan(22, "b", PORT)]);
+    const files = ["a", "b"].map((n) => join(cfg.serverProfilePath, n, INSTANCE_FILE));
+    const before = files.map((f) => readFileSync(f));
+    await h({ action: "stop", adoptOrphans: true, force: true, graceSec: 0 });
+    expect(killed()).toEqual([]);
+    expect(files.map((f, i) => readFileSync(f).equals(before[i]))).toEqual([true, true]);
   });
 });

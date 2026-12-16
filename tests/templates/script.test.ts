@@ -163,7 +163,7 @@ describe("generateScript", () => {
       className: "TAG_GameMode",
       scriptType: "gamemode",
     });
-    expect(code).toContain("class TAG_GameMode : SCR_BaseGameMode");
+    expect(code).toContain("class TAG_GameModeClass : SCR_BaseGameModeClass\n{\n}\n\nclass TAG_GameMode : SCR_BaseGameMode");
     expect(code).toContain("override void OnGameStart()");
     expect(code).toContain("override void OnPlayerConnected(int playerId)");
     expect(code).toContain("override void OnPlayerSpawned(int playerId, IEntity controlledEntity)");
@@ -206,7 +206,7 @@ describe("generateScript", () => {
       scriptType: "basic",
     });
     expect(code).toContain("class TAG_Helper");
-    expect(code).not.toContain(" : "); // no parent
+    expect(code).not.toContain(" : ");
   });
 
   it("generates basic class with parent", () => {
@@ -225,6 +225,18 @@ describe("generateScript", () => {
       description: "A test class",
     });
     expect(code).toContain("// A test class");
+  });
+
+  it("keeps every line of a multi-line description in a comment", () => {
+    const code = generateScript({ className: "TAG_ScoreTracker", scriptType: "component", description: "Tracks player scores.\r\nResets each round." });
+    expect(code.split("class ")[0].split("\n").filter((l) => l.trim() && !l.startsWith("//") && !l.startsWith("["))).toEqual([]);
+    expect(code).toContain("// Resets each round.");
+  });
+
+  it("gives new methods a return that fits their type past modifiers", () => {
+    const code = generateScript({ className: "TAG_X", scriptType: "component", newMethods: ["protected void Reset()", "private bool IsReady()"] });
+    expect(code.split("protected void Reset()")[1].split("\n  }")[0]).not.toContain("return");
+    expect(code.split("private bool IsReady()")[1].split("\n  }")[0]).toContain("return false;");
   });
 
   it("ends with newline", () => {
@@ -249,7 +261,6 @@ describe("dynamic parent method resolution", () => {
     });
     expect(code).toContain("OnItemAdded");
     expect(code).toContain("OnItemRemoved");
-    // Should NOT contain default component methods when dynamic methods are provided
     expect(code).not.toContain("EOnInit");
   });
 
@@ -272,7 +283,6 @@ describe("extractParamNames with default values", () => {
       methods: ["override void OnInit(IEntity owner = null)"],
     });
     expect(code).toContain("super.OnInit(owner)");
-    // super call should use param name, not default value
     expect(code).not.toContain("super.OnInit(null)");
   });
 

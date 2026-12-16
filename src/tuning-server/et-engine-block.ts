@@ -1,23 +1,15 @@
 import { ENGINE_FIELD_KEYS, type EngineFields } from "./engine-conf.js";
 
-/** Inclusive 0-based line indices of a `{ ... }` block. */
 export interface BlockRange {
   openLine: number;
   closeLine: number;
 }
 
 export interface EngineBlockLocation extends BlockRange {
-  /** The `"{GUID}path.conf"` after `:` on the header line, if the block references a config. */
   inheritance?: string;
-  /** Leading whitespace that field lines inside this block use. */
   fieldIndent: string;
 }
 
-/**
- * Net brace depth change for one line, ignoring braces inside quoted strings.
- * Essential: GUIDs are written `"{CEA5458AC6B97274}path"` and would otherwise
- * be counted as nesting.
- */
 export function countUnquotedBraces(line: string): number {
   let depth = 0;
   let inString = false;
@@ -34,7 +26,6 @@ export function countUnquotedBraces(line: string): number {
   return depth;
 }
 
-/** Index of the first line that opens the document's root block. */
 export function findRootOpenLine(lines: string[]): number {
   for (let i = 0; i < lines.length; i++) {
     if (countUnquotedBraces(lines[i]) > 0) return i;
@@ -42,11 +33,6 @@ export function findRootOpenLine(lines: string[]): number {
   return -1;
 }
 
-/**
- * Find a direct child block of the given parent whose first whitespace-separated
- * token equals `firstToken`. Only lines at the parent's immediate nesting level
- * are considered, so a matching name deeper in the tree is ignored.
- */
 export function findChildBlock(
   lines: string[],
   parent: BlockRange,
@@ -72,10 +58,6 @@ export function findChildBlock(
   return null;
 }
 
-/**
- * Locate `components -> VehicleWheeledSimulation -> Simulation -> Engine`.
- * Returns null if any level is absent: callers must never create the structure.
- */
 export function findEngineBlock(text: string): EngineBlockLocation | null {
   const lines = text.split(/\r?\n/);
   const rootOpen = findRootOpenLine(lines);
@@ -93,7 +75,6 @@ export function findEngineBlock(text: string): EngineBlockLocation | null {
   if (!components) return null;
   const sim0 = findChildBlock(lines, components, "VehicleWheeledSimulation");
   if (!sim0) return null;
-  // Header line reads `Simulation Wheeled "{GUID}" {`, so the first token is "Simulation".
   const sim = findChildBlock(lines, sim0, "Simulation");
   if (!sim) return null;
   const engine = findChildBlock(lines, sim, "Engine");
@@ -103,8 +84,6 @@ export function findEngineBlock(text: string): EngineBlockLocation | null {
   const refMatch = /:\s*"([^"]+)"/.exec(header);
   const headerIndent = /^(\s*)/.exec(header)![1];
 
-  // Prefer the indentation an existing field line already uses; otherwise go one
-  // level deeper than the header (these files indent one space per level).
   let fieldIndent = headerIndent + " ";
   for (let i = engine.openLine + 1; i < engine.closeLine; i++) {
     if (lines[i].trim() !== "") {
@@ -121,10 +100,8 @@ export function findEngineBlock(text: string): EngineBlockLocation | null {
   };
 }
 
-/** Matches `  MaxPower 53`: a bare key followed by a single numeric value. */
 const FIELD_LINE_RE = /^(\s*)([A-Za-z][A-Za-z0-9_]*)\s+(-?\d+(?:\.\d+)?)\s*$/;
 
-/** Read whichever of the 9 known fields are written directly inside the block. */
 export function readEngineFieldsFromBlock(
   text: string,
   loc: BlockRange
@@ -145,14 +122,6 @@ export function readEngineFieldsFromBlock(
   return found;
 }
 
-/**
- * The prefab this .et inherits from, taken from the root header line
- * `Vehicle : "{GUID}Prefabs/.../Parent.et" {`. Returns the raw reference
- * including the GUID braces, or null for a root prefab with no parent.
- *
- * This is how a vehicle's real defaults are reached: a prefab stores only what
- * differs from its parent, so any field absent here is defined further up.
- */
 export function findParentReference(text: string): string | null {
   const lines = text.split(/\r?\n/);
   const rootOpen = findRootOpenLine(lines);

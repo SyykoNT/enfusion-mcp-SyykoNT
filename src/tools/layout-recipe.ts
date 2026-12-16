@@ -1,12 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { actionArg } from "../utils/action-arg.js";
+import { existsSync } from "node:fs";
+import { writeNewFiles } from "../utils/write-new-files.js";
 import { resolve, join } from "node:path";
 import type { Config } from "../config.js";
 import { generateLayoutTree } from "../templates/layout.js";
 import { uiRecipeLoader } from "../templates/ui-recipe-loader.js";
 import { renderRecipe } from "../templates/ui-recipe.js";
-import { validateFilename } from "../utils/safe-path.js";
+import { assertWritable, validateFilename } from "../utils/safe-path.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
 
 export function registerLayoutRecipe(server: McpServer, config: Config): void {
@@ -14,12 +16,10 @@ export function registerLayoutRecipe(server: McpServer, config: Config): void {
     "layout_recipe",
     {
       description:
-        "Generate a UI layout (.layout) from a proven blueprint recipe (extracted from real Arma Reforger HUDs). Use action 'list' to see available recipes (status_hud, timer_hud, icon_overlay, progress_hud, info_panel, ...) and their parameters, then action 'create' with a recipe id + name + params to write a production-shaped layout. Prefer this over layout_create when a blueprint fits.",
+        "Default action: list. Generate a UI layout (.layout) from a proven blueprint recipe (extracted from real Arma Reforger HUDs). Use action 'list' to see available recipes (status_hud, timer_hud, icon_overlay, progress_hud, info_panel, ...) and their parameters, then action 'create' with a recipe id + name + params to write a production-shaped layout. Prefer this over layout_create when a blueprint fits.",
       inputSchema: {
-        action: z
-          .enum(["list", "create"])
-          .optional()
-          .describe("'list' shows available recipes; 'create' (default) writes a layout from a recipe."),
+        action: actionArg(["list", "create"], "list")
+          .describe("'list' (default) shows available recipes; 'create' writes a layout from a recipe."),
         recipe: z
           .string()
           .optional()
@@ -44,7 +44,7 @@ export function registerLayoutRecipe(server: McpServer, config: Config): void {
     },
     async ({ action, recipe, name, params, projectPath, modName }) => {
       try {
-        if ((action ?? "create") === "list") {
+        if (action === "list") {
           const recipes = uiRecipeLoader.listRecipes();
           if (recipes.length === 0) {
             return {
@@ -52,14 +52,13 @@ export function registerLayoutRecipe(server: McpServer, config: Config): void {
             };
           }
           const lines = recipes.map(
-            (r) => `- ${r.id} (${r.category}) — ${r.name}: ${r.description}\n    params: ${r.params.join(", ") || "(none)"}`
+            (r) => `- ${r.id} (${r.category}), ${r.name}: ${r.description}\n    params: ${r.params.join(", ") || "(none)"}`
           );
           return {
             content: [{ type: "text", text: `Available UI recipes:\n\n${lines.join("\n")}` }],
           };
         }
 
-        // create
         if (!recipe) {
           return {
             content: [{ type: "text", text: "Error: 'recipe' is required for create. Use action 'list' to see options." }],
@@ -89,9 +88,9 @@ export function registerLayoutRecipe(server: McpServer, config: Config): void {
         if (!("error" in target)) {
           const targetDir = resolve(target.dir, rendered.subdirectory);
           const targetPath = join(targetDir, `${name}.layout`);
-          mkdirSync(targetDir, { recursive: true });
 
-          if (existsSync(targetPath)) {
+          if (config.profile === undefined && existsSync(targetPath)) {
+            assertWritable(config, target.dir, targetPath);
             return {
               content: [{
                 type: "text",
@@ -100,7 +99,7 @@ export function registerLayoutRecipe(server: McpServer, config: Config): void {
             };
           }
 
-          writeFileSync(targetPath, content, "utf-8");
+          await writeNewFiles(config, target.dir, [{ path: targetPath, content: content }]);
           return {
             content: [{
               type: "text",

@@ -12,7 +12,6 @@ describe("generatePrefab", () => {
   it("generates spawnpoint prefab as an SCR_SpawnPoint entity", () => {
     const text = generatePrefab({ name: "MySpawn", prefabType: "spawnpoint" });
     const node = parse(text);
-    // SCR_SpawnPoint is the entity class, not a component
     expect(node.type).toBe("SCR_SpawnPoint");
     expect(node.inheritance).toBe("Prefabs/MP/Spawning/SpawnPoint_Base.et");
   });
@@ -23,7 +22,6 @@ describe("generatePrefab", () => {
     expect(node.type).toBe("SCR_ChimeraCharacter");
     const comps = node.children.find((c) => c.type === "components");
     expect(comps).toBeDefined();
-    // Recipe components should be present (MeshObject, SCR_CharacterAnimationComponent)
     expect(comps!.children.length).toBeGreaterThan(0);
   });
 
@@ -56,7 +54,6 @@ describe("generatePrefab", () => {
     expect(node.type).toBe("GenericEntity");
     const comps = node.children.find((c) => c.type === "components");
     expect(comps).toBeDefined();
-    // Should have recipe override components
     expect(comps!.children.find((c) => c.type === "MeshObject")).toBeDefined();
   });
 
@@ -105,7 +102,6 @@ describe("generatePrefab", () => {
     const node = parse(text);
     const comps = node.children.find((c) => c.type === "components");
     expect(comps).toBeDefined();
-    // Recipe override components should be present
     expect(comps!.children.length).toBeGreaterThan(0);
   });
 
@@ -171,7 +167,6 @@ describe("generatePrefab", () => {
   });
 
   it("a group without ancestry gets no second SCR_CallsignGroupComponent", () => {
-    // PlayableGroup already has one; an empty override block would add a copy with a new ID.
     expect(compsOf(generatePrefab({ name: "T", prefabType: "group" }))).toEqual([]);
   });
 

@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { writeNewFiles } from "../utils/write-new-files.js";
 import { resolve, join } from "node:path";
 import type { Config } from "../config.js";
 import {
@@ -12,10 +13,9 @@ import {
   type WidgetDef,
   type WidgetNode,
 } from "../templates/layout.js";
-import { validateFilename } from "../utils/safe-path.js";
+import { assertWritable, validateFilename } from "../utils/safe-path.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
 
-// Recursive widget-tree schema for the parent-aware layout API.
 type WidgetNodeInput = {
   type: string;
   name: string;
@@ -179,9 +179,8 @@ export function registerLayoutCreate(server: McpServer, config: Config): void {
           const targetDir = resolve(target.dir, subdir);
           const targetPath = join(targetDir, filename);
 
-          mkdirSync(targetDir, { recursive: true });
-
-          if (existsSync(targetPath)) {
+          if (config.profile === undefined && existsSync(targetPath)) {
+            assertWritable(config, target.dir, targetPath);
             return {
               content: [
                 {
@@ -192,7 +191,7 @@ export function registerLayoutCreate(server: McpServer, config: Config): void {
             };
           }
 
-          writeFileSync(targetPath, content, "utf-8");
+          await writeNewFiles(config, target.dir, [{ path: targetPath, content: content }]);
 
           return {
             content: [

@@ -14,7 +14,6 @@ export function validateGraph(
   const issues: ValidationIssue[] = [];
 
   for (const sheet of agf.sheets) {
-    // V04: Duplicate node names
     const namesSeen = new Set<string>();
     for (const node of sheet.nodes) {
       if (namesSeen.has(node.name)) {
@@ -23,7 +22,6 @@ export function validateGraph(
       namesSeen.add(node.name);
     }
 
-    // V05: Orphan nodes
     const allChildRefs = new Set<string>();
     for (const node of sheet.nodes) {
       for (const child of node.children) allChildRefs.add(child);
@@ -38,12 +36,10 @@ export function validateGraph(
     }
 
     for (const node of sheet.nodes) {
-      // StateMachine checks
       if (node.type === "AnimSrcNodeStateMachine") {
         const states = (node.properties.states ?? []) as Array<Record<string, unknown>>;
         const transitions = (node.properties.transitions ?? []) as Array<Record<string, unknown>>;
 
-        // V03: No catch-all state
         if (states.length > 0) {
           const lastState = states[states.length - 1];
           if (lastState.startCondition !== "1") {
@@ -52,13 +48,11 @@ export function validateGraph(
         }
 
         for (const t of transitions) {
-          // V01: Integer Duration
           const dur = t.duration as string | null;
           if (dur !== null && dur !== undefined && /^\d+$/.test(dur)) {
             issues.push({ id: "V01", severity: "error", message: `Transition "${t.from} -> ${t.to}": Duration is integer (${dur}) -- must be decimal (${dur}.0)` });
           }
 
-          // V02: Missing PostEval
           const cond = (t.condition as string) ?? "";
           if (!t.postEval && POST_EVAL_FUNCTIONS.some(fn => cond.includes(fn))) {
             const fn = POST_EVAL_FUNCTIONS.find(fn => cond.includes(fn));
@@ -66,7 +60,6 @@ export function validateGraph(
           }
         }
 
-        // V12: State Time mode mismatch
         for (const state of states) {
           const childName = state.child as string | null;
           if (childName && state.timeMode) {
@@ -84,7 +77,6 @@ export function validateGraph(
         }
       }
 
-      // V08: 2-part Source format
       if (node.type === "AnimSrcNodeSource") {
         const src = node.properties.source as string | undefined;
         if (src) {
@@ -95,7 +87,6 @@ export function validateGraph(
         }
       }
 
-      // V09: $Time in ProcTransform
       if (node.type === "AnimSrcNodeProcTransform") {
         const boneItems = (node.properties.boneItems ?? []) as Array<Record<string, unknown>>;
         for (const bi of boneItems) {
@@ -106,7 +97,6 @@ export function validateGraph(
         }
       }
 
-      // V11: BlendN threshold order
       if (node.type === "AnimSrcNodeBlendN") {
         const thresholds = (node.properties.thresholds ?? []) as string[];
         const nums = thresholds.map(Number);
@@ -120,9 +110,7 @@ export function validateGraph(
     }
   }
 
-  // Cross-reference checks (require AGR)
   if (agr) {
-    // V06: DefaultRunNode mismatch
     if (agr.defaultRunNode) {
       const allQueueNames = agf.sheets.flatMap(s => s.nodes.filter(n => n.type === "AnimSrcNodeQueue").map(n => n.name));
       if (!allQueueNames.includes(agr.defaultRunNode)) {
@@ -130,7 +118,6 @@ export function validateGraph(
       }
     }
 
-    // V07: AGF not registered in AGR
     if (agfPath) {
       const agfBasename = agfPath.replace(/\\/g, "/").split("/").pop() ?? agfPath;
       const registered = agr.agfReferences.some(ref => ref.replace(/\\/g, "/").split("/").pop() === agfBasename);
@@ -139,7 +126,6 @@ export function validateGraph(
       }
     }
 
-    // V10: IK chain mismatch
     const agrChainNames = new Set(agr.ikChains.map(c => c.name));
     for (const sheet of agf.sheets) {
       for (const node of sheet.nodes) {
@@ -156,7 +142,6 @@ export function validateGraph(
     }
   }
 
-  // V13: Unmapped Source animation (requires ASI)
   if (asi) {
     for (const sheet of agf.sheets) {
       for (const node of sheet.nodes) {

@@ -3,10 +3,12 @@ import { z } from "zod";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import type { Config } from "../config.js";
-import { findGproj, myGamesDir } from "../utils/game-paths.js";
+import { findGproj, myGamesDir, resolveAddonDir } from "../utils/game-paths.js";
+import { stripGuid } from "../formats/config-override.js";
+import { addonForm } from "../utils/path-forms.js";
+import { buildStack } from "../pak/stack.js";
 import { workbenchProfileDir } from "../workbench/cli.js";
 
-/** The header .conf (as the {GUID}path the tool's picker stores) whose World is this .ent, searched under the addon's Missions folder. */
 export function findMissionHeader(worldFile: string): { header?: string; addon?: string } {
   let addon = dirname(worldFile);
   while (!findGproj(addon) && dirname(addon) !== addon) addon = dirname(addon);
@@ -30,15 +32,8 @@ export function findMissionHeader(worldFile: string): { header?: string; addon?:
   return { addon };
 }
 
-/**
- * Profile names the Dedicated Server Tool passes, from Workbench's settings dump (`ScriptTools\SCR_DedicatedServerPlugin=` line).
- * The dump leaves out strings at their default: a missing m_sProfile is "" (no -profile), a missing peer Profile is "PeerPlugin".
- * Peers are numbered as the plugin does: enabled ones only, from 1, each `<its own Profile><n>`; a peer with Profile "" gets no -profile
- * (it writes to the default client profile, source "game"), so it has no folder here.
- */
 export function dstProfiles(dump: string): { server: string; peers: string[] } {
   const line = dump.match(/^ScriptTools\\SCR_DedicatedServerPlugin=(.*)$/m)?.[1] ?? "";
-  // The dump escapes inside each quoted part: \" for a quote and \\ for a backslash (paths read C:\\Users\\...).
   const parts = [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replace(/\\(.)/g, "$1").trim());
   let server = "";
   const peers: string[] = [];
@@ -57,16 +52,10 @@ export function dstProfiles(dump: string): { server: string; peers: string[] } {
   return { server, peers };
 }
 
-/**
- * Profile folders of the Dedicated Server Tool's last setup: the server's, and each enabled peer's that exists.
- * A relative -profile lands in <Documents>\My Games\<name> (GI-14 probe, server log FileSystem lines); peers assumed the same (unverified).
- * Workbench writes the settings dump itself, so a change in the tool shows here once Workbench has saved its settings.
- */
 export function dstProfileDirs(config: Config, myGames = myGamesDir): { server?: string; peers: string[]; settings: string } {
   const settings = join(workbenchProfileDir(config), "profile", "wbSettingsDump.ini");
   const p = dstProfiles(existsSync(settings) ? readFileSync(settings, "utf-8") : "");
   let mg: string | undefined;
-  // These names lead to log roots: one that climbs out with ".." is dropped.
   const at = (name: string) =>
     name.split(/[\\/]/).includes("..") ? undefined : isAbsolute(name) ? name : join((mg ??= myGames()), name);
   return { server: p.server ? at(p.server) : undefined, peers: p.peers.map(at).filter((d): d is string => !!d && existsSync(d)), settings };
@@ -79,8 +68,23 @@ export interface ParamsArgs {
   modsFolder?: string;
 }
 
-/** The Dedicated Server Tool fields as the guide [p15-p16] fills them, with this PC's paths. */
-export function serverParams(a: ParamsArgs, config: Pick<Config, "serverPath" | "gamePath">, myGames = myGamesDir): string {
+export function worldFile(world: string, config: Partial<Config>): string {
+  const projectPath = config.projectPath ?? "";
+  const named = addonForm(stripGuid(world));
+  if (!named.addon) return isAbsolute(named.path) ? named.path : join(projectPath, named.path);
+  let dir = resolveAddonDir(projectPath, named.addon);
+  if (!dir) {
+    try {
+      const top = buildStack(config as Config, named.addon).layers.at(-1);
+      if (top?.kind === "loose") dir = top.root;
+    } catch {
+      dir = null;
+    }
+  }
+  return join(dir ?? join(projectPath, named.addon), named.path);
+}
+
+export function serverParams(a: ParamsArgs, config: Pick<Config, "serverPath" | "gamePath"> & Partial<Config>, myGames = myGamesDir): string {
   const games = a.documentsFolder ? join(a.documentsFolder, "My Games") : myGames();
   const workbench = join(games, "ArmaReforgerWorkbench");
   const projects = a.projectsFolder || join(workbench, "Projects");
@@ -89,8 +93,9 @@ export function serverParams(a: ParamsArgs, config: Pick<Config, "serverPath" | 
 
   let header = "leave empty unless you test a mission: pass world to look up its header";
   if (a.world) {
-    const h = findMissionHeader(a.world);
-    header = h.header ?? (h.addon ? `none in ${join(h.addon, "Missions")} names this world: run Lobby plugin 6 first` : `no .gproj above ${a.world}`);
+    const file = worldFile(a.world, config);
+    const h = findMissionHeader(file);
+    header = h.header ?? (h.addon ? `none in ${join(h.addon, "Missions")} names this world: run Lobby plugin 6 first` : `no .gproj above ${file}`);
   }
   return [
     "**Dedicated Server Tool settings** (World Editor with your mission open, Ctrl+Shift+D)",
@@ -115,8 +120,6 @@ export function serverParams(a: ParamsArgs, config: Pick<Config, "serverPath" | 
   ].join("\n");
 }
 
-// Paths go into text the user pastes into Params: absolute, with no quote or line break that would split the line.
-// A comma would split the -addonsDir list (review GI-12 N2).
 const folder = z.string().refine((p) => isAbsolute(p) && !/[",\r\n]/.test(p), "an absolute path without quotes, commas or line breaks");
 
 export function registerServerParams(server: McpServer, config: Config): void {
@@ -128,7 +131,7 @@ export function registerServerParams(server: McpServer, config: Config): void {
         "the Params line (-addonsDir with the Projects and mods folders, -addons), the Mission Header .conf for a world, and the Server and client Diag executables. " +
         "Finds Documents from the Windows shell folder, so a OneDrive or moved Documents folder is right.",
       inputSchema: {
-        world: folder.optional().describe("Absolute path of the mission's .ent; its header .conf is looked up in that addon's Missions folder"),
+        world: z.string().refine((p) => !/[\r\n]/.test(p), "one line").optional().describe("The mission's .ent: absolute, relative to the project path, {GUID}path or $Addon:path; its header .conf is looked up in that addon's Missions folder"),
         documentsFolder: folder.optional().describe("Documents folder, if not the Windows one"),
         projectsFolder: folder.optional().describe("Workbench projects folder (default <Documents>\\My Games\\ArmaReforgerWorkbench\\Projects)"),
         modsFolder: folder.optional().describe("Mods folder (default the Workbench addons folder)"),

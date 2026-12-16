@@ -112,8 +112,6 @@ export function parseAgrToStruct(content: string): ParsedAgr {
   return { variables, commands, ikChains, boneMasks, globalTags, defaultRunNode, agfReferences, astReference };
 }
 
-// --- AGF Parser ---
-
 function findAllNodes(text: string): Array<{ type: string; name: string; body: string }> {
   const results: Array<{ type: string; name: string; body: string }> = [];
   const openRe = /^[ \t]*(AnimSrcNode\w+)[ \t]+"?([^"\s{][^{]*?)"?[ \t]*\{[ \t]*$/gm;
@@ -131,15 +129,12 @@ function findAllNodes(text: string): Array<{ type: string; name: string; body: s
     }
     const body = text.slice(openBrace + 1, i - 1);
     results.push({ type, name, body });
-    // Skip past the extracted body so nested AnimSrcNode* blocks are not
-    // reported as top-level nodes (they are parsed via parseNodeProperties).
     openRe.lastIndex = i;
   }
   return results;
 }
 
 function parseQueueItems(body: string): ParsedQueueItem[] {
-  // Queue items have no name — use a regex that matches the nameless block pattern
   const items: ParsedQueueItem[] = [];
   const re = /^[ \t]*AnimSrcNodeQueueItem[ \t]*\{[ \t]*$/gm;
   let match: RegExpExecArray | null;
@@ -204,7 +199,6 @@ function parseTransitions(body: string): ParsedTransition[] {
 }
 
 function parseBoneItems(body: string): ParsedBoneItem[] {
-  // Bone items use GUID-style names like "{A1B2}" that extractBlocks can't match
   const results: ParsedBoneItem[] = [];
   const re = /^[ \t]*AnimSrcNodeProcTrBoneItem[ \t]+.*\{[ \t]*$/gm;
   let match: RegExpExecArray | null;
@@ -238,7 +232,6 @@ function parseNodeProperties(type: string, body: string): { properties: Record<s
   const children: string[] = [];
   const properties: Record<string, unknown> = {};
 
-  // Generic child extraction for all node types
   const child = extractProp(body, "Child");
   if (child) children.push(child);
 
@@ -286,7 +279,6 @@ function parseNodeProperties(type: string, body: string): { properties: Record<s
       properties.isCyclic = extractProp(body, "IsCyclic") === "1";
       const thresholds = extractProp(body, "Thresholds");
       if (thresholds) properties.thresholds = thresholds;
-      // BlendN children are Child0..ChildN
       for (let ci = 0; ci < 32; ci++) {
         const c = extractProp(body, `Child${ci}`);
         if (c) children.push(c);
@@ -365,7 +357,6 @@ function parseNodeProperties(type: string, body: string): { properties: Record<s
       break;
     }
     default:
-      // Generic: no specific property extraction beyond Child (already done above)
       break;
   }
 
@@ -388,8 +379,6 @@ export function parseAgfToStruct(content: string): ParsedAgf {
   return { sheets };
 }
 
-// --- AST Parser ---
-
 export function parseAstToStruct(content: string): ParsedAst {
   const groups: ParsedAnimGroup[] = extractBlocks(content, "AnimSetTemplateSource_AnimationGroup")
     .map(({ name, body }) => ({
@@ -399,8 +388,6 @@ export function parseAstToStruct(content: string): ParsedAst {
     }));
   return { groups };
 }
-
-// --- ASI Parser ---
 
 export function parseAsiToStruct(content: string): ParsedAsi {
   const mappings: ParsedAsiMapping[] = [];
@@ -428,8 +415,6 @@ export function parseAsiToStruct(content: string): ParsedAsi {
 
   return { mappings };
 }
-
-// --- AW Parser ---
 
 export function parseAwToStruct(content: string): ParsedAw {
   const animGraph = extractProp(content, "AnimGraph");

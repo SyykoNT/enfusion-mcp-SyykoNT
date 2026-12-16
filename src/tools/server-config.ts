@@ -1,9 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { writeFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { writeNewFiles } from "../utils/write-new-files.js";
 import { resolve } from "node:path";
 import type { Config } from "../config.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
+import { assertWritable } from "../utils/safe-path.js";
 import { generateServerConfig } from "../templates/server-config.js";
 
 export function registerServerConfig(
@@ -99,7 +101,8 @@ export function registerServerConfig(
         if (!("error" in target)) {
           const targetPath = resolve(target.dir, "server.json");
 
-          if (existsSync(targetPath)) {
+          if (config.profile === undefined && existsSync(targetPath)) {
+            assertWritable(config, target.dir, targetPath);
             return {
               content: [
                 {
@@ -110,7 +113,7 @@ export function registerServerConfig(
             };
           }
 
-          writeFileSync(targetPath, content, "utf-8");
+          await writeNewFiles(config, target.dir, [{ path: targetPath, content: content }]);
 
           return {
             content: [

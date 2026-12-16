@@ -6,15 +6,22 @@ on:
   pull_request:
     branches: [syyko/dev]
   workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-        node-version: [20, 22]
+      matrix: >-
+        ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          && '{"os":["windows-latest","ubuntu-latest"],"node-version":[20,22]}'
+          || '{"os":["ubuntu-latest"],"node-version":[22]}') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +32,6 @@ jobs:
 
       - run: npm ci
 
-      # Two steps, not one line with &&: Windows PowerShell 5.1 has no &&.
       - run: node scripts/build-info.mjs
 
       - run: npx tsc -p tsconfig.build.json

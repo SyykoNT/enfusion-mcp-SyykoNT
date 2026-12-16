@@ -14,7 +14,8 @@
       "className": "{PREFIX}_ScoringSystem",
       "scriptType": "component",
       "parentClass": "ScriptComponent",
-      "methods": ["void AddScore(int playerId, int points)", "int GetScore(int playerId)", "int GetWinningPlayer()"],
+      "methods": [],
+      "newMethods": ["void AddScore(int playerId, int points)", "int GetScore(int playerId)", "int GetWinningPlayer()"],
       "description": "Score tracking component for the game mode"
     }
   ],

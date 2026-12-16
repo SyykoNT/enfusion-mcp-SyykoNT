@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -7,17 +8,17 @@ import type { z } from "zod";
 import { loadConfig } from "../../src/config.js";
 import { registerScenarioCreate, parentWorldHas, readParentWorld } from "../../src/tools/scenario-create.js";
 import { resolveWorldRef } from "../../src/templates/scenario.js";
+import { helper } from "../../src/watchdog/win-helper.js";
 
-// Lets one test fail a late write to check the rollback; every other write goes through.
 const failOn = vi.hoisted(() => ({ suffix: "" }));
 vi.mock("node:fs", async (orig) => {
   const fs = await orig<typeof import("node:fs")>();
   return {
     ...fs,
-    writeFileSync: ((p: string, ...rest: unknown[]) => {
-      if (failOn.suffix && String(p).endsWith(failOn.suffix)) throw new Error("disk full");
-      return (fs.writeFileSync as (...a: unknown[]) => void)(p, ...rest);
-    }) as typeof fs.writeFileSync,
+    openSync: ((p, ...rest) => {
+      if (failOn.suffix && String(p).endsWith(failOn.suffix) && rest[0] !== "r") throw new Error("disk full");
+      return fs.openSync(p, ...rest);
+    }) as typeof fs.openSync,
   };
 });
 
@@ -43,14 +44,14 @@ const args = (projectPath: string) => ({
 });
 
 describe("scenario_create_conflict input docs", () => {
-  it("describes suppliesIncome as HQ income and names m_iRegularSuppliesIncomeBase for other bases (B-107)", () => {
+  it("describes suppliesIncome as HQ income and names m_iRegularSuppliesIncomeBase for other bases", () => {
     const d = schema.suppliesIncome.description!;
     expect(d).toContain("HQs");
     expect(d).toContain("m_iRegularSuppliesIncomeBase");
     expect(d).not.toContain("contested bases");
   });
 
-  it("states when regular bases and the radio extra get income, and that the tool writes no auto regeneration flag (B-108)", () => {
+  it("states when regular bases and the radio extra get income, and that the tool writes no auto regeneration flag", () => {
     const d = schema.suppliesIncome.description!;
     expect(d).toContain("HQs and supply hubs");
     expect(d).toMatch(/Regular bases use m_iRegularSuppliesIncomeBase .* only while m_bSuppliesAutoRegenerationEnabled is on/);
@@ -100,7 +101,7 @@ describe("scenario_create_conflict world files", () => {
     expect(meta).toContain("ENTResourceClass HEADLESS : PC");
   });
 
-  it("points the header at the sub-scene, gives the .conf its own .meta and names the header as {GUID}path (B-066)", async () => {
+  it("points the header at the sub-scene, gives the .conf its own .meta and names the header as {GUID}path", async () => {
     const dir = addon("A0");
     const r = await create(args(dir));
     const worldGuid = /Name "\{([0-9A-F]{16})\}Worlds\/ScnT\.ent"/.exec(readFileSync(join(dir, "Worlds", "ScnT.ent.meta"), "utf-8"))![1];
@@ -117,12 +118,13 @@ describe("scenario_create_conflict world files", () => {
     mkdirSync(join(dir, "Missions"));
     writeFileSync(join(dir, "Missions", "ScnT.conf.meta"), "keep");
     const r = await create(args(dir));
-    expect(r.content[0].text).toMatch(/^Files already exist: Missions\/ScnT\.conf\.meta/);
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`File already exists: ${join(dir,"Missions","ScnT.conf.meta")}`);
     expect(readFileSync(join(dir, "Missions", "ScnT.conf.meta"), "utf-8")).toBe("keep");
     expect(existsSync(join(dir, "Missions", "ScnT.conf"))).toBe(false);
   });
 
-  it("prints both metas, carrying the header's World GUID, when it writes nothing (B-105)", async () => {
+  it("prints both metas, carrying the header's World GUID, when it writes nothing", async () => {
     const dir = addon("A0c");
     mkdirSync(join(dir, "Worlds"));
     writeFileSync(join(dir, "Worlds", "ScnT.ent.meta"), "keep");
@@ -141,23 +143,33 @@ describe("scenario_create_conflict world files", () => {
     mkdirSync(join(dir, "Worlds"));
     writeFileSync(join(dir, "Worlds", "ScnT.ent.meta"), "keep");
     const r = await create(args(dir));
-    expect(r.content[0].text).toMatch(/^Files already exist: Worlds\/ScnT\.ent\.meta/);
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain(`File already exists: ${join(dir,"Worlds","ScnT.ent.meta")}`);
     expect(readFileSync(join(dir, "Worlds", "ScnT.ent.meta"), "utf-8")).toBe("keep");
     expect(existsSync(join(dir, "Worlds", "ScnT.ent"))).toBe(false);
     expect(existsSync(join(dir, "Missions", "ScnT.conf"))).toBe(false);
-    expect(readdirSync(join(dir, "Worlds", "ScnT_Layers"))).toEqual([]);
+    expect(existsSync(join(dir, "Worlds", "ScnT_Layers"))).toBe(false);
   });
 
-  it("rolls the .ent.meta back when a later write fails", async () => {
+  it("leaves the .ent.meta and earlier files when a later create fails over stdio", async () => {
     const dir = addon("A3");
+    const native = helper.createFile;
     failOn.suffix = "Defenders.layer";
-    const r = await create(args(dir));
-    failOn.suffix = "";
+    const spy = vi.spyOn(helper,"createFile").mockImplementation(async (path, bytes, check) => {
+      if (!path.endsWith(failOn.suffix)) return native(path,bytes,check);
+      check();
+      return {created:false,dev:null,ino:null,error:"disk full"};
+    });
+    let r;
+    try { r = await create(args(dir)); }
+    finally { failOn.suffix = ""; spy.mockRestore(); }
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toContain("disk full");
-    expect(existsSync(join(dir, "Worlds", "ScnT.ent.meta"))).toBe(false);
-    expect(existsSync(join(dir, "Worlds", "ScnT.ent"))).toBe(false);
-    expect(existsSync(join(dir, "Missions", "ScnT.conf.meta"))).toBe(false);
+    for (const path of [join(dir,"Worlds","ScnT.ent.meta"),join(dir,"Worlds","ScnT.ent"),join(dir,"Missions","ScnT.conf.meta")]) {
+      expect(readFileSync(path,"utf8").length).toBeGreaterThan(0);
+      expect(r.content[0].text).toContain(`file ${path}: created by this call, left in place;`);
+    }
+    expect(existsSync(join(dir,"Worlds","ScnT_Layers","Defenders.layer"))).toBe(false);
   });
 
   it("cleans up", () => {
@@ -165,7 +177,7 @@ describe("scenario_create_conflict world files", () => {
   });
 });
 
-describe("scenario_create_conflict parent world (D-044)", () => {
+describe("scenario_create_conflict parent world", () => {
   const root2 = mkdtempSync(join(tmpdir(), "emcp-sc2-"));
   const addon2 = (name: string, files: Record<string, string>): string => {
     const dir = join(root2, name);
@@ -199,7 +211,7 @@ describe("scenario_create_conflict parent world (D-044)", () => {
     expect(r.content[0].text).not.toContain("parent world");
   });
 
-  it("follows the SubScene parent chain: a sub-scene this tool made over a world with the game mode writes neither again (B-041)", async () => {
+  it("follows the SubScene parent chain: a sub-scene this tool made over a world with the game mode writes neither again", async () => {
     const dir = addon2("P4", { "Worlds/Top.ent": "SubScene {\n}\nSCR_GameModeCampaign GameMode1 {\n}\nSCR_CampaignFactionManager FM1 {\n}\nSCR_AIWorld AIWorld1 {\n}" });
     const first = await create({ ...withParent(dir, "{1111111111111111}Worlds/Top.ent"), scenarioName: "Mid" });
     expect(first.isError).toBeUndefined();
@@ -251,7 +263,7 @@ describe("scenario_create_conflict parent world (D-044)", () => {
       "Worlds/C.ent": 'SubScene {\n Parent "{1111111111111111}Worlds/Gone.ent"\n}',
     });
     const read = (n: string) => readParentWorld(config, join(loop, "addon.gproj"), `{1111111111111111}Worlds/${n}.ent`);
-    expect(read("A")?.match(/SubScene/g)).toHaveLength(2); // A and B once each, then the walk ends
+    expect(read("A")?.match(/SubScene/g)).toHaveLength(2);
     expect(parentWorldHas(read("A")!)).toEqual({ gameMode: false, factionManager: false });
     expect(read("C")).toBeNull();
   });

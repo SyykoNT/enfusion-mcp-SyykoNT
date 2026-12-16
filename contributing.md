@@ -44,15 +44,19 @@ If your shell sets `NODE_ENV=production`, npm skips the dev dependencies (TypeSc
 ## Building and testing
 
 ```bash
-node scripts/build-info.mjs && npx tsc -p tsconfig.build.json
+npm run build
 npx vitest run
 ```
 
-Why not `npm run build`: it starts by deleting `dist`. If an MCP client is running the server from this folder, it
-runs the files in `dist`, and deleting them breaks every session that uses it until the build finishes. The
-command above compiles over `dist` instead. The same goes for `npm ci`, which runs the full build through the
-`prepare` script: in a folder a client is using, run `npm ci --ignore-scripts`, then the build command above.
-If your shell also sets `NODE_ENV=production`, that becomes `npm ci --ignore-scripts --include=dev`.
+`npm run build` compiles over `dist` and never deletes it, so it is safe while an MCP client is running the server
+from this folder, provided the dependencies are already installed. A session that is already running can still load
+a newer module the first time it needs one; restart the client to move it to the new build. A type error leaves
+`dist` as it was. Files of deleted or renamed source modules stay in `dist` until `npm run clean`; run that only
+when no client uses this folder. Run `npm ci` and `npm pack` in a separate checkout: `npm ci` replaces
+`node_modules`, and `npm pack` deletes `dist` before it builds.
+
+The code holds no comments, only directives such as `@ts-expect-error`. A test fails on a new comment;
+`npm run check:comments` lists them and `node scripts/check-comments.mjs --fix` removes them.
 
 Some tests need things that are not on every PC (the game install, git, `sh`). They skip themselves when those
 are missing, so a few skipped tests are normal.

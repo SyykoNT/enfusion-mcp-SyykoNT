@@ -1,10 +1,3 @@
-/**
- * EMCP_WB_GetEntity.c - Entity detail retrieval
- *
- * Finds an entity by name or index and returns detailed information.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_GetEntity"
- */
-
 class EMCP_WB_GetEntityRequest : JsonApiStruct
 {
 	string name;
@@ -31,9 +24,10 @@ class EMCP_WB_GetEntityResponse : JsonApiStruct
 	int subScene;
 	int varCount;
 
-	// Properties collected before OnPack
 	ref array<string> m_aVarNames;
 	ref array<string> m_aVarValues;
+	ref array<string> m_aVarOrigins;
+	ref array<int> m_aVarByFlag;
 	ref array<string> m_aComponentClasses;
 
 	void EMCP_WB_GetEntityResponse()
@@ -51,23 +45,25 @@ class EMCP_WB_GetEntityResponse : JsonApiStruct
 
 		m_aVarNames = {};
 		m_aVarValues = {};
+		m_aVarOrigins = {};
+		m_aVarByFlag = {};
 		m_aComponentClasses = {};
 	}
 
 	override void OnPack()
 	{
-		// Pack properties array
 		StartArray("properties");
 		for (int i = 0; i < m_aVarNames.Count(); i++)
 		{
 			StartObject("");
 			StoreString("name", m_aVarNames[i]);
 			StoreString("value", m_aVarValues[i]);
+			StoreString("origin", m_aVarOrigins[i]);
+			StoreInteger("byFlag", m_aVarByFlag[i]);
 			EndObject();
 		}
 		EndArray();
 
-		// Pack components array
 		StartArray("components");
 		for (int i = 0; i < m_aComponentClasses.Count(); i++)
 		{
@@ -82,14 +78,10 @@ class EMCP_WB_GetEntityResponse : JsonApiStruct
 
 class EMCP_WB_GetEntity : NetApiHandler
 {
-	//! The value the container holds, read by EMCP_WB_ReadProps.ReadHeldValue (also used by EMCP_WB_ModifyEntity listProperties).
-	//! A type ReadHeldValue has no typed read for would only give the class default, so it is marked, not printed as the value.
-	// shortcut: this type list repeats ReadHeldValue's, keep the two in step; add a type to both when a user needs one.
 	static string HeldValueText(BaseContainer cont, int varIndex, string varName)
 	{
 		DataVarType varType = cont.GetDataVarType(varIndex);
-		if (varType == DataVarType.SCALAR || varType == DataVarType.INTEGER || varType == DataVarType.FLAGS || varType == DataVarType.BOOLEAN
-			|| varType == DataVarType.STRING || varType == DataVarType.RESOURCE_NAME || varType == DataVarType.VECTOR3)
+		if (EMCP_WB_ReadProps.HasTypedRead(varType))
 		{
 			string val;
 			if (EMCP_WB_ReadProps.ReadHeldValue(cont, varIndex, varName, val))
@@ -98,6 +90,102 @@ class EMCP_WB_GetEntity : NetApiHandler
 		}
 
 		return "(not read: " + typename.EnumToString(DataVarType, varType) + ")";
+	}
+
+	static int OriginLevel(array<BaseContainer> conts, int varIndex, string varName, out bool byFlag)
+	{
+		BaseContainer cont = conts[0];
+		DataVarType varType = cont.GetDataVarType(varIndex);
+		string val;
+		byFlag = true;
+		if (EMCP_WB_ReadProps.HasTypedRead(varType) && EMCP_WB_ReadProps.ReadHeldValue(cont, varIndex, varName, val))
+			byFlag = false;
+
+		if (byFlag)
+		{
+			for (int i = 0; i < conts.Count(); i++)
+			{
+				if (conts[i].IsVariableSetDirectly(varName))
+					return i;
+			}
+			return -1;
+		}
+
+		int top = conts.Count() - 1;
+		for (int lvl = 0; lvl < top; lvl++)
+		{
+			BaseContainer up = conts[lvl + 1];
+			int upIndex = up.GetVarIndex(varName);
+			string upVal;
+			if (upIndex < 0 || up.GetDataVarType(upIndex) != varType || !EMCP_WB_ReadProps.ReadHeldValue(up, upIndex, varName, upVal))
+			{
+				top = lvl;
+				break;
+			}
+			if (upVal != val)
+				return lvl;
+		}
+
+		if (conts[top].IsVariableSetDirectly(varName))
+			return top;
+		return -1;
+	}
+
+	static string LevelName(array<BaseContainer> levels, BaseContainer cont, int lvl)
+	{
+		for (int j = levels.Count() - 1; j >= 0; j--)
+		{
+			bool held = levels[j] == cont;
+			IEntitySource ent = IEntitySource.Cast(levels[j]);
+			for (int k = 0; !held && ent && k < ent.GetComponentCount(); k++)
+			{
+				BaseContainer comp = ent.GetComponent(k);
+				if (comp == cont)
+					held = true;
+			}
+			if (!held)
+				continue;
+			if (j == 0)
+				return "instance";
+			string holder = levels[j].GetResourceName();
+			if (holder.EndsWith(".et") || holder.EndsWith(".ct"))
+				return "prefab " + holder;
+			break;
+		}
+
+		string res = cont.GetResourceName();
+		if (res == "")
+			return "chain level " + lvl.ToString() + ", no resource name";
+		if (!res.EndsWith(".et") && !res.EndsWith(".ct"))
+			return "chain level " + lvl.ToString() + ", not a .et or .ct: " + res;
+		return "prefab " + res;
+	}
+
+	static void AddRows(EMCP_WB_GetEntityResponse resp, array<BaseContainer> levels, array<BaseContainer> conts, string prefix)
+	{
+		array<string> names = {};
+		for (int i = 0; i < conts.Count(); i++)
+			names.Insert(LevelName(levels, conts[i], i));
+
+		BaseContainer cont = conts[0];
+		int numVars = cont.GetNumVars();
+		resp.varCount += numVars;
+		for (int v = 0; v < numVars && v < 50 && resp.m_aVarNames.Count() < 200; v++)
+		{
+			string varName = cont.GetVarName(v);
+			bool byFlag;
+			int lvl = OriginLevel(conts, v, varName, byFlag);
+			resp.m_aVarNames.Insert(prefix + varName);
+			resp.m_aVarValues.Insert(HeldValueText(cont, v, varName));
+			if (lvl < 0)
+				resp.m_aVarOrigins.Insert("default");
+			else
+				resp.m_aVarOrigins.Insert(names[lvl]);
+			if (byFlag)
+				resp.m_aVarByFlag.Insert(1);
+			else
+				resp.m_aVarByFlag.Insert(0);
+		}
 	}
 
 	override JsonApiStruct GetRequest()
@@ -126,12 +214,10 @@ class EMCP_WB_GetEntity : NetApiHandler
 			return resp;
 		}
 
-		// Find entity by name or index
 		IEntitySource entSrc = null;
 
 		if (req.name != "")
 		{
-			// Search by name
 			int count = api.GetEditorEntityCount();
 			for (int i = 0; i < count; i++)
 			{
@@ -174,14 +260,12 @@ class EMCP_WB_GetEntity : NetApiHandler
 			return resp;
 		}
 
-		// Populate response
 		resp.name = entSrc.GetName();
 		resp.className = entSrc.GetClassName();
 		resp.componentCount = entSrc.GetComponentCount();
 		resp.layerID = entSrc.GetLayerID();
 		resp.subScene = entSrc.GetSubScene();
 
-		// Get transform from runtime entity
 		IEntity ent = api.SourceToEntity(entSrc);
 		if (ent)
 		{
@@ -197,28 +281,47 @@ class EMCP_WB_GetEntity : NetApiHandler
 			resp.rotation = "0 0 0";
 		}
 
-		// Collect variables/properties
-		int numVars = entSrc.GetNumVars();
-		resp.varCount = numVars;
-		int maxVars = numVars;
-		if (maxVars > 50)
-			maxVars = 50; // Cap to prevent oversized responses
-
-		for (int v = 0; v < maxVars; v++)
+		array<BaseContainer> levels = {};
+		BaseContainer lvlCont = entSrc;
+		while (lvlCont && levels.Count() < 32)
 		{
-			string varName = entSrc.GetVarName(v);
-			resp.m_aVarNames.Insert(varName);
-			resp.m_aVarValues.Insert(HeldValueText(entSrc, v, varName));
+			levels.Insert(lvlCont);
+			lvlCont = lvlCont.GetAncestor();
 		}
 
-		// Collect components
+		resp.varCount = 0;
+		AddRows(resp, levels, levels, "");
+
 		for (int c = 0; c < resp.componentCount; c++)
 		{
 			IEntityComponentSource compSrc = entSrc.GetComponent(c);
-			if (compSrc)
-				resp.m_aComponentClasses.Insert(compSrc.GetClassName());
-			else
+			if (!compSrc)
+			{
 				resp.m_aComponentClasses.Insert("null");
+				continue;
+			}
+			string compClass = compSrc.GetClassName();
+			resp.m_aComponentClasses.Insert(compClass);
+
+			array<BaseContainer> conts = {};
+			BaseContainer compLvl = compSrc;
+			while (compLvl && conts.Count() < 32)
+			{
+				conts.Insert(compLvl);
+				compLvl = compLvl.GetAncestor();
+			}
+
+			int nth = 0;
+			for (int k = 0; k < c; k++)
+			{
+				IEntityComponentSource other = entSrc.GetComponent(k);
+				if (other && other.GetClassName() == compClass)
+					nth++;
+			}
+			string prefix = compClass + ".";
+			if (nth > 0)
+				prefix = compClass + "[" + nth.ToString() + "].";
+			AddRows(resp, levels, conts, prefix);
 		}
 
 		resp.status = "ok";

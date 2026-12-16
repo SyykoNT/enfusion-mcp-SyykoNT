@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { logger } from "../utils/logger.js";
+import { linkOnPath } from "../utils/instances.js";
+import { LinkRefused, hold, homeHeld, homeMkdir, homeRemove, homeReplace, inHome } from "../utils/held-files.js";
 import type { DocSource } from "./source-local.js";
 
-/** Official Doxygen docs published by Bohemia Interactive. */
 export const REMOTE_BASE_URL =
   "https://community.bistudio.com/wikidata/external-data/arma-reforger/";
 
@@ -12,9 +13,7 @@ export const REMOTE_DIRS = {
   arma: "ArmaReforgerScriptAPIPublic",
 } as const;
 
-// Index pages whose links lead to every page the scraper parses.
 const INDEX_PAGES = ["annotated.html", "hierarchy.html", "topics.html", "pages.html"];
-// interface pages include lowercase core types (string, array-1-g, vector, ...)
 const PAGE_PATTERN = /^(interface[A-Za-z][\w-]*|group__\w+|Page_\w+)\.html$/;
 const CONCURRENCY = 8;
 const RETRIES = 3;
@@ -22,7 +21,6 @@ const RETRIES = 3;
 async function fetchPage(url: string): Promise<string> {
   for (let attempt = 1; ; attempt++) {
     try {
-      // community.bistudio.com answers 403 (Cloudflare challenge) with no User-Agent, or one containing a URL.
       const res = await fetch(url, {
         headers: { "User-Agent": "enfusion-mcp-scraper/0.1.0" },
       });
@@ -36,7 +34,6 @@ async function fetchPage(url: string): Promise<string> {
   }
 }
 
-/** Collect the linked page filenames (deduped, anchors stripped) matching PAGE_PATTERN. */
 export function extractPageLinks(html: string): string[] {
   const out = new Set<string>();
   for (const m of html.matchAll(/href="([^"#?]+)/g)) {
@@ -45,30 +42,52 @@ export function extractPageLinks(html: string): string[] {
   return [...out];
 }
 
-/**
- * Mirror the parts of a remote Doxygen docs set the scraper needs into `cacheDir`.
- * With `resume`, files already in the cache are not downloaded again.
- * Some pages are permanently behind a Cloudflare JS challenge (403 "Just a moment...");
- * those are taken from `fallback` (the local Workbench copy of the same docs) when given.
- * Returns `cacheDir` so it can be read with `dirDocSource`.
- */
+async function clearHomeCache(dir: string): Promise<void> {
+  await homeHeld(dir, async () => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".emcp-pin-")) continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) await clearHomeCache(path);
+      else await homeRemove(path);
+    }
+  });
+  if (!(await homeRemove(dir, undefined, { kind: "folder" }))) throw new LinkRefused(`${dir} changed to a link or is not a folder`);
+}
+
 export async function downloadDocs(
   source: "enfusion" | "arma",
   cacheDir: string,
   resume = false,
   fallback: DocSource | null = null
 ): Promise<string> {
-  if (!resume) rmSync(cacheDir, { recursive: true, force: true });
-  mkdirSync(cacheDir, { recursive: true });
+  if (!resume) {
+    const link = linkOnPath(cacheDir);
+    if (link) throw new Error(`${link} is a junction or symbolic link, so ${cacheDir} is not deleted`);
+    if (existsSync(cacheDir)) {
+      const parent = dirname(cacheDir);
+      if (inHome(cacheDir)) await clearHomeCache(cacheDir);
+      else {
+        const held = await hold(parent, { pin: process.platform === "win32" });
+        if (!held) throw new Error(`${parent} could not be held, so ${cacheDir} is not deleted`);
+        try {
+          rmSync(cacheDir, { recursive: true, force: true });
+        } finally {
+          await held.release();
+        }
+      }
+    }
+  }
+  await homeMkdir(cacheDir);
   const base = `${REMOTE_BASE_URL}${REMOTE_DIRS[source]}/`;
 
   const pages = new Set<string>();
   for (const index of INDEX_PAGES) {
     try {
       const html = await fetchPage(base + index);
-      writeFileSync(join(cacheDir, index), html, "utf-8");
+      await homeReplace(join(cacheDir, index), html);
       for (const link of extractPageLinks(html)) pages.add(link);
     } catch (e) {
+      if (e instanceof LinkRefused) throw e;
       logger.warn(`Could not fetch ${base}${index}: ${e}`);
     }
   }
@@ -84,8 +103,9 @@ export async function downloadDocs(
   const worker = async () => {
     for (let name = todo.pop(); name; name = todo.pop()) {
       try {
-        writeFileSync(join(cacheDir, name), await fetchPage(base + name), "utf-8");
+        await homeReplace(join(cacheDir, name), await fetchPage(base + name));
       } catch (e) {
+        if (e instanceof LinkRefused) throw e;
         failed.push(name);
         logger.warn(`Failed ${name}: ${e}`);
       }
@@ -94,17 +114,17 @@ export async function downloadDocs(
   };
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 
-  const missing = failed.filter((name) => {
+  const missing: string[] = [];
+  for (const name of failed) {
     const html = fallback?.read(name);
-    if (html) writeFileSync(join(cacheDir, name), html, "utf-8");
-    return !html;
-  });
+    if (html) await homeReplace(join(cacheDir, name), html);
+    else missing.push(name);
+  }
   if (failed.length) {
     logger.warn(
       `${source}: ${failed.length} pages failed to download, ${failed.length - missing.length} taken from local Workbench docs, ${missing.length} missing`
     );
   }
-  // A partial index would overwrite the full one in data/.
   if (missing.length) throw new Error(`${source}: ${missing.length} pages missing (e.g. ${missing[0]}); data/ left untouched. Re-run with --resume.`);
   return cacheDir;
 }

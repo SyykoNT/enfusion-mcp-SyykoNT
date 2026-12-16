@@ -2,10 +2,8 @@ import { loadIndex } from "./loader.js";
 import type { ClassInfo, MethodInfo, EnumInfo, PropertyInfo, WikiPage, GroupInfo } from "./types.js";
 import { nameScore, fuzzyNameScore, trigramSimilarity } from "../utils/fuzzy.js";
 
-/** Wiki title as a lookup key: lower case, "_" as space, without a leading "Arma Reforger:" namespace. */
 const normTitle = (t: string) => t.toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ").trim().replace(/^arma reforger:\s*/, "");
 
-/** The page title in a community.bistudio.com wiki URL (`/wiki/<title>` or `index.php?title=<title>`). */
 function urlTitle(url: string): string {
   const u = url.replace(/#.*$/, "").replace(/\/+$/, "");
   const raw = u.match(/[?&]title=([^&]+)/)?.[1] ?? u.split("/wiki/").pop() ?? u;
@@ -55,6 +53,7 @@ export interface ComponentSearchResult {
 
 export class SearchEngine {
   private classByName: Map<string, ClassInfo> = new Map();
+  private classBySource: Map<string, ClassInfo> = new Map();
   private classNames: string[] = [];
   private methodIndex: Map<string, MethodSearchResult[]> = new Map();
   private enumIndex: Map<string, EnumSearchResult[]> = new Map();
@@ -68,11 +67,8 @@ export class SearchEngine {
 
   constructor(private dataDir: string) {}
 
-  /** Ensure the index is loaded. Called automatically on first use. */
   private ensureLoaded(): void {
     if (this.loaded) return;
-    // Mark as loaded up-front so internal calls (e.g. getClassTree) during
-    // load() don't recursively re-enter this method.
     this.loaded = true;
     this.load();
   }
@@ -91,9 +87,9 @@ export class SearchEngine {
     for (const cls of allClasses) {
       const key = cls.name.toLowerCase();
       this.classByName.set(key, cls);
+      this.classBySource.set(`${cls.source}:${key}`, cls);
       this.classNames.push(cls.name);
 
-      // Index methods (public + protected + static)
       const allMethods = [
         ...(cls.methods || []),
         ...(cls.protectedMethods || []),
@@ -114,7 +110,6 @@ export class SearchEngine {
         });
       }
 
-      // Index enums
       for (const enumInfo of cls.enums || []) {
         const enumKey = enumInfo.name.toLowerCase();
         let entries = this.enumIndex.get(enumKey);
@@ -129,7 +124,6 @@ export class SearchEngine {
           enumInfo,
         });
 
-        // Also index by enum value names for searching
         for (const val of enumInfo.values) {
           const valKey = val.name.toLowerCase();
           let valEntries = this.enumIndex.get(valKey);
@@ -137,7 +131,6 @@ export class SearchEngine {
             valEntries = [];
             this.enumIndex.set(valKey, valEntries);
           }
-          // Only add if not already referencing same enum
           if (!valEntries.some((e) => e.enumInfo.name === enumInfo.name && e.className === cls.name)) {
             valEntries.push({
               className: cls.name,
@@ -149,7 +142,6 @@ export class SearchEngine {
         }
       }
 
-      // Index properties (public + protected)
       for (const prop of [...(cls.properties || []), ...(cls.protectedProperties || [])]) {
         const propKey = prop.name.toLowerCase();
         let entries = this.propertyIndex.get(propKey);
@@ -166,7 +158,6 @@ export class SearchEngine {
       }
     }
 
-    // Index global enums documented on group pages (className "" = not in a class)
     for (const group of this.groups) {
       for (const enumInfo of group.enums || []) {
         const entry: EnumSearchResult = {
@@ -187,7 +178,6 @@ export class SearchEngine {
       }
     }
 
-    // Detect enum-like classes (0 methods, 4+ properties) and index as synthetic enums
     for (const cls of allClasses) {
       const methodCount =
         (cls.methods?.length || 0) +
@@ -196,7 +186,6 @@ export class SearchEngine {
       const allProps = [...(cls.properties || []), ...(cls.protectedProperties || [])];
       if (methodCount > 0 || allProps.length < 4) continue;
 
-      // Build a synthetic EnumInfo from properties
       const syntheticEnum: EnumInfo = {
         name: cls.name,
         description: `[Enum-like class] ${cls.brief || "Static constant values"}`,
@@ -214,7 +203,6 @@ export class SearchEngine {
         enumInfo: syntheticEnum,
       };
 
-      // Index by class name
       const classKey = cls.name.toLowerCase();
       let entries = this.enumIndex.get(classKey);
       if (!entries) {
@@ -223,7 +211,6 @@ export class SearchEngine {
       }
       entries.push(enumEntry);
 
-      // Index by each property/value name
       for (const prop of allProps) {
         const valKey = prop.name.toLowerCase();
         let valEntries = this.enumIndex.get(valKey);
@@ -237,11 +224,8 @@ export class SearchEngine {
       }
     }
 
-    // Build component index: collect all ScriptComponent descendants
-    // Use multiple strategies since scraped inheritance chains are often broken
     const componentKeys = new Set<string>();
 
-    // Strategy 1: Walk descendants from known component base classes
     for (const baseName of ["ScriptComponent", "GenericComponent", "GameComponent", "ScriptGameComponent"]) {
       if (this.classByName.has(baseName.toLowerCase())) {
         const tree = this.getClassTree(baseName);
@@ -256,9 +240,10 @@ export class SearchEngine {
       }
     }
 
-    // Strategy 2: Name-based heuristic — classes ending in "Component" but not "ComponentClass"
     for (const cls of allClasses) {
       if (cls.name.endsWith("Component") && !cls.name.endsWith("ComponentClass")) {
+        const ancestors = this.getClassTree(cls.name).ancestors;
+        if (ancestors.length && !ancestors.some((a) => a.endsWith("Component"))) continue;
         const key = cls.name.toLowerCase();
         if (!componentKeys.has(key)) {
           componentKeys.add(key);
@@ -270,9 +255,13 @@ export class SearchEngine {
     this.loaded = true;
   }
 
-  getClass(name: string): ClassInfo | undefined {
+  getClass(name: string, source?: "enfusion" | "arma"): ClassInfo | undefined {
     this.ensureLoaded();
-    return this.classByName.get(name.toLowerCase());
+    return this.classBySource.get(`${source}:${name.toLowerCase()}`) ?? this.classByName.get(name.toLowerCase());
+  }
+
+  private classesOf(source: "enfusion" | "arma" | "all"): ClassInfo[] {
+    return source === "all" ? [...this.classByName.values()] : [...this.classBySource.values()].filter((c) => c.source === source);
   }
 
   searchClasses(
@@ -284,8 +273,7 @@ export class SearchEngine {
     const q = query.toLowerCase();
     const results: Array<{ cls: ClassInfo; score: number }> = [];
 
-    for (const cls of this.classByName.values()) {
-      if (source !== "all" && cls.source !== source) continue;
+    for (const cls of this.classesOf(source)) {
 
       const score = this.scoreClass(cls, q);
       if (score > 0) {
@@ -293,11 +281,9 @@ export class SearchEngine {
       }
     }
 
-    // Fuzzy fallback: only activate when strict matching returns < 3 results
     if (results.length < 3) {
       const seen = new Set(results.map((r) => r.cls.name));
-      for (const cls of this.classByName.values()) {
-        if (source !== "all" && cls.source !== source) continue;
+      for (const cls of this.classesOf(source)) {
         if (seen.has(cls.name)) continue;
 
         const score = fuzzyNameScore(cls.name.toLowerCase(), q);
@@ -330,9 +316,8 @@ export class SearchEngine {
       }
     }
 
-    // Fuzzy fallback: only activate when strict matching returns < 3 results
     if (results.length < 3) {
-      const seen = new Set(results.map((r) => r.result.method.name.toLowerCase())); // methodIndex keys are lower case
+      const seen = new Set(results.map((r) => r.result.method.name.toLowerCase()));
       for (const [methodName, entries] of this.methodIndex) {
         if (seen.has(methodName)) continue;
         const score = fuzzyNameScore(methodName, q);
@@ -372,7 +357,6 @@ export class SearchEngine {
       }
     }
 
-    // Fuzzy fallback: only activate when strict matching returns < 3 results
     if (results.length < 3) {
       for (const [enumKey, entries] of this.enumIndex) {
         const dedup = entries.map((e) => `${e.className}::${e.enumInfo.name}`);
@@ -390,7 +374,8 @@ export class SearchEngine {
       }
     }
 
-    results.sort((a, b) => b.score - a.score);
+    const exact = (r: { result: EnumSearchResult }) => Number(r.result.enumInfo.name.toLowerCase() === q);
+    results.sort((a, b) => exact(b) - exact(a) || b.score - a.score);
     return results.slice(0, limit).map((r) => r.result);
   }
 
@@ -413,7 +398,6 @@ export class SearchEngine {
       }
     }
 
-    // Fuzzy fallback: only activate when strict matching returns < 3 results
     if (results.length < 3) {
       const seen = new Set(results.map((r) => `${r.result.className}::${r.result.property.name}`));
       for (const [propName, entries] of this.propertyIndex) {
@@ -443,14 +427,11 @@ export class SearchEngine {
     const q = query.toLowerCase();
     const combined: SearchResult[] = [];
 
-    // Classes — score directly to preserve granularity
-    for (const cls of this.classByName.values()) {
-      if (source !== "all" && cls.source !== source) continue;
+    for (const cls of this.classesOf(source)) {
       const score = nameScore(cls.name.toLowerCase(), q);
       if (score > 0) combined.push({ type: "class", score, classInfo: cls });
     }
 
-    // Methods
     for (const [methodName, entries] of this.methodIndex) {
       const score = nameScore(methodName, q);
       if (score <= 0) continue;
@@ -460,7 +441,6 @@ export class SearchEngine {
       }
     }
 
-    // Enums
     const seenEnums = new Set<string>();
     for (const [enumKey, entries] of this.enumIndex) {
       const score = nameScore(enumKey, q);
@@ -474,7 +454,6 @@ export class SearchEngine {
       }
     }
 
-    // Properties
     for (const [propName, entries] of this.propertyIndex) {
       const score = nameScore(propName, q);
       if (score <= 0) continue;
@@ -484,13 +463,11 @@ export class SearchEngine {
       }
     }
 
-    // Fuzzy fallback: only activate when strict matching returns < 3 results
     if (combined.length < 3) {
       const seenClasses = new Set(
         combined.filter((r) => r.type === "class" && r.classInfo).map((r) => r.classInfo!.name)
       );
-      for (const cls of this.classByName.values()) {
-        if (source !== "all" && cls.source !== source) continue;
+      for (const cls of this.classesOf(source)) {
         if (seenClasses.has(cls.name)) continue;
         const score = fuzzyNameScore(cls.name.toLowerCase(), q);
         if (score > 0) combined.push({ type: "class", score, classInfo: cls });
@@ -510,7 +487,8 @@ export class SearchEngine {
       }
     }
 
-    combined.sort((a, b) => b.score - a.score);
+    const shown = (r: SearchResult) => (r.classInfo?.name ?? r.methodResult?.method.name ?? r.enumResult?.enumInfo.name ?? r.propertyResult?.property.name ?? "").toLowerCase();
+    combined.sort((a, b) => Number(shown(b) === q) - Number(shown(a) === q) || b.score - a.score);
     return combined.slice(0, limit);
   }
 
@@ -538,19 +516,16 @@ export class SearchEngine {
     return results.slice(0, limit).map((r) => r.page);
   }
 
-  /** Look up a wiki page by title (case-insensitive; "_" and an "Arma Reforger:" prefix tolerated). */
   getWikiPage(title: string): WikiPage | undefined {
     return this.findWikiPage({ title });
   }
 
-  /** A wiki page by exact title, normalized title, or wiki URL. */
   findWikiPage({ title, url }: { title?: string; url?: string }): WikiPage | undefined {
     this.ensureLoaded();
     if (title) return this.wikiPageByTitle.get(title.toLowerCase()) ?? this.wikiPageByNormTitle.get(normTitle(title));
     return url ? this.wikiPageByNormTitle.get(normTitle(urlTitle(url))) : undefined;
   }
 
-  /** Up to n titles for a failed lookup: containing the query, sharing a word, spelled alike, then full-text hits. */
   suggestWiki(query: string, n = 5): string[] {
     this.ensureLoaded();
     const q = normTitle(query);
@@ -577,22 +552,16 @@ export class SearchEngine {
     return this.groups.find((g) => g.name.toLowerCase() === name.toLowerCase());
   }
 
-  /** Get all class names (for resource listing) */
   getAllClassNames(): string[] {
     this.ensureLoaded();
     return this.classNames;
   }
 
-  /**
-   * Get the full inheritance tree for a class.
-   * Walks up through parents[] and down through children[].
-   */
   getClassTree(name: string): { ancestors: string[]; descendants: string[] } {
     this.ensureLoaded();
     const ancestors: string[] = [];
     const descendants: string[] = [];
 
-    // Walk up to ancestors
     const visited = new Set<string>();
     const walkUp = (className: string) => {
       const cls = this.getClass(className);
@@ -606,7 +575,6 @@ export class SearchEngine {
     };
     walkUp(name);
 
-    // Walk down to descendants
     visited.clear();
     const walkDown = (className: string) => {
       const cls = this.getClass(className);
@@ -623,21 +591,17 @@ export class SearchEngine {
     return { ancestors, descendants };
   }
 
-  /**
-   * Get the ordered inheritance chain from root to the given class.
-   * Returns [root, ..., parent, className].
-   */
-  getInheritanceChain(name: string): string[] {
+  getInheritanceChain(name: string, source?: "enfusion" | "arma"): string[] {
     this.ensureLoaded();
     const chain: string[] = [name];
     const visited = new Set<string>([name.toLowerCase()]);
     let current = name;
 
     while (true) {
-      const cls = this.getClass(current);
+      const cls = this.getClass(current, source);
       if (!cls || cls.parents.length === 0) break;
       const parent = cls.parents[0];
-      if (visited.has(parent.toLowerCase())) break; // cycle protection
+      if (visited.has(parent.toLowerCase())) break;
       visited.add(parent.toLowerCase());
       chain.unshift(parent);
       current = parent;
@@ -646,10 +610,6 @@ export class SearchEngine {
     return chain;
   }
 
-  /**
-   * Get all inherited members by walking the inheritance chain.
-   * Returns methods, properties, and enums from all ancestor classes.
-   */
   getInheritedMembers(name: string): {
     methods: MethodSearchResult[];
     properties: PropertySearchResult[];
@@ -664,7 +624,6 @@ export class SearchEngine {
     const seenEnums = new Set<string>();
 
     const chain = this.getInheritanceChain(name);
-    // Skip the class itself — only include ancestors (nearest parent first)
     const ancestors = chain.slice(0, -1).reverse();
     for (const ancestorName of ancestors) {
       const cls = this.getClass(ancestorName);
@@ -707,13 +666,10 @@ export class SearchEngine {
     return { methods, properties, enums };
   }
 
-  /**
-   * Get inherited members from only the N nearest parent classes.
-   * Returns members ordered from immediate parent outward.
-   */
   getInheritedMembersLimited(
     name: string,
-    maxParents = 3
+    maxParents = 3,
+    source?: "enfusion" | "arma"
   ): {
     methods: MethodSearchResult[];
     properties: PropertySearchResult[];
@@ -726,14 +682,12 @@ export class SearchEngine {
     const enums: EnumSearchResult[] = [];
     const parentClassNames: string[] = [];
 
-    const chain = this.getInheritanceChain(name);
-    // chain is [root, ..., parent, className]
-    // Take the nearest N ancestors (excluding the class itself), then reverse so immediate parent is first
+    const chain = this.getInheritanceChain(name, source);
     const ancestors = chain.slice(0, -1);
     const nearest = ancestors.slice(-maxParents).reverse();
 
     for (const ancestorName of nearest) {
-      const cls = this.getClass(ancestorName);
+      const cls = this.getClass(ancestorName, source);
       if (!cls) continue;
 
       parentClassNames.push(cls.name);
@@ -776,10 +730,6 @@ export class SearchEngine {
     return { methods, properties, enums, parentClassNames };
   }
 
-  /**
-   * Get all classes that inherit from ScriptComponent (directly or indirectly).
-   * Useful for finding available components to attach to entities.
-   */
   getComponents(): ClassInfo[] {
     this.ensureLoaded();
     const tree = this.getClassTree("ScriptComponent");
@@ -791,7 +741,6 @@ export class SearchEngine {
     return results;
   }
 
-  /** Score a class against a lowercased query using name, brief, and description. */
   private scoreClass(cls: ClassInfo, q: string): number {
     const score = nameScore(cls.name.toLowerCase(), q);
     if (score > 0) return score;
@@ -800,9 +749,6 @@ export class SearchEngine {
     return 0;
   }
 
-  /**
-   * Infer categories for a component based on class name and group keywords.
-   */
   private inferComponentCategories(cls: ClassInfo): string[] {
     const categories: string[] = [];
     const nameLower = cls.name.toLowerCase();
@@ -814,7 +760,7 @@ export class SearchEngine {
     if (combined.includes("weapon")) categories.push("weapon");
     if (combined.includes("damage") || combined.includes("hitzone")) categories.push("damage");
     if (combined.includes("inventory") || combined.includes("storage")) categories.push("inventory");
-    if (combined.includes("aigroup") || combined.includes("aibehavior") || combined.includes("aicomponent") || /\bai[A-Z_]/.test(cls.name) || /\bai\b/.test(groupLower)) categories.push("ai");
+    if (combined.includes("aigroup") || combined.includes("aibehavior") || combined.includes("aicomponent") || /(^|_)AI[A-Z_]/.test(cls.name) || /(^|[^a-z])ai([^a-z]|$)/.test(groupLower)) categories.push("ai");
     if (combined.includes("widget") || combined.includes("layout") || combined.includes("hud") || combined.includes("menu")) categories.push("ui");
     if (combined.includes("editor") || combined.includes("workbench")) categories.push("editor");
     if (combined.includes("camera")) categories.push("camera");
@@ -824,10 +770,6 @@ export class SearchEngine {
     return categories;
   }
 
-  /**
-   * Extract event handler method names from a component class.
-   * Looks for methods starting with "EOn" or "On" (Enfusion event naming conventions).
-   */
   private getEventHandlers(cls: ClassInfo): string[] {
     const handlers: string[] = [];
     const allMethods = [
@@ -844,10 +786,6 @@ export class SearchEngine {
     return handlers;
   }
 
-  /**
-   * Search for ScriptComponent descendants with optional filtering.
-   * Supports filtering by name/keyword, entity category, and event handlers.
-   */
   searchComponents(options: {
     query?: string;
     category?: string;
@@ -861,28 +799,24 @@ export class SearchEngine {
     const eventLower = event?.toLowerCase();
     const results: ComponentSearchResult[] = [];
 
-    for (const cls of this.componentIndex) {
-      // Source filter
-      if (source !== "all" && cls.source !== source) continue;
+    for (const indexed of this.componentIndex) {
+      const cls = source === "all" ? indexed : this.classBySource.get(`${source}:${indexed.name.toLowerCase()}`);
+      if (!cls) continue;
 
-      // Category filter
       const categories = this.inferComponentCategories(cls);
       if (category !== "any" && !categories.includes(category)) continue;
 
-      // Event filter
       const eventHandlers = this.getEventHandlers(cls);
       if (eventLower) {
         const hasMatch = eventHandlers.some((h) => h.toLowerCase().includes(eventLower));
         if (!hasMatch) continue;
       }
 
-      // Query scoring (same pattern as searchClasses)
       let score = 0;
       if (q) {
         score = this.scoreClass(cls, q);
         if (score === 0) continue;
       } else {
-        // No query — give a base score so category/event-only filters work
         score = 10;
       }
 
@@ -893,9 +827,6 @@ export class SearchEngine {
     return results.slice(0, limit);
   }
 
-  /**
-   * Check if a class name exists in the index (case-insensitive).
-   */
   hasClass(name: string): boolean {
     this.ensureLoaded();
     return this.classByName.has(name.toLowerCase());

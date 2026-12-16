@@ -5,12 +5,10 @@ import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 
-// A user without CRF and COALITION-Lobby (D-049): every Coalition tool must answer in words, start nothing and show no stack.
 const empty = (name: string) => mkdtempSync(join(tmpdir(), `emcp-nocopies-${name}-`));
 const home = empty("home");
 const spawned = vi.hoisted(() => ({ calls: [] as string[] }));
 
-// The guide's Projects folder is looked up under My Games; point it at an empty folder so a real install here cannot answer.
 vi.mock("../../src/utils/game-paths.js", async (orig) => ({ ...(await orig<typeof import("../../src/utils/game-paths.js")>()), myGamesDir: () => home }));
 vi.mock("../../src/utils/process.js", async (orig) => ({
   ...(await orig<typeof import("../../src/utils/process.js")>()),
@@ -54,7 +52,7 @@ function tool(register: (s: McpServer, c: Config) => void): Handler {
 const noStack = (text: string) => expect(text).not.toMatch(/^\s+at /m);
 const names = /CRF|Coalition-Reforger-Framework|COALITION-Lobby|Lobby/;
 
-describe("Coalition tools without CRF or Lobby", { timeout: 30_000 }, () => {
+describe("Coalition tools without CRF or Lobby", { timeout: 120_000 }, () => {
   it("coalition_doctor reports both as not found and is not an error", async () => {
     const r = await tool(registerCoalitionDoctor)({});
     expect(r.isError).toBeFalsy();

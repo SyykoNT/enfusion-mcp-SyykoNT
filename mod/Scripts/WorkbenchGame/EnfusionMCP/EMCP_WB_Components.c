@@ -1,10 +1,3 @@
-/**
- * EMCP_WB_Components.c - Component management handler
- *
- * Actions: add, remove, list
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Components"
- */
-
 class EMCP_WB_ComponentsRequest : JsonApiStruct
 {
 	string entityName;
@@ -30,7 +23,6 @@ class EMCP_WB_ComponentsResponse : JsonApiStruct
 	string action;
 	int componentCount;
 
-	// Component data for list action
 	ref array<string> m_aComponentClasses;
 	ref array<int> m_aComponentIndices;
 
@@ -65,7 +57,6 @@ class EMCP_WB_ComponentsResponse : JsonApiStruct
 
 class EMCP_WB_Components : NetApiHandler
 {
-	//------------------------------------------------------------------------------------------------
 	static IEntitySource FindEntityByName(WorldEditorAPI api, string name)
 	{
 		int count = api.GetEditorEntityCount();
@@ -78,13 +69,27 @@ class EMCP_WB_Components : NetApiHandler
 		return null;
 	}
 
-	//------------------------------------------------------------------------------------------------
+	static string RemoveRefusal(IEntitySource entSrc, string componentClass, int componentIndex)
+	{
+		if (componentIndex == -1)
+			return "";
+		int compCount = entSrc.GetComponentCount();
+		if (componentIndex < 0 || componentIndex >= compCount)
+			return "componentIndex " + componentIndex.ToString() + " is out of range: the entity has " + compCount.ToString() + " components. Nothing was removed.";
+		IEntityComponentSource comp = entSrc.GetComponent(componentIndex);
+		string found = "null";
+		if (comp)
+			found = comp.GetClassName();
+		if (componentClass != "" && found != componentClass)
+			return "The component at index " + componentIndex.ToString() + " is " + found + ", not " + componentClass + ". Nothing was removed. List the components again for the current indexes.";
+		return "";
+	}
+
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_ComponentsRequest();
 	}
 
-	//------------------------------------------------------------------------------------------------
 	override JsonApiStruct GetResponse(JsonApiStruct request)
 	{
 		EMCP_WB_ComponentsRequest req = EMCP_WB_ComponentsRequest.Cast(request);
@@ -150,12 +155,19 @@ class EMCP_WB_Components : NetApiHandler
 		}
 		else if (req.action == "remove")
 		{
+			string refusal = RemoveRefusal(entSrc, req.componentClass, req.componentIndex);
+			if (refusal != "")
+			{
+				resp.status = "error";
+				resp.message = refusal;
+				return resp;
+			}
+
 			int compCount = entSrc.GetComponentCount();
 
-			// Find component by class name or index
 			IEntityComponentSource targetComp = null;
 
-			if (req.componentIndex >= 0 && req.componentIndex < compCount)
+			if (req.componentIndex != -1)
 			{
 				targetComp = entSrc.GetComponent(req.componentIndex);
 			}

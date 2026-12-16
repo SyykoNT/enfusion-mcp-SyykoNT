@@ -2,9 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Config } from "../../src/config.js";
-import { cloneCopy, type CoalitionCopy } from "../../src/utils/coalition-paths.js";
-
-// Hand-written fixtures only: CRF and the Lobby are under the Arma Public License, so nothing is copied from them.
+import { cloneCopy, LOBBY_GUID, type CoalitionCopy } from "../../src/utils/coalition-paths.js";
 
 const meta = (resource: string) => `MetaFileClass {\n Name "${resource}"\n}\n`;
 const MM = "PrefabsMissionMaking";
@@ -159,7 +157,6 @@ class CRF_CacheHuntGamemodeManager : SCR_BaseGameModeComponent
 
 const WORLD = "Worlds/Test/Author_TVT_Fixture.ent";
 
-/** A project path with CRF, COALITION-Lobby and one mission world. Returns the project path and a Config for it. */
 export function makeProjects(): {
   root: string; crf: string; lobby: string; world: string; worldRel: string; crfCopy: CoalitionCopy; lobbyCopy: CoalitionCopy; config: Config;
 } {
@@ -174,10 +171,10 @@ export function makeProjects(): {
     "CRF/Prefabs/Mine/MySpawn.et": `COA_StaticSpawnPoint : "{4000000000000002}${MM}/SpawnPoints/SpawnPoints/OPFOR_Spawn.et" {\n}\n`,
     "CRF/Prefabs/Compositions/Slotted/SlotFlatSmall/VehicleMaintenance_S_BLUFOR.et": "GenericEntity {\n}\n",
     "CRF/Prefabs/Compositions/Slotted/SlotRoadLarge/COAL_Barricade_L_US_Green_01.et": "GenericEntity {\n}\n",
-    // Sorts before the .et, so the replacement lookup must skip it
     "CRF/Prefabs/Compositions/Slotted/SlotRoadLarge/COAL_Barricade_L_AA_01.et.meta": meta("{4000000000000010}Prefabs/Compositions/Slotted/SlotRoadLarge/COAL_Barricade_L_AA_01.et"),
     [`CRF/${MM}/Systems/TaskCreator/CRF_task_empty.et.meta`]: meta(`{4000000000000008}${MM}/Systems/TaskCreator/CRF_task_empty.et`),
     [`CRF/${MM}/Markers/ObjectiveMarkers/NEW/CIVILIAN_NewObjectiveMarker.et.meta`]: meta(`{4000000000000007}${MM}/Markers/ObjectiveMarkers/NEW/CIVILIAN_NewObjectiveMarker.et`),
+    "COALITION-Lobby/addon.gproj": `GameProject {\n GUID "${LOBBY_GUID}"\n}\n`,
     "COALITION-Lobby/Prefabs/!Systems/!Lobby/COA_Lobby.et": `COA_Gamemode {\n m_INDFORSlots {\n  COA_SlottingGroup "{3000000000000009}" {\n   m_aSlots {\n    RIFLEMAN\n    RIFLEMAN\n   }\n  }\n }\n}\n`,
     "COALITION-Lobby/Prefabs/Compositions/Slotted/SlotFlatLarge/LivingArea_L_COA.et": "GenericEntity {\n}\n",
     [`COALITION-Lobby/${MM}/SpawnPoints/SpawnPoints/OPFOR_Spawn.et`]: "COA_StaticSpawnPoint {\n}\n",
@@ -195,7 +192,6 @@ export function makeProjects(): {
     "CRF/Missions/Test/Other.conf": `SCR_MissionHeader {\n World "{8000000000000002}Worlds/Test/Other.ent"\n}\n`,
   };
   for (const [rel, text] of Object.entries(files)) write(root, rel, text);
-  // gamePath only has to exist as a string: ancestry reads fall back to it and find nothing
   return {
     root, crf, lobby, world: join(crf, WORLD), worldRel: WORLD, crfCopy: cloneCopy(crf), lobbyCopy: cloneCopy(lobby),
     config: { projectPath: root, gamePath: join(root, "no-game") } as Config,

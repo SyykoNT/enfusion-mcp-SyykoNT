@@ -12,7 +12,7 @@ describe("sameRealPath", () => {
   it("compares real paths, and answers whenUnreadable (default false) for a path that cannot be read", () => {
     expect(sameRealPath(resolve("."), resolve("./sub/.."))).toBe(true);
     expect(sameRealPath(resolve("."), resolve("./sub"))).toBe(false);
-    const unreadable = "bad\0path"; // realpath rejects a NUL byte with an error other than ENOENT
+    const unreadable = "bad\0path";
     expect(sameRealPath(unreadable, unreadable)).toBe(false);
     expect(sameRealPath(unreadable, unreadable, true)).toBe(true);
   });
@@ -49,6 +49,17 @@ describe("validateFilename", () => {
     expect(() => validateFilename("CON")).toThrow("reserved name");
     expect(() => validateFilename("NUL")).toThrow("reserved name");
     expect(() => validateFilename("COM1")).toThrow("reserved name");
+  });
+
+  it("rejects the console device names CONIN$ and CONOUT$, with or without an extension, any case", () => {
+    for (const n of ["CONIN$", "CONOUT$", "conin$.txt", "Conout$.c"]) {
+      expect(() => validateFilename(n)).toThrow("reserved name");
+      expect(() => validateProjectPath(resolve("proj"), `sub/${n}`)).toThrow(/reserved device/i);
+    }
+    for (const n of ["CONINX", "CONOUT", "CONIN", "CONOUT$X", "myCONIN$"]) {
+      expect(() => validateFilename(n)).not.toThrow();
+      expect(() => validateProjectPath(resolve("proj"), `sub/${n}`)).not.toThrow();
+    }
   });
 });
 
@@ -90,8 +101,6 @@ describe("validateProjectPath", () => {
   });
 
   it("prevents prefix collision attacks", () => {
-    // "projectEvil" starts with "project" but is a different directory
-    // This tests that the containment check uses trailing sep
     const evilPath = `..${sep}projectEvil${sep}hack.c`;
     expect(() => validateProjectPath(base, evilPath)).toThrow();
   });
@@ -119,18 +128,10 @@ describe("safePath", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Windows path-normalisation hazards.
-//
-// These stay INSIDE the project, so a containment check alone passes them — but
-// they do not address the file the caller named.
-// ---------------------------------------------------------------------------
 describe("windows normalisation hazards", () => {
   const BASE = process.platform === "win32" ? "C:\proj" : "/proj";
 
   it("rejects a filename ending in a dot (Windows strips it, defeating overwrite guards)", () => {
-    // "foo.et." lands on "foo.et", so an existsSync check on the dotted name
-    // reports no collision and the real file is clobbered.
     expect(() => validateFilename("foo.et.")).toThrow(/dot or space/);
   });
 
@@ -144,7 +145,6 @@ describe("windows normalisation hazards", () => {
   });
 
   it("rejects a reserved device name nested in a sub-path", () => {
-    // Contained, but on Windows writes to the null device and the data vanishes.
     expect(() => validateProjectPath(BASE, "sub/NUL.txt")).toThrow(/reserved device/i);
     expect(() => validateProjectPath(BASE, "sub/CON")).toThrow(/reserved device/i);
     expect(() => validateProjectPath(BASE, "a/b/COM1.c")).toThrow(/reserved device/i);

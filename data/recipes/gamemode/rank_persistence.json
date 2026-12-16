@@ -4,24 +4,35 @@
   "description": "Save and restore player ranks across server restarts via $profile files.",
   "category": "Persistence",
   "helperClasses": [
-    "class PersistentRank_Util\n{\n    // Hierarchical sharding avoids large flat directories\n    static string GetDirectory(string identity)\n    {\n        return \"$profile:PersistentRank/\"\n            + identity.Substring(0, 2) + \"/\"\n            + identity.Substring(2, 2) + \"/\";\n    }\n\n    static void SaveRank(int playerId, SCR_ECharacterRank rank)\n    {\n        string identity;\n        BackendApi.GetPlayerIdentityId(playerId, identity);\n        string dir = GetDirectory(identity);\n        FileIO.MakeDirectory(dir);\n        FileHandle file = FileIO.OpenFile(dir + identity, FileMode.WRITE);\n        file.WriteLine(typename.EnumToString(SCR_ECharacterRank, rank));\n        file.Close();\n    }\n\n    static bool LoadRank(int playerId, out SCR_ECharacterRank rank)\n    {\n        string identity;\n        BackendApi.GetPlayerIdentityId(playerId, identity);\n        string path = GetDirectory(identity) + identity;\n        FileHandle file = FileIO.OpenFile(path, FileMode.READ);\n        if (!file) return false;\n        string data;\n        file.ReadLine(data);\n        file.Close();\n        rank = typename.StringToEnum(SCR_ECharacterRank, data);\n        return true;\n    }\n\n    static void ApplyPlayerRank(int playerId, SCR_ECharacterRank rank)\n    {\n        SCR_XPHandlerComponent xpComp = SCR_XPHandlerComponent.Cast(\n            GetGame().GetGameMode().FindComponent(SCR_XPHandlerComponent));\n        if (!xpComp) return;\n        SCR_CampaignFactionManager factionMgr = SCR_CampaignFactionManager.Cast(\n            GetGame().GetGameMode().FindComponent(SCR_CampaignFactionManager));\n        if (!factionMgr) return;\n        int current = xpComp.GetXP(playerId);\n        int required = factionMgr.GetRequiredRankXP(rank);\n        int gap = required - current;\n        if (gap > 0)\n            xpComp.AwardXP(playerId, SCR_EXPRewards.UNDEFINED, 1, false, gap);\n    }\n}"
+    "class PersistentRank_Util\n{\n    static string GetDirectory(string identity)\n    {\n        return \"$profile:PersistentRank/\" + identity.Substring(0, 2) + \"/\" + identity.Substring(2, 2) + \"/\";\n    }\n\n    static string GetIdentity(int playerId)\n    {\n        UUID id = SCR_PlayerIdentityUtils.GetPlayerIdentityId(playerId);\n        if (id.IsNull())\n            return string.Empty;\n        string identity = id;\n        if (identity.Length() < 4)\n            return string.Empty;\n        return identity;\n    }\n\n    static void SaveRank(int playerId, SCR_ECharacterRank rank)\n    {\n        string identity = GetIdentity(playerId);\n        if (identity.IsEmpty())\n            return;\n        string dir = GetDirectory(identity);\n        FileIO.MakeDirectory(\"$profile:PersistentRank\");\n        FileIO.MakeDirectory(\"$profile:PersistentRank/\" + identity.Substring(0, 2));\n        FileIO.MakeDirectory(dir);\n        FileHandle file = FileIO.OpenFile(dir + identity, FileMode.WRITE);\n        if (!file)\n            return;\n        file.WriteLine(typename.EnumToString(SCR_ECharacterRank, rank));\n        file.Close();\n    }\n\n    static bool LoadRank(int playerId, out SCR_ECharacterRank rank)\n    {\n        string identity = GetIdentity(playerId);\n        if (identity.IsEmpty())\n            return false;\n        FileHandle file = FileIO.OpenFile(GetDirectory(identity) + identity, FileMode.READ);\n        if (!file)\n            return false;\n        string data;\n        file.ReadLine(data);\n        file.Close();\n        rank = typename.StringToEnum(SCR_ECharacterRank, data);\n        return rank != SCR_ECharacterRank.INVALID;\n    }\n\n    static void ApplyPlayerRank(int playerId, SCR_ECharacterRank rank)\n    {\n        PlayerController controller = GetGame().GetPlayerManager().GetPlayerController(playerId);\n        if (!controller)\n            return;\n        SCR_PlayerXPHandlerComponent playerXP = SCR_PlayerXPHandlerComponent.Cast(controller.FindComponent(SCR_PlayerXPHandlerComponent));\n        SCR_XPHandlerComponent xpComp = SCR_XPHandlerComponent.Cast(GetGame().GetGameMode().FindComponent(SCR_XPHandlerComponent));\n        SCR_FactionManager factionMgr = SCR_FactionManager.Cast(GetGame().GetFactionManager());\n        if (!playerXP || !xpComp || !factionMgr)\n            return;\n        SCR_RankContainer ranks = factionMgr.GetFactionRanks(playerId);\n        if (!ranks)\n            return;\n        int required = ranks.GetRequiredRankXP(rank);\n        if (required == int.MAX)\n            return;\n        int gap = required - playerXP.GetPlayerXP();\n        if (gap <= 0 && !ranks.IsRankRenegade(rank))\n            return;\n        xpComp.AwardXP(playerId, SCR_EXPRewards.UNDEFINED, 1, false, gap);\n    }\n}"
+  ],
+  "methods": [
+    "protected void PersistentRank_OnRankChanged(SCR_ECharacterRank oldRank, SCR_ECharacterRank newRank, notnull IEntity owner, bool silent)\n{\n    int playerId = GetGame().GetPlayerManager().GetPlayerIdFromControlledEntity(owner);\n    if (playerId > 0)\n        PersistentRank_Util.SaveRank(playerId, newRank);\n}",
+    "protected void PersistentRank_Apply(int playerId, SCR_ECharacterRank rank)\n{\n    PersistentRank_Util.ApplyPlayerRank(playerId, rank);\n}"
   ],
   "overrides": [
     {
-      "signature": "void OnPlayerAuditSuccess(int playerId)",
+      "signature": "void OnGameModeStart()",
       "superCall": true,
       "body": [
+        "if (IsMaster())",
+        "    SCR_CharacterRankComponent.s_OnRankChanged.Insert(PersistentRank_OnRankChanged);"
+      ]
+    },
+    {
+      "signature": "void OnPlayerFactionSet_S(SCR_PlayerFactionAffiliationComponent factionComponent, Faction faction)",
+      "superCall": true,
+      "body": [
+        "int playerId = factionComponent.GetPlayerId();",
         "SCR_ECharacterRank rank;",
-        "if (PersistentRank_Util.LoadRank(playerId, rank))",
-        "    GetGame().GetCallqueue().CallLater(PersistentRank_Util.ApplyPlayerRank, 5000, false, playerId, rank);"
+        "if (IsMaster() && PersistentRank_Util.LoadRank(playerId, rank))",
+        "    GetGame().GetCallqueue().CallLater(PersistentRank_Apply, 1000, false, playerId, rank);"
       ]
     }
   ],
-  "companionClasses": [
-    "// Save on rank change\nmodded class SCR_CharacterRankComponent\n{\n    override void OnPostInit(IEntity owner)\n    {\n        super.OnPostInit(owner);\n        s_OnRankChanged.Insert(OnRankChanged);\n    }\n\n    protected void OnRankChanged(SCR_ECharacterRank rank, int playerId)\n    {\n        PersistentRank_Util.SaveRank(playerId, rank);\n    }\n}"
-  ],
   "notes": [
-    "Verify BackendApi.GetPlayerIdentityId and s_OnRankChanged exist in your game version",
+    "The player identity comes from SCR_PlayerIdentityUtils.GetPlayerIdentityId (outside dedicated servers the game derives it from the player name)",
+    "The saved rank is applied each time the player's faction is set, against that faction's rank table, the way SCR_GameModeCampaign applies a starting rank: XP rises to the rank's threshold, or drops for a renegade rank; a rank the faction does not have is skipped",
     "Ranks are stored under $profile:PersistentRank/ — back this up with your save rotation"
   ]
 }

@@ -1,18 +1,3 @@
-/**
- * Script runtime errors in Workbench, game and server logs: multi-line `Virtual Machine Exception`
- * blocks and other `SCRIPT (E)` lines, grouped with counts. Compile errors (`@"file,line":`,
- * `Can't compile`) belong to `mod compile` and are not counted here.
- *
- * Block format (1.8 logs; only the first line has a timestamp):
- *   03:59:12.941 SCRIPT    (E): Virtual Machine Exception
- *   Reason: NULL pointer to instance. Variable 'm_bIsListeningToSpec'   (may continue on more lines)
- *   Class:      'EditorMenuUI'                                         (optional)
- *   Function: 'OnMenuUpdate'
- *   Stack trace:
- *   Scripts/Game/Systems/UI/Menus/COA_EditorMenuUI.c:81 Function OnMenuUpdate
- * The stack ends at a blank line (Workbench, client) or straight at the next timestamped line (server).
- */
-
 export interface Frame {
   file: string;
   line: number;
@@ -23,19 +8,22 @@ export interface ScriptErrorGroup {
   kind: "vme" | "error";
   key: string;
   count: number;
-  /** Local time of the first and last entry, epoch ms (1970-01-01 when the log has no header). */
   first: number;
   last: number;
   sessions: string[];
-  /** vme: reason (lines joined), class, function, first stack. error: masked message and raw examples. */
   reason?: string;
   className?: string;
   func?: string;
   frames: Frame[];
   message?: string;
   examples: string[];
+  attribution?: Attribution;
+  firstLine?: string;
+  afterVerdict?: boolean;
+  lateFrames?: Frame[];
 }
 
+export type Attribution = "own" | "other" | "unknown";
 export interface ScriptErrorSummary {
   vme: number;
   errors: number;
@@ -45,33 +33,25 @@ export interface ScriptErrorSummary {
 
 export interface ParserOptions {
   kinds?: ("vme" | "error")[];
-  /** Stack frames kept per group (default 5). */
   frames?: number;
-  /** `HH:MM[:SS]`: only entries at or after this local time (the day comes from the log start). */
   since?: string;
-  /** Session name recorded on each group (the log folder name). */
   session?: string;
+  attribute?: (frames: readonly Frame[]) => Attribution;
 }
 
 const TIME = /^(\d\d):(\d\d):(\d\d)\.(\d{3})/;
 const HEADER = /^Log .* started at (\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)/;
 const VME_START = /^\d\d:\d\d:\d\d\.\d{3}\s+SCRIPT\s+\(E\): Virtual Machine Exception$/;
-const SCRIPT_ERROR = /^\d\d:\d\d:\d\d\.\d{3}\s+SCRIPT\s+\(E\): (.+)$/;
+export const SCRIPT_ERROR = /^\d\d:\d\d:\d\d\.\d{3}\s+SCRIPT\s+\(E\): (.+)$/;
 const FRAME = /^(\S.*\.c):(\d+) Function (\S+)$/;
 const DAY = 24 * 3600_000;
-/** Lines can be a few ms out of order and a DST fall-back repeats an hour, so only a time this far before the previous one is the next day. */
 const REORDER_MS = 3600_000 + 60_000;
 
-/** Start time of a log from its header line `Log <path> started at YYYY-MM-DD HH:MM:SS`, local epoch ms. */
 export function parseLogHeader(line: string): number | undefined {
   const m = HEADER.exec(line);
   return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : undefined;
 }
 
-/**
- * Local epoch ms of a line's leading `HH:MM:SS.mmm`: the first such time at or after `prevMs` (else the header,
- * else 1970-01-01), less REORDER_MS. Time only moves forward, so runs cross midnight.
- */
 export function parseLogTime(header: number | undefined, line: string, prevMs?: number): number | undefined {
   const m = TIME.exec(line);
   if (!m) return undefined;
@@ -83,7 +63,6 @@ export function parseLogTime(header: number | undefined, line: string, prevMs?: 
   return t < ref - REORDER_MS ? at(1) : t >= ref - REORDER_MS + DAY ? at(-1) : t;
 }
 
-/** `HH:MM:SS.mmm`, with `YYYY-MM-DD` and `sep` in front when withDate. */
 export function formatLogTime(ms: number, withDate = false, sep = " "): string {
   const d = new Date(ms);
   const p = (n: number, w = 2) => String(n).padStart(w, "0");
@@ -91,7 +70,6 @@ export function formatLogTime(ms: number, withDate = false, sep = " "): string {
   return `${date}${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 }
 
-/** Mask the variable parts of a runtime error so repeats group: resource names (paths may hold spaces, so up to the extension) and numbers. */
 export const maskMessage = (msg: string) =>
   msg.replace(/\{[0-9A-Fa-f]{16}\}(?:[^'"\n]*?\.[A-Za-z]{1,8}\b)?/g, "<resource>").replace(/\b\d+(\.\d+)?\b/g, "<n>").trim();
 
@@ -103,9 +81,10 @@ interface Block {
   frames: Frame[];
   inReason: boolean;
   inStack: boolean;
+  firstLine?: string;
+  afterVerdict?: boolean;
 }
 
-/** Line-by-line state machine; feed every line of one log in order, then read `summary()`. */
 export function scriptErrorParser(opts: ParserOptions = {}) {
   const kinds = new Set(opts.kinds ?? ["vme", "error"]);
   const maxFrames = opts.frames ?? 5;
@@ -114,6 +93,7 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
   let prev: number | undefined;
   let since: number | undefined;
   let cur: Block | undefined;
+  let cutoff: { group: ReturnType<typeof groupOf>; frames: number } | undefined;
   let vme = 0;
   let errors = 0;
   let lines = 0;
@@ -126,20 +106,29 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
     if (example && e.examples.length < 3 && !e.examples.includes(example)) e.examples.push(example);
   };
 
+  const groupOf = (b: Block, incomplete = false) => {
+    const reason = b.reason.join(" ");
+    const func = b.func?.replace(/#\d+$/, "");
+    const top = b.frames[0];
+    const attribution = incomplete ? "unknown" : opts.attribute?.(b.frames);
+    const key = ["vme", b.reason[0] ?? "", b.className ?? "", func ?? "", top ? `${top.file.toLowerCase()}:${top.line}` : "", top?.func.replace(/#\d+$/, "") ?? ""].join("|");
+    return { kind: "vme" as const, key: attribution ? `${key}|${attribution}|${!!b.afterVerdict}${incomplete ? "|open" : ""}` : key,
+      reason, className: b.className, func, frames: b.frames.slice(0, maxFrames),
+      ...(attribution && { attribution, firstLine: b.firstLine, afterVerdict: b.afterVerdict }) };
+  };
+
   const finish = () => {
     const b = cur!;
     cur = undefined;
     vme++;
-    const reason = b.reason.join(" ");
-    const func = b.func?.replace(/#\d+$/, "");
-    const top = b.frames[0];
-    // Client logs spell the same file Scripts/... and scripts/...; #n suffixes differ per instance.
-    const key = ["vme", b.reason[0] ?? "", b.className ?? "", func ?? "", top ? `${top.file.toLowerCase()}:${top.line}` : ""].join("|");
-    add({ kind: "vme", key, reason, className: b.className, func, frames: b.frames.slice(0, maxFrames) }, b.time);
+    if (cutoff) {
+      add({ ...cutoff.group, lateFrames: b.frames.slice(cutoff.frames, cutoff.frames + maxFrames) }, b.time);
+      cutoff = undefined;
+    } else add(groupOf(b), b.time);
   };
 
   return {
-    line(raw: string): void {
+    line(raw: string, afterVerdict = false): void {
       lines++;
       const l = raw.trimEnd();
       if (header === undefined && prev === undefined) header = parseLogHeader(l);
@@ -158,7 +147,7 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
           }
           finish();
         } else if (t !== undefined) {
-          finish(); // cut block: next entry before a stack trace
+          finish();
         } else {
           let m: RegExpExecArray | null;
           if (l.startsWith("Reason:")) {
@@ -173,7 +162,7 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
           } else if (l === "Stack trace:") {
             cur.inStack = true;
           } else if (cur.inReason && l.trim()) {
-            cur.reason.push(l.trim()); // reasons span lines, with blank lines between
+            cur.reason.push(l.trim());
           }
           return;
         }
@@ -181,17 +170,33 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
 
       if (t === undefined || (since !== undefined && t < since)) return;
       if (VME_START.test(l)) {
-        if (kinds.has("vme")) cur = { time: t, reason: [], frames: [], inReason: false, inStack: false };
+        if (kinds.has("vme")) cur = { time: t, reason: [], frames: [], inReason: false, inStack: false,
+          ...(opts.attribute && { firstLine: l, afterVerdict }) };
         return;
       }
       const m = SCRIPT_ERROR.exec(l);
       if (!m || !kinds.has("error") || m[1].startsWith('@"') || m[1].startsWith("Can't compile")) return;
       errors++;
       const message = maskMessage(m[1]);
-      add({ kind: "error", key: `error|${message}`, message, frames: [] }, t, m[1].trim());
+      add({ kind: "error", key: `error|${message}${opts.attribute ? `|${afterVerdict}` : ""}`, message, frames: [],
+        ...(opts.attribute && { attribution: "unknown", firstLine: l, afterVerdict }) }, t, m[1].trim());
     },
 
-    /** Groups by count, highest first. A block cut off at the end of the log is counted as is. */
+    count(): Record<Attribution, number> {
+      const counts = { own: 0, other: 0, unknown: 0 };
+      for (const g of groups.values()) if (!g.afterVerdict) counts[g.attribution ?? "unknown"] += g.count;
+      if (cur && !cur.afterVerdict) counts.unknown++;
+      return counts;
+    },
+
+    hasOpenBlock(): boolean {
+      return cur !== undefined;
+    },
+
+    markVerdict(): void {
+      if (cur) cutoff = { group: groupOf(cur, true), frames: cur.frames.length };
+    },
+
     summary(): ScriptErrorSummary {
       if (cur) finish();
       return { vme, errors, lines, groups: [...groups.values()].sort((a, b) => b.count - a.count) };
@@ -199,14 +204,12 @@ export function scriptErrorParser(opts: ParserOptions = {}) {
   };
 }
 
-/** Stream wrapper over `scriptErrorParser` (e.g. a `readline` interface). */
 export async function parseScriptErrors(src: AsyncIterable<string> | Iterable<string>, opts: ParserOptions = {}): Promise<ScriptErrorSummary> {
   const p = scriptErrorParser(opts);
   for await (const l of src) p.line(l);
   return p.summary();
 }
 
-/** Join per-session summaries by group key (`sessions > 1`). */
 export function mergeSummaries(parts: ScriptErrorSummary[]): ScriptErrorSummary {
   const groups = new Map<string, ScriptErrorGroup>();
   for (const part of parts) {

@@ -8,22 +8,16 @@ export interface HtmlEntry {
   html: string;
 }
 
-/** A Doxygen HTML docs set, read from a folder or a zip. */
 export interface DocSource {
-  /** Read one file by its Doxygen filename (e.g. "annotated.html"). */
   read(filename: string): string | null;
-  /** Iterate HTML files whose filename matches the pattern. */
   list(pattern: RegExp): Generator<HtmlEntry>;
 }
 
-// Workbench has shipped these docs under several names over time:
-// older builds had zips, current builds ship extracted folders with an html/ subdir.
 const DOC_NAMES = {
   enfusion: ["EnfusionScriptAPIPublic", "EnfusionScriptAPI"],
   arma: ["ArmaReforgerScriptAPIPublic"],
 } as const;
 
-/** Docs set backed by a plain directory of Doxygen HTML files. */
 export function dirDocSource(dir: string): DocSource {
   return {
     read(filename) {
@@ -65,10 +59,6 @@ function zipDocSource(zipPath: string, prefix: string): DocSource {
   };
 }
 
-/**
- * Locate the Doxygen docs bundled with Arma Reforger Tools
- * (`<workbench>/Workbench/docs/...`), as a folder or a legacy zip.
- */
 export function localDocSource(
   workbenchPath: string,
   source: "enfusion" | "arma"

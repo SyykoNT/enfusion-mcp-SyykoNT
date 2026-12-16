@@ -1,12 +1,12 @@
 import { describe, it, expect, vi, afterAll } from "vitest";
+import { stubLaunch } from "../helpers/launch.js";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../../src/config.js";
 
-// The Coalition Mission Making Guide makes Documents\My Games\ArmaReforgerWorkbench\addons a junction
-// (mklink /J) to the game's Workshop cache ArmaReforger\addons. Both live in a temp home here.
 vi.mock("../../src/utils/process.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/process.js")>()),
   findPids: vi.fn(() => []),
@@ -25,16 +25,20 @@ writeFileSync(join(cache, "SomeMod_1111111111111111", "ServerData.json"), "{}");
 mkdirSync(join(myGames, "ArmaReforgerWorkbench"), { recursive: true });
 if (win) execFileSync("cmd", ["/d", "/c", "mklink", "/J", wbAddons, cache], { stdio: "ignore", windowsHide: true });
 
+vi.mock("../../src/workbench/launch-preflight.js", async (orig) => {
+  const m = await orig<typeof import("../../src/workbench/launch-preflight.js")>();
+  m.probe.platform = "linux";
+  return m;
+});
 const { forbiddenRoot } = await import("../../src/utils/safe-path.js");
 const { WorkbenchClient } = await import("../../src/workbench/client.js");
 
 afterAll(() => {
   Object.assign(process.env, saved);
-  if (win) execFileSync("cmd", ["/d", "/c", "rmdir", wbAddons], { stdio: "ignore", windowsHide: true }); // removes the junction only
+  if (win) execFileSync("cmd", ["/d", "/c", "rmdir", wbAddons], { stdio: "ignore", windowsHide: true });
   rmSync(home, { recursive: true, force: true });
 });
 
-// The fork's defaults when ENFUSION_PROJECT_PATH is unset: projectPath = the junction
 const config = { projectPath: wbAddons, workshopPath: cache, workbenchPath: join(home, "tools") } as Config;
 
 describe.skipIf(!win)("write guard under the guide's addons junction", () => {
@@ -45,9 +49,8 @@ describe.skipIf(!win)("write guard under the guide's addons junction", () => {
 
   it("wb_launch without gprojPath refuses and writes nothing", async () => {
     const before = readdirSync(cache, { recursive: true });
-    const err = await new WorkbenchClient("127.0.0.1", 1, config).ensureRunning().catch((e: Error) => e);
+    const err = await stubLaunch(new WorkbenchClient("127.0.0.1", 1, config)).ensureRunning().catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
-    // Recorded for the README (DOCS-COAL)
     console.log(`wb_launch reply: ${(err as Error).message}`);
     expect((err as Error).message).toMatch(/is inside/);
     expect(readdirSync(cache, { recursive: true })).toEqual(before);

@@ -1,28 +1,34 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { gprojOpenRefusal, isProjectPath, isWorldPath, type WorkbenchClient } from "../workbench/client.js";
+import { isAbsolute } from "node:path";
+import type { Config } from "../config.js";
+import { resolveAddonTarget } from "../pak/stack.js";
+import { sameRealPath } from "../utils/safe-path.js";
+import { actionArg } from "../utils/action-arg.js";
+import { gprojOpenRefusal, laneGate, isProjectPath, isWorldPath, type WorkbenchClient } from "../workbench/client.js";
 import { formatConnectionStatus } from "../workbench/status.js";
 
-export function registerWbProjects(server: McpServer, client: WorkbenchClient): void {
+export function registerWbProjects(server: McpServer, client: WorkbenchClient, config: Config): void {
   server.registerTool(
     "wb_projects",
     {
       description:
-        "Query project information from the Workbench. List all loaded addon projects, locate a specific project by name, or open a world (.ent) in the World Editor. " +
+        "Default action: list. Query project information from the Workbench. List all loaded addon projects, locate a specific project by name, or open a world (.ent) in the World Editor. " +
         "A .gproj is refused before anything is sent: opening a project file this way does not load a project in Workbench 1.9 (it is refused and leaves the world unstable, or opens the modal Project Settings window); start Workbench on that project with wb_launch instead. " +
         "Opening a .ent while the current world has unsaved changes makes Workbench ask \"Loading world\" (Yes/No/Cancel), and that dialog blocks every MCP call until a person answers it, so open refuses then " +
-        "(local Workbench on Windows only; it opens with a warning when it cannot check). A layer this MCP created with wb_layers counts as unsaved until wb_save runs. Run wb_save first, or let the user discard the changes in Workbench.",
+        "(local Workbench on Windows only; it opens with a warning when it cannot check). A layer this MCP created with wb_layers counts as unsaved until a save is confirmed or its .layer file is on disk and the title shows no *. Run wb_save first, or let the user discard the changes in Workbench.",
       inputSchema: {
-        action: z
-          .enum(["list", "locate", "open"])
+        action: actionArg(["list", "locate", "open"], "list")
           .describe("Action: list (all loaded projects), locate (find specific project path), or open (open a .ent world; a .gproj is refused, use wb_launch)"),
         name: z
           .string()
           .optional()
-          .describe("Project/addon name to locate (required for locate action), or .ent world path (required for open action)"),
+          .describe("Addon name, ID, GUID or folder path to locate (required for locate action), or .ent world path (required for open action)"),
       },
     },
     async ({ action, name }) => {
+      const held = action === "open" && name && !isProjectPath(name) ? await laneGate(client) : undefined;
+      if (held) return { content: [{ type: "text" as const, text: held }], isError: true };
       let warn = "";
       try {
         if (action === "open") {
@@ -72,25 +78,28 @@ export function registerWbProjects(server: McpServer, client: WorkbenchClient): 
             };
           }
 
-          const result = await client.call<Record<string, unknown>>("LocateProject", {
-            name,
-          });
-
-          const path = result.path || result.projectPath || "(not found)";
+          const { root, shadowed } = resolveAddonTarget(config, name);
+          const answers: string[] = [];
+          for (const folder of isAbsolute(name) ? [root] : [root, ...shadowed]) {
+            const result = await client.call<Record<string, unknown>>("LocateProject", { path: `${folder.replace(/\\/g, "/")}/` }, { tolerateErrorStatus: true });
+            if (String(result.status).toUpperCase() !== "OK") {
+              answers.push(`- ${folder}: ${result.message || "Workbench gave no reason"}`);
+            } else if (!sameRealPath(String(result.projectPath), folder)) {
+              answers.push(`- ${folder}: Workbench names the addon ${result.projectName} at ${result.projectPath} instead`);
+            } else {
+              return {
+                content: [{ type: "text" as const, text: `**Project Located**\n\n- **Name:** ${result.projectName}\n- **Path:** ${result.projectPath}${formatConnectionStatus(client)}` }],
+              };
+            }
+          }
           return {
-            content: [
-              {
-                type: "text" as const,
-                text: `**Project Located**\n\n- **Name:** ${name}\n- **Path:** ${path}${result.guid ? `\n- **GUID:** ${result.guid}` : ""}${formatConnectionStatus(client)}`,
-              },
-            ],
+            content: [{ type: "text" as const, text: `**Workbench did not locate ${name}**\n\n${answers.join("\n")}\n\nUse action list for the loaded addons.${formatConnectionStatus(client)}` }],
+            isError: true,
           };
         }
 
-        // list
         const result = await client.call<Record<string, unknown>>("GetLoadedProjects");
 
-        // Workbench 1.8 answers {"Loaded Projects": ["ArmaReforger", "MyMod"]}
         const projects = [result["Loaded Projects"], result.projects, result.addons].find(Array.isArray) ?? [];
 
         if (projects.length === 0) {

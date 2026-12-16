@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { WorkbenchClient } from "../../src/workbench/client.js";
+import { WorkbenchError, type WorkbenchClient } from "../../src/workbench/client.js";
 import { registerScenarioTools } from "../../src/tools/wb-scenario.js";
 
 type Result = { content: { text: string }[]; isError?: boolean };
@@ -33,4 +33,53 @@ describe("scenario_create (type base) next steps", () => {
       expect(text).not.toContain("one MOB per faction");
     }
   });
+});
+
+it("stops cleaning up once Workbench stops answering, and names what is still placed", async () => {
+  const sent: string[] = [];
+  const normal = client.call;
+  client.call = (async (f: string, p: { name?: string }) => {
+    sent.push(f);
+    if (sent.length > 2) throw new WorkbenchError('a dialog blocks Workbench: "Reload world"', "TIMEOUT");
+    return { status: "ok", name: p.name };
+  }) as never;
+  const r = await create({ type: "base", baseName: "Alpha", baseFaction: "US", baseType: "MOB", position: "1 0 1", patrolCount: 3 });
+  client.call = normal;
+  expect(r.isError).toBe(true);
+  expect(sent).not.toContain("EMCP_WB_DeleteEntity");
+  expect(r.content[0].text).toContain("Placed and not confirmed deleted: ");
+  expect(r.content[0].text).toContain('"Reload world"');
+  expect(r.content[0].text).not.toContain("No entities needed cleanup.");
+});
+
+it("names an entity whose creation got no answer, and a dialog first met during cleanup", async () => {
+  const normal = client.call;
+  const dialog = () => new WorkbenchError('a dialog blocks Workbench: "Reload world"', "TIMEOUT");
+  const make = () => create({ type: "base", baseName: "Alpha", baseFaction: "US", baseType: "MOB", position: "1 0 1", patrolCount: 0 });
+  client.call = (async () => { throw dialog(); }) as never;
+  expect((await make()).content[0].text).toContain('"Alpha_Base" may still be created');
+  let creates = 0;
+  client.call = (async (f: string) => {
+    if (f === "EMCP_WB_DeleteEntity") throw dialog();
+    if (f === "EMCP_WB_CreateEntity" && ++creates === 2) throw new WorkbenchError("no such prefab", "API_ERROR");
+    return { status: "ok" };
+  }) as never;
+  const text = (await make()).content[0].text;
+  client.call = normal;
+  expect(text).toContain("no such prefab");
+  expect(text).toContain('"Reload world"');
+  expect(text).toContain("Alpha_Base");
+});
+
+it("names what is left when the handlers are gone before cleanup", async () => {
+  const normal = client.call;
+  client.call = (async (f: string) => {
+    if (f === "EMCP_WB_CreateEntity") return { status: "ok" };
+    throw new WorkbenchError("the MCP handlers are not loaded", "HANDLERS_ABSENT");
+  }) as never;
+  const r = await create({ type: "base", baseName: "Alpha", baseFaction: "US", baseType: "MOB", position: "1 0 1", patrolCount: 0 });
+  client.call = normal;
+  expect(r.isError).toBe(true);
+  expect(r.content[0].text).toContain("Placed and not confirmed deleted: Alpha_Base");
+  expect(r.content[0].text).not.toContain("No entities needed cleanup.");
 });

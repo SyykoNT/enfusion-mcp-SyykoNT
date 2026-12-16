@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { levenshtein, trigramSimilarity } from "../../src/utils/fuzzy.js";
+import { fuzzyNameScore, levenshtein, trigramSimilarity } from "../../src/utils/fuzzy.js";
 
 describe("levenshtein", () => {
   it("returns 0 for identical strings", () => {
@@ -55,5 +55,14 @@ describe("trigramSimilarity", () => {
   it("handles short strings", () => {
     expect(trigramSimilarity("ab", "ab")).toBe(1);
     expect(trigramSimilarity("a", "b")).toBe(0);
+  });
+});
+
+describe("very long text", () => {
+  it("is answered at once", () => {
+    const long = "ab".repeat(100_000);
+    const start = Date.now();
+    for (let i = 0; i < 20_000; i++) expect(fuzzyNameScore("scr_basegamemode", long)).toBe(0);
+    expect(Date.now() - start).toBeLessThan(5_000);
   });
 });

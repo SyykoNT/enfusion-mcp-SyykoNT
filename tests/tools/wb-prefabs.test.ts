@@ -1,13 +1,16 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Socket } from "node:net";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Config } from "../../src/config.js";
 import { WorkbenchClient } from "../../src/workbench/client.js";
 import { registerWbPrefabs, locateRequest } from "../../src/tools/wb-prefabs.js";
 import { decodeInt32LE, decodePascalString, encodePascalString } from "../../src/workbench/protocol.js";
 
 type Result = { content: { text: string }[]; isError?: boolean };
 
-/** Fake Workbench NET API (same shape as the one in wb-save.test.ts): answers with handler(apiFunc, params). */
 function mockWorkbench(handler: (apiFunc: string, params: Record<string, unknown>) => unknown) {
   const server = createServer({ allowHalfOpen: true }, (socket: Socket) => {
     const chunks: Buffer[] = [];
@@ -32,13 +35,12 @@ afterEach(async () => {
   mock = undefined;
 });
 
-/** wb_prefabs locate against a mock that records every NET API call and replies with `reply`. */
 async function locate(searchPath: string, reply: unknown = { status: "OK", message: "", prefabsPaths: [] }) {
   const calls: { f: string; p: Record<string, unknown> }[] = [];
   mock = mockWorkbench((f, p) => (calls.push({ f, p }), reply));
   const client = new WorkbenchClient("127.0.0.1", mock.port);
   let tool: ((args: Record<string, unknown>) => Promise<Result>) | undefined;
-  registerWbPrefabs({ registerTool: (_n: string, _d: unknown, h: typeof tool) => (tool = h) } as unknown as McpServer, client);
+  registerWbPrefabs({ registerTool: (_n: string, _d: unknown, h: typeof tool) => (tool = h) } as unknown as McpServer, client, {} as Config);
   return { calls, r: await tool!({ action: "locate", searchPath }) };
 }
 
@@ -101,5 +103,36 @@ describe("wb_prefabs locate", () => {
     const { r } = await locate("Prefabs/Nope", { status: "ERROR", message, prefabsPaths: null });
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toContain(message);
+  });
+});
+
+describe("wb_prefabs getGuid", () => {
+  it("reads the GUID from the addon files, and says when there is none", async () => {
+    const root = mkdtempSync(join(tmpdir(), "emcp-guid-"));
+    try {
+      const dir = join(root, "MyMod");
+      mkdirSync(join(dir, "Prefabs"), { recursive: true });
+      writeFileSync(join(dir, "MyMod.gproj"), 'GameProject {\n ID "MyMod"\n GUID "AAAAAAAAAAAAAAA1"\n TITLE "MyMod"\n}\n');
+      writeFileSync(join(dir, "Prefabs", "A.et"), "GenericEntity {\n}\n");
+      writeFileSync(join(dir, "Prefabs", "A.et.meta"), 'MetaFileClass {\n Name "{C012BB3488BEA0C2}Prefabs/A.et"\n}\n');
+      writeFileSync(join(dir, "Prefabs", "B.et"), "GenericEntity {\n}\n");
+      const copy = join(root, "workshop", "MyMod_AAAAAAAAAAAAAAA1");
+      mkdirSync(join(copy, "Prefabs"), { recursive: true });
+      writeFileSync(join(copy, "addon.gproj"), 'GameProject {\n ID "MyMod"\n GUID "AAAAAAAAAAAAAAA1"\n TITLE "MyMod"\n}\n');
+      writeFileSync(join(copy, "Prefabs", "C.et"), "GenericEntity {\n}\n");
+      writeFileSync(join(copy, "Prefabs", "C.et.meta"), 'MetaFileClass {\n Name "{C012BB3488BEA0C3}Prefabs/C.et"\n}\n');
+      let tool!: (a: Record<string, unknown>) => Promise<Result>;
+      registerWbPrefabs({ registerTool: (_n: string, _d: unknown, h: typeof tool) => { tool = h; } } as never, {} as never, { projectPath: root, workshopPath: join(root, "workshop"), gamePath: join(root, "game") } as Config);
+      for (const templatePath of ["Prefabs/A.et", "./Prefabs\\A.et", "$MyMod:Prefabs/A.et"]) {
+        expect((await tool({ action: "getGuid", templatePath })).content[0].text).toContain("{C012BB3488BEA0C2}Prefabs/A.et (MyMod");
+      }
+      expect((await tool({ action: "getGuid", templatePath: "Prefabs/C.et" })).content[0].text).toContain(copy);
+      expect((await tool({ action: "getGuid", templatePath: "{FFFFFFFFFFFFFFFF}Prefabs/A.et" })).content[0].text).toContain("not the GUID you gave");
+      for (const templatePath of ["Prefabs/B.et", "$Other:Prefabs/A.et"]) {
+        expect((await tool({ action: "getGuid", templatePath })).isError).toBe(true);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

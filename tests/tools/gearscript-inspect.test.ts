@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 import { registerGearscriptInspect, type Loadout } from "../../src/tools/gearscript-inspect.js";
-
-// Hand-written fixtures only: CRF and the Lobby are under the Arma Public License, so nothing is copied from them.
+import { CRF_GUID, LOBBY_GUID } from "../../src/utils/coalition-paths.js";
 
 const GUID = "ABCDEF0123456789";
 
@@ -61,7 +61,6 @@ const GLOBAL_ROLES = rolesConfig(
   role("2000000000000008", "RIFLEMAN_ANTITANK", { weapons: ["RIFLE", "AT"], mags: ["RIFLE_MAG", "AT_MAG"] }),
   role("2000000000000009", "VEHICLE_LEAD", { slot: "SQUAD_LEADER", weapons: ["CARBINE"], mags: ["CARBINE_MAG"], items: ["LONGRANGE_RADIO"] })
 );
-// CRF-style override: same path and GUID, only a new role added by {ID}
 const CRF_ROLES_OVERRIDE = rolesConfig(role("3000000000000001", "ZOMBIE", { name: "Zombie" }));
 const CVON_ROLES = rolesConfig(
   role("4000000000000001", "RIFLEMAN", { weapons: ["RIFLE"], mags: ["RIFLE_MAG"], items: ["SHORTRANGE_RADIO"] }),
@@ -189,6 +188,7 @@ const put = (rel: string, text: string) => {
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "emcp-gs-"));
   put("CRF/Tools/Validation/validate_mission.py", "");
+  put("COALITION-Lobby/addon.gproj", `GameProject {\n GUID "${LOBBY_GUID}"\n}\n`);
   put("CRF/Scripts/Game/Mod/CRF_Enums.c", "modded enum COA_EGearRole\n{\n\tZOMBIE,\n}\n");
   put("CRF/Configs/Gearscripts/COA_Global_Roles_Config.conf", CRF_ROLES_OVERRIDE);
   put("CRF/Configs/Gearscripts/Test/GS_Alpha.conf", GEARSCRIPT);
@@ -204,13 +204,11 @@ beforeAll(() => {
   put("COALITION-Lobby/Configs/Gearscripts/COA_Global_Roles_Config.conf", GLOBAL_ROLES);
   put("COALITION-Lobby/Configs/Gearscripts/Extra/CVON_Roles.conf", CVON_ROLES);
   put("COALITION-Lobby/Prefabs/!Systems/!Lobby/COA_Lobby.et", `COA_Lobby {\n components {\n  CVON_VONGameModeComponent "{6000000000000009}" {\n  }\n }\n${settings("OPFOR")}\n}\n`);
-  // CVON switched off with CIV settings in the mission; and a mission that inherits OPFOR settings and CVON from COA_Lobby.et
   put("CRF/Worlds/Testland/CivOff.ent", "SubScene {\n}\n");
   put("CRF/Worlds/Testland/CivOff_Layers/_INIT.layer", lobbyEntity(
     ` m_bUseCVON 0\n${slotsField("m_CIVSlots", ["MEDIC", "SQUAD_LEAD", "MEDIC"])}\n m_CIVILIANGearScriptSettings COA_GearScriptContainer "{6000000000000003}" {\n  m_rGearScript "{${GUID}}Configs/Gearscripts/Test/GS_Alpha.conf"\n  m_bEnableGIRadios 1\n }`
   ));
   put("CRF/Worlds/Testland/Cvon.ent", "SubScene {\n}\n");
-  // Old missions place the Lobby from a path that no longer exists
   put("CRF/Worlds/Testland/Cvon_Layers/_INIT.layer", lobbyEntity(slotsField("m_OPFORSlots", ["RIFLEMAN"])).replace("!Systems/!Lobby", "Systems/!Lobby"));
   registerGearscriptInspect(
     { registerTool: (_n: string, _d: unknown, h: Handler) => void (handler = h) } as unknown as McpServer,
@@ -264,7 +262,6 @@ describe("gearscript_inspect rules", () => {
     expect(all.AUTOMATIC_RIFLEMAN.slotType).toBe("GENERAL_INFANTRY");
     expect(counts(all.AUTOMATIC_RIFLEMAN)).toEqual([6, 0]);
     expect(counts(all.ASSISTANT_AUTOMATIC_RIFLEMAN)).toEqual([0, 2]);
-    // The assistant's own rifle pool keeps both options, each with its own magazines
     expect(all.ASSISTANT_AUTOMATIC_RIFLEMAN.weapons[0].options.map((o) => o.mags[0].count)).toEqual([8, 6]);
   });
 
@@ -299,6 +296,27 @@ describe("gearscript_inspect rules", () => {
 });
 
 describe("gearscript_inspect lookup and output", () => {
+  it("reads and labels data-only copies, even when the CRF validator marker is absent", async () => {
+    const crfPath = join(root, "CRF-no-marker"), lobbyPath = join(root, "COALITION-Lobby");
+    cpSync(join(root, "CRF"), crfPath, { recursive: true, filter: (p) => !p.endsWith("validate_mission.py") });
+    for (const [dir, guid] of [[crfPath, CRF_GUID], [lobbyPath, LOBBY_GUID]]) {
+      writeFileSync(join(dir, "addon.gproj"), `GameProject {\n GUID "${guid}"\n}\n`);
+    }
+    let read!: Handler;
+    registerGearscriptInspect(
+      { registerTool: (_n: string, _d: unknown, h: Handler) => { read = h; } } as unknown as McpServer,
+      { projectPath: join(root, "empty-projects"), gamePath: join(root, "no-game") } as Config,
+    );
+    try {
+      const result = await read({ crfPath, lobbyPath, gearscript: "GS_Alpha.conf", roles: ["MEDIC"], format: "json" });
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0].text).copies).toEqual({
+        crf: `data-only, not a git checkout (${crfPath})`, lobby: `data-only, not a git checkout (${lobbyPath})`,
+      });
+    } finally {
+      rmSync(crfPath, { recursive: true, force: true });
+    }
+  });
   it("finds a gearscript by bare name, {GUID}path or absolute path", async () => {
     for (const gearscript of ["GS_Alpha", `{${GUID}}Configs/Gearscripts/Test/GS_Alpha.conf`, join(root, "CRF", "Configs", "Gearscripts", "Test", "GS_Alpha.conf")]) {
       const r = await call({ gearscript, roles: ["MEDIC"] });
@@ -321,13 +339,13 @@ describe("gearscript_inspect lookup and output", () => {
     expect((await call({ gearscript: "NotGs.conf" })).content[0].text).toContain("is not a COA_GearScriptConfig (its root is COA_Something)");
     const r = await call({ roles: ["NOPE"] });
     expect(r.isError).toBe(true);
-    expect(r.content[0].text).toMatch(/Unknown role NOPE\. COA_EGearRole names: UNARMED, .*PILOT, ZOMBIE$/);
+    expect(r.content[0].text).toMatch(/Unknown role NOPE\. COA_EGearRole names: UNARMED, .*PILOT, ZOMBIE\nCRF:/);
   });
 
   it("picks the roles config named in the gear manager; the global one gets CRF's override merged", async () => {
     const cvon = await call({ cvon: true });
     expect(cvon.content[0].text).toContain("Roles config: CVON, {5555666677778888}Configs/Gearscripts/Extra/CVON_Roles.conf (from COALITION-Lobby)");
-    expect(cvon.content[0].text).toContain(`\nCRF: clone unknown (${join(root, "CRF")})\nLobby: clone unknown (${join(root, "COALITION-Lobby")})\n`);
+    expect(cvon.content[0].text).toContain(`\nCRF: trusted clone not a git checkout (${join(root, "CRF")})\nLobby: trusted clone not a git checkout (${join(root, "COALITION-Lobby")})\n`);
     expect(Object.keys(await loadouts({ cvon: true }))).toEqual(["RIFLEMAN", "SQUAD_LEAD"]);
     expect((await call({})).content[0].text).toContain("(from COALITION-Lobby + override in CRF; cvon: false)");
     expect(Object.keys(await loadouts())).toContain("ZOMBIE");
@@ -335,7 +353,6 @@ describe("gearscript_inspect lookup and output", () => {
 
   it("reports custom gear for roles not in the roles config", async () => {
     expect((await call({})).content[0].text).toContain("- Custom gear for roles not in the roles config: PILOT");
-    // Null role config: infantry medical and default items are listed but not given
     const pilot = (await loadouts({ roles: ["PILOT"] })).PILOT;
     expect(given(pilot)).toEqual([]);
     expect(pilot.items.map((i) => [i.source, i.why])).toEqual([
@@ -365,11 +382,11 @@ describe("gearscript_inspect lookup and output", () => {
         { projectPath: linked, gamePath: join(root, "no-game") } as Config
       );
       const text = (await h({ gearscript: "GS_Alpha.conf", cvon: false, usedBy: true, roles: ["MEDIC"], format: "markdown" })).content[0].text;
-      expect(text).toContain(`CRF: clone unknown (${join(linked, "CRF")})`);
+      expect(text).toContain(`CRF: trusted clone not a git checkout (${join(linked, "CRF")})`);
       expect(text).toContain("- Used by: 2 mission file(s)");
       expect(text).toContain("  - CRF/Worlds/Testland/Mission_Layers/_INIT.layer: m_CIVILIANGearScriptSettings");
     } finally {
-      for (const name of ["CRF", "COALITION-Lobby"]) execFileSync("cmd", ["/d", "/c", "rmdir", join(linked, name)], { stdio: "ignore", windowsHide: true }); // the junctions only
+      for (const name of ["CRF", "COALITION-Lobby"]) execFileSync("cmd", ["/d", "/c", "rmdir", join(linked, name)], { stdio: "ignore", windowsHide: true });
     }
   });
 
@@ -401,6 +418,6 @@ describe("gearscript_inspect from a mission world and side", () => {
     expect([j.cvon, j.rolesConfig]).toEqual([true, "{5555666677778888}Configs/Gearscripts/Extra/CVON_Roles.conf"]);
     expect(j.radios).toEqual({ leadership: true, gi: false, rto: true });
     expect(j.loadouts.map((l: Loadout) => l.role)).toEqual(["RIFLEMAN"]);
-    expect((await handler({ world: "Worlds/Testland/Cvon.ent", usedBy: false, format: "json" })).content[0].text).toBe("Pass world and side together.");
+    expect((await handler({ world: "Worlds/Testland/Cvon.ent", usedBy: false, format: "json" })).content[0].text).toMatch(/^Pass world and side together\.\nCRF:.*Lobby:/);
   });
 });

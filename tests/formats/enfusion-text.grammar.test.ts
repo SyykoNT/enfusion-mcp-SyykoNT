@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parse, parseAll, serialize, serializeAll, setProperty, getProperty, type EnfusionNode } from "../../src/formats/enfusion-text.js";
 
-// Hand-written snippets of the shapes found in game and addon files (XC-I1 section 2.1, D01 to D21)
 const D = {
   append: 'S {\n Filenames + {\n  "a.wav"\n }\n ActionRefs +{\n  "b"\n }\n}',
   numbers: "L {\n Layers 0x4040 0\n Scale 1e-05 0 -0.5\n}",
@@ -108,7 +107,7 @@ describe("enfusion-text parser", () => {
   it("D09: quoted key as a block head", () => {
     const n = parse(D.quotedKey);
     expect(n.children[0].type).toBe("Additional hit zones");
-    n.children[0].append = true; // head edited: canonical text must quote the key
+    n.children[0].append = true;
     expect(serialize(n)).toContain('"Additional hit zones" + {');
   });
 
@@ -170,7 +169,7 @@ describe("enfusion-text serializer", () => {
     setProperty(n, "Class", "COA_Other");
     setProperty(n, "m_eType", "Bravo");
     expect(serialize(n)).toBe('C {\n m_sName "Bravo"\n ID "2"\n Class "COA_Other"\n m_eType Bravo\n}');
-    setProperty(n, "m_eType", "has space\tand tab"); // cannot stay bare; a TAB stays literal
+    setProperty(n, "m_eType", "has space\tand tab");
     expect(serialize(n)).toContain(' m_eType "has space\tand tab"');
   });
 

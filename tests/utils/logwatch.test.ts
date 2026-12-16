@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { appendFileSync, mkdirSync, mkdtempSync, openSync, utimesSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { dirname, join, parse } from "node:path";
 import { tmpdir } from "node:os";
 import { isUnderRoots, LogCursor, parseHarnessLine, resolveLogFile, runErrors, scan, waitFor } from "../../src/utils/logwatch.js";
@@ -25,18 +26,27 @@ describe("LogCursor", () => {
     appendFileSync(f, "\nfour\r\n");
     expect(c.read()).toEqual(["three", "four"]);
     expect(c.read()).toEqual([]);
-    expect(new LogCursor(f, c.cursor).read()).toEqual([]); // resume from the cursor: nothing re-read
+    expect(new LogCursor(f, c.cursor).read()).toEqual([]);
     expect(new LogCursor(f, "end").read()).toEqual([]);
   });
 
   it("keeps a UTF-8 character split across reads and restarts when the file shrinks", () => {
     const bytes = Buffer.from("caf\u00e9 ok\n", "utf8");
-    const f = put("u.log", bytes.subarray(0, 4)); // ends inside the two-byte e-acute
+    const f = put("u.log", bytes.subarray(0, 4));
     const c = new LogCursor(f);
     expect(c.read()).toEqual([]);
     appendFileSync(f, bytes.subarray(4));
     expect(c.read()).toEqual(["caf\u00e9 ok"]);
     writeFileSync(f, "new\n");
+    expect(c.read()).toEqual(["new"]);
+  });
+
+  it("takes the initial EOF from the pin, not from the path", () => {
+    const file = put("named.log", "different length\n");
+    const pinned = put("pinned.log", "old\n");
+    const c = new LogCursor(file, "end", { file, open: () => openSync(pinned, "r") });
+    expect(c.cursor).toBe(4);
+    appendFileSync(pinned, "new\n");
     expect(c.read()).toEqual(["new"]);
   });
 });
@@ -85,6 +95,25 @@ describe("waitFor", () => {
     { name: "game", regex: /OnGameStateChanged = GAME/ },
   ];
 
+  it("binds a deferred pin for reads and clamps the remaining wait to the deadline", async () => {
+    const file = put("named.log", "listening on address\n");
+    const pinned = put("pinned.log", "no match\n");
+    vi.useFakeTimers();
+    try {
+      const started = Date.now();
+      const result = waitFor({
+        log: () => Date.now() === started ? null : { file, open: () => openSync(pinned, "r") },
+        patterns, timeoutMs: 75, pollMs: 50,
+      });
+      const settled = vi.fn();
+      void result.then(settled);
+      await vi.advanceTimersByTimeAsync(74);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ status: "timeout", file, linesRead: 1 }));
+    } finally { vi.useRealTimers(); }
+  });
+
   it("matches any or all patterns, with line numbers and dated times from the start", async () => {
     const f = join(FIX, "server_console.log");
     const any = await waitFor({ log: () => f, patterns, from: "start", timeoutMs: 1000, pollMs: 10 });
@@ -117,6 +146,46 @@ describe("waitFor", () => {
 });
 
 describe("scan", () => {
+  it("resumes after the line a wait matched, not at the end of what it read", async () => {
+    const f = join(FIX, "server_console.log");
+    const w = await waitFor({ log: () => f, patterns: [{ name: "armed", regex: /Harness armed/ }], from: "start", timeoutMs: 1000, pollMs: 10 });
+    expect(w.matched[0].lineNo).toBe(5);
+    const r = scan({ file: f, from: w.cursor, assert: { mustMatch: [/Harness done/] } });
+    expect(r.linesRead).toBe(4);
+    expect(r.assertions[0].pass).toBe(true);
+  });
+
+  it("resumes after the line a wait failed on", async () => {
+    const f = join(FIX, "crash_console.log");
+    const w = await waitFor({ log: () => f, patterns: [{ name: "p", regex: /never there/ }], from: "start", timeoutMs: 1000, pollMs: 10 });
+    expect(w.status).toBe("failed");
+    expect(scan({ file: f, from: w.cursor, assert: { mustMatch: [/Sending Request/] } }).assertions[0].pass).toBe(true);
+  });
+
+  it("does not pass a negative assertion when a line was cut", () => {
+    const f = put("long.log", `10:00:00.000 ENGINE : CLI Params: ${"-addons x ".repeat(500)}-profile C:/p\n`);
+    const r = scan({ file: f, assert: { mustNotMatch: [/-profile/] } });
+    expect(r.assertions[0].pass).toBe(false);
+    expect(r.assertions[0].firstLine?.line).toMatch(/could not be established/);
+  });
+
+  it("does not pass a positive assertion on what a cut makes look like a line end", () => {
+    const f = put("cut.log", `${"x".repeat(3998)}OK and more\n`);
+    const r = scan({ file: f, assert: { mustMatch: [/OK$/] } });
+    expect(r.assertions[0].pass).toBe(false);
+    expect(r.assertions[0].firstLine?.line).toMatch(/could not be established/);
+  });
+
+  it("makes a row of every match on a line", () => {
+    const r = scan({ file: join(FIX, "server_console.log"), extract: [/(?<key>\w+)=(?<value>\S+)/] });
+    expect(r.rows).toEqual([
+      { key: "plan", value: "allrounds_t1_addon" },
+      { key: "origin", value: "<128,0,90>" },
+      { key: "fastValidation", value: "false" },
+    ]);
+    expect(r.rowsTotal).toBe(3);
+  });
+
   it("extracts rows, counts severities and checks assertions against an addon", () => {
     const addon = join(dir, "TestAddon");
     put("TestAddon/Scripts/Game/PBRZExit.c", "class PBRExit_Run {}");
@@ -156,8 +225,8 @@ describe("scan", () => {
   });
 
   it("scans a log of more than 200,000 lines and more than one 8 MB read", () => {
-    const line = "10:00:00.000 DEFAULT   (W): x\n"; // 29 bytes
-    const f = put("big.log", line.repeat(400_000)); // 11.6 MB
+    const line = "10:00:00.000 DEFAULT   (W): x\n";
+    const f = put("big.log", line.repeat(400_000));
     const r = scan({ file: f });
     expect(r.linesRead).toBe(400_000);
     expect(r.counts.W).toBe(400_000);
@@ -175,7 +244,6 @@ describe("scan", () => {
 
 
 describe("runErrors", () => {
-  // Lines 337-347 of a real ConflictGen19 server console.log, then a second block in the server form (no blank lines, the stack ends at the next timestamped line).
   const log = [
     "Log C:/x/logs_2026-11-09_12-14-01/console.log started at 2026-11-09 12:14:01 (2026-11-09 17:14:01 UTC)",
     "12:14:03.000 DEFAULT      : Entered online game state.",
@@ -207,7 +275,7 @@ describe("runErrors", () => {
     const r = runErrors(join(dir, "run"));
     expect(r).toContain("**Script exceptions in this run: 2**");
     expect(r).toContain("Reason: NULL pointer to instance\nClass: SCR_CampaignMilitaryBaseComponent\nFunction: OnAllBasesInitialized\nScripts/Game/Components/Locations/SCR_CampaignMilitaryBaseComponent.c:2357 Function OnAllBasesInitialized");
-    expect(r).not.toContain("Division by zero"); // only the first group is shown
+    expect(r).not.toContain("Division by zero");
     expect(r).toContain(`**crash.log** ${join(dir, "run", "crash.log")}\n\`\`\`\ncrash-line-1\n`);
     expect(r).toContain("Reason: Access violation\n");
     expect(r).toContain("crash-line-1\n");
@@ -248,5 +316,56 @@ describe("runErrors", () => {
     expect(runErrors(join(dir, "clean"))).toBe("");
     expect(runErrors(join(dir, "empty"))).toBe("");
     expect(runErrors(join(dir, "missing"))).toBe("");
+  });
+});
+
+describe("caller regexes in scan and waitFor", () => {
+  const runaway = "12:00:00.000 SCRIPT       : " + "a".repeat(40) + "!\n";
+
+  it("scan stops a runaway mustMatch at the deadline", () => {
+    const f = put("slow.log", runaway);
+    const t0 = Date.now();
+    expect(() => scan({ file: f, assert: { mustMatch: [/: (a+)+$/] } })).toThrow(/ran past \d+ ms/);
+    expect(Date.now() - t0).toBeLessThan(5000);
+  });
+
+  it("waitFor stops a runaway pattern at the deadline", async () => {
+    const f = put("slow2.log", runaway);
+    await expect(waitFor({ log: () => f, from: "start", patterns: [{ name: "x", regex: /: (a+)+$/ }], timeoutMs: 1000, pollMs: 10 })).rejects.toThrow(/ran (past|out)/);
+  });
+
+  it("waitFor keeps one regex budget per chunk however many lines are slow", async () => {
+    const f = put("slowmany.log", ("a".repeat(23) + "!\n").repeat(200) + "READY\n");
+    const slow = /^(a+)+$/;
+    const t0 = Date.now();
+    await waitFor({ log: () => f, from: "start", patterns: [{ name: "x", regex: slow }, { name: "r", regex: /^READY$/ }], failPatterns: [slow], timeoutMs: 1000, pollMs: 10 }).catch(() => undefined);
+    expect(Date.now() - t0).toBeLessThan(4000);
+  });
+
+  it("waitFor matches an earlier line before a later runaway line", async () => {
+    const f = put("ready.log", "READY\n" + "a".repeat(40) + "!\n");
+    const r = await waitFor({ log: () => f, from: "start", patterns: [{ name: "r", regex: /^READY$|^(a+)+$/ }], timeoutMs: 5000, pollMs: 10 });
+    expect(r.status).toBe("matched");
+  });
+
+  it("extract counts every match but builds only maxRows rows", () => {
+    const f = put("many.log", "k=1\n".repeat(1000));
+    const r = scan({ file: f, extract: [/k=(?<v>\d)/], maxRows: 2 });
+    expect(r.rows).toEqual([{ v: "1" }, { v: "1" }]);
+    expect(r.rowsTotal).toBe(1000);
+  });
+
+  it("scan and waitFor see lines past one slice of 65536", async () => {
+    const f = put("long.log", "k=1\n".repeat(70000) + "LAST\n");
+    const r = scan({ file: f, extract: [/k=(?<v>\d)/], assert: { mustMatch: [/^LAST$/] }, maxRows: 1 });
+    expect(r.rowsTotal).toBe(70000);
+    expect(r.assertions[0]).toMatchObject({ pass: true, firstLine: { lineNo: 70001 } });
+    const w = await waitFor({ log: () => f, from: "start", patterns: [{ name: "l", regex: /^LAST$/ }], timeoutMs: 5000, pollMs: 10 });
+    expect(w.matched[0]).toMatchObject({ name: "l", lineNo: 70001 });
+  });
+
+  it("extract still gives named groups", () => {
+    const f = put("ok.log", "k=1\nnone\nk=2\n");
+    expect(scan({ file: f, extract: [/k=(?<v>\d)/] }).rows).toEqual([{ v: "1" }, { v: "2" }]);
   });
 });

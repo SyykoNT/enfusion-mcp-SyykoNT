@@ -35,22 +35,17 @@ describe("Class Hierarchy Tree Visualization", () => {
     });
 
     it("includes brief description when available", () => {
-      const cls = engine.getClass("IEntity");
-      if (cls && cls.brief) {
-        const node = formatTreeNode(cls, cls.name, false);
-        expect(node).toContain("—");
-      }
+      const cls = { ...engine.getClass("IEntity")!, brief: "Base entity" };
+      expect(formatTreeNode(cls, cls.name, false)).toMatch(/^IEntity \(\d+m, \d+p\): Base entity$/);
     });
 
     it("truncates long briefs", () => {
-      // Create a mock ClassInfo with a very long brief
       const mockCls = {
         ...engine.getClass("IEntity")!,
         brief: "A".repeat(100),
       };
       const node = formatTreeNode(mockCls, mockCls.name, false);
       expect(node).toContain("...");
-      // The brief portion should be truncated
       expect(node.length).toBeLessThan(mockCls.name.length + 100 + 30);
     });
   });
@@ -85,7 +80,6 @@ describe("Class Hierarchy Tree Visualization", () => {
       expect(cls).toBeDefined();
       const tree = formatClassTree(cls!, engine);
       const treeLines = tree.split("\n").filter((l) => l.includes("└──"));
-      // Each successive line should have more leading whitespace
       for (let i = 1; i < treeLines.length; i++) {
         const prevIndent = treeLines[i - 1].search(/\S/);
         const currIndent = treeLines[i].search(/\S/);
@@ -98,7 +92,6 @@ describe("Class Hierarchy Tree Visualization", () => {
       expect(cls).toBeDefined();
       if (cls!.children.length > 0) {
         const tree = formatClassTree(cls!, engine);
-        // At least one child should appear
         expect(tree).toContain(cls!.children[0]);
       }
     });
@@ -114,7 +107,6 @@ describe("Class Hierarchy Tree Visualization", () => {
     });
 
     it("renders a root class (no parents) with just target and children", () => {
-      // Find a root class (one that has no parents in the chain)
       const chain = engine.getInheritanceChain("Managed");
       if (chain.length === 1) {
         const cls = engine.getClass("Managed");
@@ -122,7 +114,6 @@ describe("Class Hierarchy Tree Visualization", () => {
         const tree = formatClassTree(cls!, engine);
         expect(tree).toContain("Class Hierarchy: Managed");
         expect(tree).toContain("◀ TARGET");
-        // Root should appear without └── prefix (it's the first line)
         const lines = tree.split("\n");
         const rootLine = lines.find((l) => l.includes("Managed") && l.includes("◀ TARGET"));
         expect(rootLine).toBeDefined();
@@ -138,7 +129,6 @@ describe("Class Hierarchy Tree Visualization", () => {
     });
 
     it("notes secondary parents for multi-inheritance", () => {
-      // Find a class with multiple parents
       const allNames = engine.getAllClassNames();
       let multiParentClass = null;
       for (const name of allNames) {
@@ -156,7 +146,6 @@ describe("Class Hierarchy Tree Visualization", () => {
     });
 
     it("caps children at MAX_TREE_CHILDREN", () => {
-      // Find a class with many children
       const allNames = engine.getAllClassNames();
       let wideClass = null;
       for (const name of allNames) {

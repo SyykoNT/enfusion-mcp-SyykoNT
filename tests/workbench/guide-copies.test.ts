@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { stubLaunch } from "../helpers/launch.js";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../../src/config.js";
 
-// The guide's junction fails when Documents is on OneDrive, so users copy their mods by hand:
-// Documents\My Games\ArmaReforgerWorkbench\addons is then a real folder of Workshop copies. Temp home here.
+vi.mock("../../src/utils/held-files.js", async (orig) => (await import("../helpers/held-by-looks.js")).heldWhereItCan(orig));
+
 vi.mock("../../src/utils/process.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/process.js")>()),
   findPids: vi.fn(() => []),
@@ -30,6 +32,11 @@ const crf = join(myGames, "ArmaReforgerWorkbench", "Projects", "Coalition-Reforg
 mkdirSync(join(crf, "Tools", "Validation"), { recursive: true });
 writeFileSync(join(crf, "Tools", "Validation", "validate_mission.py"), "");
 
+vi.mock("../../src/workbench/launch-preflight.js", async (orig) => {
+  const m = await orig<typeof import("../../src/workbench/launch-preflight.js")>();
+  m.probe.platform = "linux";
+  return m;
+});
 const { forbiddenRoot } = await import("../../src/utils/safe-path.js");
 const { resolveCoalitionRoots } = await import("../../src/utils/coalition-paths.js");
 const { WorkbenchClient } = await import("../../src/workbench/client.js");
@@ -39,7 +46,6 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-// The fork's defaults when ENFUSION_PROJECT_PATH is unset
 const config = { projectPath: wbAddons, workshopPath: cache, workbenchPath: join(home, "tools") } as Config;
 
 describe("the guide's setup with hand-copied mods (Documents on OneDrive)", () => {
@@ -58,14 +64,12 @@ describe("the guide's setup with hand-copied mods (Documents on OneDrive)", () =
   it("wb_launch without gprojPath skips the copies and writes nothing into them", async () => {
     const before = (dir: string) => readdirSync(dir, { recursive: true });
     const copies = [LOBBY, "SomeMod_1111111111111111"].map((m) => [m, before(join(wbAddons, m))] as const);
-    const err = await new WorkbenchClient("127.0.0.1", 1, config).ensureRunning().catch((e: Error) => e);
+    const err = await stubLaunch(new WorkbenchClient("127.0.0.1", 1, config)).ensureRunning().catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
-    // Recorded for the README (DOCS-COAL)
     console.log(`wb_launch reply: ${(err as Error).message}`);
     for (const [m, list] of copies) expect(before(join(wbAddons, m))).toEqual(list);
     expect(existsSync(join(cache, "EnfusionMCP"))).toBe(false);
-    // As for any user on the default project folder: the standalone handler addon goes in its root, beside the copies
     expect(existsSync(join(wbAddons, "EnfusionMCP"))).toBe(true);
-    expect((err as Error).message).toMatch(/^Cannot find ArmaReforgerWorkbenchSteamDiag\.exe/);
+    expect((err as Error).message).toMatch(/^Workbench did not start/);
   });
 });

@@ -7,10 +7,6 @@ import { registerWbEntityTools } from "../../src/tools/wb-entities.js";
 import { registerWbState } from "../../src/tools/wb-state.js";
 import type { Config } from "../../src/config.js";
 
-// B-181: after an open that EMCP_WB_EditorControl refuses, a call into World Editor state crashed Workbench natively (6 of 6 live runs).
-// The client marks that Workbench by the port owner's PID and refuses the state-reading handlers until a .ent opens. Nothing here runs
-// netstat or PowerShell or talks to Workbench: worldProbe and rawCall are stubbed.
-
 type Result = { content: { text: string }[]; isError?: boolean };
 type Handler = (args: Record<string, unknown>) => Promise<Result>;
 
@@ -23,10 +19,15 @@ function setup() {
   const env = { netstat: async (): Promise<string> => listening(4242), openFails: "" };
   const client = new WorkbenchClient("127.0.0.1", PORT);
   client.worldProbe = { netstat: () => env.netstat(), titles: async () => ({ wins: [] }) };
+  client.ownerProbe.listeners = async () => "";
+  client.pingUnverified = async () => undefined;
   const sent: string[] = [];
+  let opened = "";
   vi.spyOn(client as unknown as { rawCall: (f: string, p: Record<string, unknown>) => Promise<unknown> }, "rawCall").mockImplementation(async (f, p) => {
     sent.push(f === "EMCP_WB_EditorControl" ? `${f}:${p.action}` : f);
     if (p.action === "openResource" && env.openFails) return { status: "error", message: env.openFails };
+    if (p.action === "openResource") opened = String(p.path);
+    if (p.action === "worldInfo") return { status: "ok", worldPath: `$Test:${opened}`, absPath: "" };
     if (f === "EMCP_WB_GetState") return { status: "ok", mode: "edit", entityCount: 1 };
     return { status: "ok", mode: "edit", message: "done" };
   });
@@ -36,6 +37,11 @@ function setup() {
   registerWbEntityTools(server, client);
   registerWbState(server, client);
   registerWbConnect(server, client);
+  const handlers = () => {
+    const before = sent.indexOf("IsWorldEditorRunning");
+    expect(before === -1 || sent.slice(0, before).includes("EMCP_WB_EditorControl:openResource")).toBe(true);
+    return sent.filter((f) => !f.startsWith("IsWo"));
+  };
   const refuseOpen = async (path = "Worlds/NoSuchWorld.ent") => {
     env.openFails = `Workbench could not open: ${path} (use a path relative to an addon, e.g. Scripts/Game/X.c, or a {GUID}path)`;
     const r = await tools.wb_open_resource({ path });
@@ -43,7 +49,7 @@ function setup() {
     expect(r.isError).toBe(true);
     sent.length = 0;
   };
-  return { env, client, tools, sent, refuseOpen };
+  return { env, client, tools, sent, handlers, refuseOpen };
 }
 
 describe("a refused open leaves the world stale", () => {
@@ -56,7 +62,8 @@ describe("a refused open leaves the world stale", () => {
       expect(r.content[0].text).toContain(STALE);
       expect(r.content[0].text).toContain("wb_open_resource (a .ent) or restart Workbench first");
     }
-    expect(s.sent).toEqual([]);
+    expect(s.handlers()).toEqual([]);
+    expect(s.sent).not.toContain("IsWorldEditorRunning");
   });
 
   it.each([["wb_play", {}], ["wb_entity_create", { prefab: "Prefabs/X.et", position: "0 0 0" }]] as const)(
@@ -85,9 +92,9 @@ describe("a refused open leaves the world stale", () => {
     await s.refuseOpen();
     expect((await s.tools.wb_state({})).isError).toBe(true);
     expect((await s.tools.wb_open_resource({ path: "Worlds/Other.ent" })).isError).toBeUndefined();
-    expect(s.sent).toEqual(["EMCP_WB_EditorControl:openResource"]);
+    expect(s.handlers()).toEqual(["EMCP_WB_Ping", "EMCP_WB_EditorControl:openResource", "EMCP_WB_EditorControl:worldInfo", "EMCP_WB_GetState"]);
     expect((await s.tools.wb_state({})).isError).toBeUndefined();
-    expect(s.sent).toEqual(["EMCP_WB_EditorControl:openResource", "EMCP_WB_GetState"]);
+    expect(s.handlers()).toEqual(["EMCP_WB_Ping", "EMCP_WB_EditorControl:openResource", "EMCP_WB_EditorControl:worldInfo", "EMCP_WB_GetState", "EMCP_WB_GetState"]);
   });
 
   it("a successful .et open does not clear the mark", async () => {
@@ -101,7 +108,7 @@ describe("a refused open leaves the world stale", () => {
     const s = setup();
     await s.refuseOpen();
     expect((await s.tools.wb_state({})).isError).toBe(true);
-    s.env.netstat = async () => listening(5151); // Workbench restarted
+    s.env.netstat = async () => listening(5151);
     expect((await s.tools.wb_state({})).isError).toBeUndefined();
     s.env.netstat = async () => listening(4242);
     expect((await s.tools.wb_state({})).isError).toBeUndefined();

@@ -1,0 +1,8 @@
+AudioOutputStateResClass {
+ Mixers {
+  OBusClass {
+   id 20
+   name "Output"
+  }
+ }
+}

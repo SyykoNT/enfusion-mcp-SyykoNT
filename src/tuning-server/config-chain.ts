@@ -7,21 +7,11 @@ import {
   findParentReference,
 } from "./et-engine-block.js";
 
-/**
- * The reading half of the tuning server, shared by the engine and chassis
- * resolvers: one reader for vanilla files, one parent walker that lists every
- * file a vehicle's values can come from (nearest first), and one group
- * resolver that fills a set of keys from those files and the `.conf` chains
- * their blocks reference.
- */
-
-/** Where a value was found: the vehicle's own .et, a parent/conf, or the component template (.ct). */
 export type ValueSource = "own" | "inherited" | "template";
 export type FieldValue = number | string;
 export interface ResolvedField {
   value: FieldValue | null;
   source: ValueSource | "unresolved";
-  /** Addon-relative path of the file the value was read from. */
   file?: string;
 }
 export type ResolvedGroup = Record<string, ResolvedField>;
@@ -40,7 +30,6 @@ function defaultReadFile(path: string): string | null {
   }
 }
 
-/** Strip a leading `{GUID}` from an Enfusion resource reference. */
 export function stripGuid(ref: string): string {
   return ref.replace(/^\{[0-9A-Fa-f]+\}/, "");
 }
@@ -52,32 +41,23 @@ function warnOnce(key: string, message: string): void {
   console.error(message);
 }
 
-/** A reference comes from file content, so it must stay inside the data root it is joined to. */
 function isSafeRel(rel: string): boolean {
   return !(rel.includes("..") || rel.includes("\\") || rel.includes(":") || rel.startsWith("/"));
 }
 
 export interface ReadSources {
-  /** Addon root, so the mod's own files are read first. */
   addonPath?: string;
-  /** Extracted vanilla data. When set it is the only base source (the paks are not asked). */
   extractedPath?: string;
-  /** File reader for the two folders above; tests inject a fake. */
   readFile?: (path: string) => string | null;
-  /** Base game by addon-relative path (the installed paks), used only when there is no extractedPath. */
   readBase?: (rel: string) => string | null;
 }
 
 export interface Reader {
-  /** A referenced `{GUID}path`: the mod's copy, else the base-game copy. */
   ref(ref: string): string | null;
-  /** Every copy of a referenced path, mod first then base game. */
   copies(ref: string): string[];
-  /** The base-game copy of an addon-relative path. */
   base(rel: string): string | null;
 }
 
-/** The one read hook both resolvers use, so a vanilla file comes from the same place everywhere. */
 export function makeReader(src: ReadSources): Reader {
   const read = src.readFile ?? defaultReadFile;
   const safe = (rel: string): boolean => {
@@ -97,7 +77,6 @@ export function makeReader(src: ReadSources): Reader {
     }
   };
   const mod = (rel: string) => (src.addonPath && safe(rel) ? fromFolder(src.addonPath, rel) : null);
-  // One reader serves one request, so remembering a file is safe and saves re-reading a pak per key group.
   const cache = new Map<string, string | null>();
   return {
     ref: (ref) => {
@@ -113,7 +92,6 @@ export function makeReader(src: ReadSources): Reader {
   };
 }
 
-/** Whole-document range, so a config file's root block can be treated uniformly. */
 export function rootRange(text: string): BlockRange | null {
   const lines = text.split(/\r?\n/);
   const open = findRootOpenLine(lines);
@@ -127,10 +105,6 @@ export function rootRange(text: string): BlockRange | null {
   return { openLine: open, closeLine: close };
 }
 
-/**
- * Walk a chain of first-token names down from the document root.
- * `["components", "VehicleWheeledSimulation", "Simulation", "TyreModel"]`
- */
 export function findBlockByPath(text: string, path: string[]): BlockRange | null {
   const lines = text.split(/\r?\n/);
   let range = rootRange(text);
@@ -143,7 +117,6 @@ export function findBlockByPath(text: string, path: string[]): BlockRange | null
   return range;
 }
 
-/** Every direct child block of `parent`, in order, used for the axle list. */
 export function findChildBlocks(text: string, parent: BlockRange, firstToken: string): BlockRange[] {
   const lines = text.split(/\r?\n/);
   const out: BlockRange[] = [];
@@ -171,24 +144,20 @@ function headerLine(text: string, range: BlockRange): string {
   return text.split(/\r?\n/)[range.openLine];
 }
 
-/** The `.conf` reference on a block's header line, if it has one. */
 export function blockReference(text: string, range: BlockRange): string | undefined {
   const m = /:\s*"([^"]+)"/.exec(headerLine(text, range));
   return m ? m[1] : undefined;
 }
 
-/** The quoted `"{ID}"` of a block header (without braces), if it has one. */
 export function blockId(text: string, range: BlockRange): string | null {
   const m = /"\{([0-9A-Fa-f]+)\}"/.exec(headerLine(text, range));
   return m ? m[1] : null;
 }
 
-/** Header words before the conf reference, quoted IDs removed: `Differential Differential Diff_01` gives three. */
 function headerWords(text: string, range: BlockRange): string[] {
   return headerLine(text, range).replace(/"[^"]*"/g, " ").split(/[:{]/)[0].trim().split(/\s+/).filter(Boolean);
 }
 
-/** A block's name is its last header word (`Diff_C`); its class is the second word (`Pacejka2002`). */
 export function blockName(text: string, range: BlockRange): string {
   const w = headerWords(text, range);
   return w[w.length - 1] ?? "";
@@ -197,12 +166,8 @@ export function blockClass(text: string, range: BlockRange): string {
   return headerWords(text, range)[1] ?? "";
 }
 
-// A key with a number, a quoted string or a bare word (`Type LSD`) as its value. A header such as
-// `Forward +{` ends in a brace and never matches, so append arrays cannot pass for a field.
-// A trailing `// comment` after the value is allowed.
 const FIELD_LINE_RE = /^\s*([A-Za-z][A-Za-z0-9_]*)\s+(?:(-?\d+(?:\.\d+)?)|"([^"]*)"|([A-Za-z][A-Za-z0-9_]*))\s*(?:\/\/.*)?$/;
 
-/** Read the named fields written directly at this block's top level (nested blocks and arrays are skipped). */
 export function readFields(text: string, range: BlockRange, keys: readonly string[]): Record<string, FieldValue> {
   const lines = text.split(/\r?\n/);
   const found: Record<string, FieldValue> = {};
@@ -218,7 +183,6 @@ export function readFields(text: string, range: BlockRange, keys: readonly strin
   return found;
 }
 
-/** Each `name { ... }` or `name +{ ... }` array block inside `parent`, with its numbers. */
 export function readArrays(text: string, parent: BlockRange, name: string): { append: boolean; values: number[] }[] {
   const lines = text.split(/\r?\n/);
   return findChildBlocks(text, parent, name).map((r) => {
@@ -233,7 +197,6 @@ export function readArrays(text: string, parent: BlockRange, name: string): { ap
 
 const MAX_CHAIN_DEPTH = 16;
 
-/** Visit a `.conf` and each parent conf above it, nearest first; `visit` returns true to stop. */
 export function walkConfChain(
   startRef: string | undefined,
   read: (ref: string) => string | null,
@@ -252,11 +215,6 @@ export function walkConfChain(
   }
 }
 
-/**
- * Follow a `.conf` reference and every parent conf above it, taking each key
- * from the nearest definition. Enfusion configs store only what differs from
- * their parent, so the whole chain has to be read to fill a set.
- */
 export function collectFromConfChain(
   startRef: string | undefined,
   opts: { read: (ref: string) => string | null; subBlock?: string; keys: readonly string[] }
@@ -271,7 +229,6 @@ export function collectFromConfChain(
   return out;
 }
 
-/** One file a vehicle's values can come from, with the path to its Simulation block. */
 export interface PrefabSource {
   kind: ValueSource;
   file: string;
@@ -280,17 +237,8 @@ export interface PrefabSource {
 }
 
 const ET_SIM_PATH = ["components", "VehicleWheeledSimulation", "Simulation"];
-// A .ct template's root is the VehicleWheeledSimulation component itself.
 const CT_SIM_PATH = ["Simulation"];
 
-/**
- * Every file the vehicle's simulation values can come from, nearest first:
- * the mod .et, the same-path vanilla .et (an override sits on top of its original),
- * then the parent chain (mod copy then base-game copy at each step), then the component template
- * (`.ct`) the VehicleWheeledSimulation component references, which holds the
- * root defaults (Wheeled_Base.et points it at VehicleWheeledSimulation_Base.ct).
- * Depth-capped and cycle-guarded so a malformed graph cannot hang a request.
- */
 export function collectSources(reader: Reader, modText: string, relPath: string): PrefabSource[] {
   const et = (kind: ValueSource, file: string, text: string): PrefabSource => ({ kind, file, text, simPath: ET_SIM_PATH });
   const out: PrefabSource[] = [et("own", relPath, modText)];
@@ -307,14 +255,10 @@ export function collectSources(reader: Reader, modText: string, relPath: string)
       const copies = reader.copies(parentRef);
       if (copies.length === 0) return;
       for (const c of copies) out.push(et("inherited", rel, c));
-      // The mod's copy, when there is one, is the authoritative parent chain.
       text = copies[0];
     }
   };
 
-  // A Workbench override copy holds only the addon's changes, applied on top of the original,
-  // and carries the original's own parent line. So the same-path vanilla file ranks right
-  // after the mod .et, before any parent; the parent chain is climbed from both afterwards.
   const vanilla = reader.base(relPath);
   if (vanilla) out.push(et("inherited", relPath, vanilla));
   climb(modText);
@@ -333,17 +277,8 @@ export function collectSources(reader: Reader, modText: string, relPath: string)
   return out;
 }
 
-/** The kind a value gets when it came from a conf that a block in `s` references. */
 const viaConf = (s: PrefabSource): ValueSource => (s.kind === "own" ? "inherited" : s.kind);
 
-/**
- * Fill `keys` for one block (or one sub-block of it) from every source.
- *
- * Per key, nearest first: this source's inline value, then the conf chain its block
- * references, then the next source. A child block may switch the conf ref its parent
- * used, and whether the engine lets the parent's inline value survive that is
- * unverified, so the nearest definition is shown and its source named.
- */
 export function resolveGroup(
   reader: Reader,
   sources: PrefabSource[],
@@ -373,15 +308,9 @@ export interface ResolvedArray {
   value: number[] | null;
   source: ValueSource | "unresolved";
   file?: string;
-  /** A nearer source adds entries with `+{ }`; they are not merged into `value`. */
   appended: boolean;
 }
 
-/**
- * A numeric array such as Gearbox `Forward`, from the nearest plain `Name { }` block
- * (inline, then conf chain). shortcut: a nearer `Name +{ }` is only flagged, not merged
- * into the base list, upgrade when the page has to edit the appended entries.
- */
 export function resolveArray(
   reader: Reader,
   sources: PrefabSource[],

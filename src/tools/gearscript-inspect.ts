@@ -7,30 +7,23 @@ import { mergeNode } from "../formats/config-override.js";
 import { parseAll, type EnfusionNode } from "../formats/enfusion-text.js";
 import { member, prop, SETTINGS_FIELD, slotRoles, SIDES, textOf, type Side } from "../coalition/mission-model.js";
 import {
-  CRF_PATH_HELP, LOBBY_PATH_HELP, LOBBY_PREFAB, resolveCoalitionRoots, SOURCE_HELP, worktreeMainClone, type CoalitionCopy, type CoalitionRoots,
+  copyLabels, CRF_READ_PATH_HELP, LOBBY_READ_PATH_HELP, LOBBY_PREFAB, resolveCoalitionReadRoots, SOURCE_HELP, worktreeMainClone, type CoalitionCopy, type CoalitionRoots,
 } from "../utils/coalition-paths.js";
 import { levenshtein } from "../utils/fuzzy.js";
 import { enumDefault, loadLobbyEnums, type LobbyEnums } from "../utils/lobby-enums.js";
 import { sameRealPath } from "../utils/safe-path.js";
 import { loadLobbyMission, lobbyNodes } from "./mission-inspect.js";
 
-// Kept where the drift test and other tools import them from
 export { LOBBY_PREFAB, SETTINGS_FIELD };
 
-// The rules below describe COALITION-Lobby's COA_GearscriptManager.c in our own words; line
-// citations are to that file unless another is named. If the Lobby changes them, this drifts.
-
-// Fallbacks for the constants at COA_GearscriptManager.c:8-9, which are read at run time
 export const ROLES_CONFIG = "{4388548E9F600148}Configs/Gearscripts/COA_Global_Roles_Config.conf";
 export const CVON_ROLES_CONFIG = "{F04F02DBFC65553E}Configs/Gearscripts/Additional Configs/COA_CVON_Global_Roles_Config.conf";
 export const MANAGER = "Scripts/Game/Systems/Core/Managers/Gamemode/Gearscript/COA_GearscriptManager.c";
 
-// ApplyDefaultWeapons :287-384: these four pick one weapon at random, the rest are single fields
 export const POOLS: Record<string, string> = { RIFLE: "m_Rifles", RIFLEUGL: "m_RifleUGLs", CARBINE: "m_Carbines", PISTOL: "m_Pistols" };
 export const SINGLES: Record<string, string> = {
   SNIPER: "m_SNIPER", AR: "m_AR", MMG: "m_MMG", HMG: "m_HMG", AT: "m_AT", MAT: "m_MAT", HAT: "m_HAT", AA: "m_AA",
 };
-// ApplyInventoryItems :532-536: slot types that get an SR radio when only leadership radios are on
 export const LEADER_SLOTS = ["TEAM_LEADER", "SQUAD_LEADER", "SPECIALTY", "SPECIALTY_ASSISTANT"];
 
 export interface Radios {
@@ -38,12 +31,10 @@ export interface Radios {
   gi: boolean;
   rto: boolean;
 }
-// COA_GearScriptContainer attribute defaults (COA_GearscriptConfig.c:14-24)
 const DEFAULT_RADIOS: Radios = { leadership: true, gi: false, rto: true };
 
 export interface Mag { prefab: string; count: number }
 export interface WeaponOption { prefab: string; source: string; mags: Mag[] }
-/** The gear manager picks one option at random per spawn. */
 export interface WeaponPick { category: string; options: WeaponOption[] }
 export interface MagLine { category: string; source: string; mags: Mag[] }
 export interface ClothingSlot { slot: string; source: string; options: string[] }
@@ -57,13 +48,9 @@ export interface Loadout {
   magazines: MagLine[];
   clothing: ClothingSlot[];
   items: Item[];
-  /** Things the gear manager silently skips */
   notes: string[];
 }
 
-// ── Reading parsed nodes ────────────────────────────────────────────────────
-
-/** A list field's elements, or an object field (`m_AR COA_Spec_Weapon_Class "{..}" {`) as a one-element list. */
 const items = (n: EnfusionNode | undefined, key: string): EnfusionNode[] => {
   const m = member(n, key);
   return !m ? [] : m.className !== undefined ? [m] : m.children;
@@ -82,9 +69,6 @@ const option = (w: EnfusionNode, source: string, assistant = false): WeaponOptio
   })),
 });
 
-// ── Rules ───────────────────────────────────────────────────────────────────
-
-/** What one role spawns with: SetEntityGear's ApplyClothing, ApplyWeapons and ApplyInventoryItems (:107-113). */
 export function resolveLoadout(
   gs: EnfusionNode,
   roleCfg: EnfusionNode | undefined,
@@ -102,8 +86,6 @@ export function resolveLoadout(
     .filter(([c]) => roleOf(c, enums) === role);
   if (!roleCfg) out.notes.push("role not in the roles config: default weapons, magazines, role items, infantry medical and default items fail (null role config)");
 
-  // Clothing :168-194: defaults, then custom entries; each entry replaces its slot with a random pick
-  // of its list, and an empty list changes nothing (COA_ClothingHelper.UpdateClothingSlot)
   const slots = new Map<string, ClothingSlot>();
   const wear = (c: EnfusionNode, source: string) => {
     const options = values(c, "m_ClothingPrefabs");
@@ -114,10 +96,8 @@ export function resolveLoadout(
   for (const [c, src] of customs) items(c, "m_Clothing").forEach((k, i) => wear(k, `${src}.m_Clothing[${i}]`));
   out.clothing = [...slots.values()];
 
-  // Custom weapons :204-278 replace every default weapon and magazine when any is set
   for (const [c, src] of customs) {
     for (const field of ["m_PrimaryWeapon", "m_SecondaryWeapon", "m_Pistols"]) {
-      // shortcut: an option without m_Weapon is dropped; in game a random pick of it sets nothing, so the role may fall back to defaults
       const options = items(c, field).map((w, i) => option(w, `${src}.${field}[${i}]`)).filter((o) => o.prefab);
       if (options.length) out.weapons.push({ category: field.slice(2), options });
     }
@@ -137,14 +117,10 @@ export function resolveLoadout(
         out.notes.push(`${cat}: ${field} is empty or missing in the gearscript, so no weapon`);
         continue;
       }
-      // Pool magazines come only from the weapon picked from that pool, and only with <cat>_MAG
-      // (ApplyDefaultMagazines :393-466, COA_WeaponHelper.FindMagArrayForWeaponsSelected); single fields' come below
       if (!POOLS[cat] || !mags.includes(`${cat}_MAG`)) for (const o of options) o.mags = [];
       if (POOLS[cat] && !mags.includes(`${cat}_MAG`)) out.notes.push(`${cat}: no ${cat}_MAG in the role config, so no magazines for it`);
       out.weapons.push({ category: cat, options });
     }
-    // Specialty magazines take m_AssistantMagazineCount on assistant slots (:400, ConvertSpecMagArrayIntoMagArray);
-    // they and the sniper's are given whether or not the role carries the weapon
     const assistant = slotType === "ASSISTANT" || slotType === "SPECIALTY_ASSISTANT";
     for (const mag of mags) {
       const cat = mag.replace(/_MAG$/, "");
@@ -162,7 +138,6 @@ export function resolveLoadout(
     }
   }
 
-  // Items :508-573: custom extras, then role items, then infantry medical and default items for everyone
   const add = (list: EnfusionNode[], source: string, why?: string) =>
     list.forEach((it, i) =>
       out.items.push({ what: prop(it, "m_sItemPrefab") ?? "", count: count(it, "m_iItemCount"), source: `${source}[${i}]`, given: !why, ...(why ? { why } : {}) })
@@ -186,22 +161,14 @@ export function resolveLoadout(
     else if (item === "MEDIC_ITEMS") add(items(gs, "m_MedicMedicalItems"), "m_MedicMedicalItems");
     else out.notes.push(`${item}: item category this tool does not know`);
   }
-  // A null role config fails at rolesConfig.m_aItems (:526-528), before these are given (:567-572)
   const noRole = roleCfg ? undefined : "role not in the roles config";
   add(items(gs, "m_InfantryMedicalItems"), "m_InfantryMedicalItems", noRole);
   add(items(gs, "m_DefaultInventoryItems"), "m_DefaultInventoryItems", noRole);
   return out;
 }
 
-// ── Files ───────────────────────────────────────────────────────────────────
-
 const bare = (name: string) => name.replace(/^\{[0-9A-Fa-f]{16}\}/, "");
 
-/**
- * A resource as the game loads it with CRF on top of the Lobby: the base copy, then each later
- * copy's file at the same path merged over it as an override delta (config-override.ts).
- * CRF overrides COA_Global_Roles_Config.conf this way to add its roles.
- */
 function loadResource(name: string, copies: CoalitionCopy[]): { node?: EnfusionNode; from: string[] } {
   let node: EnfusionNode | undefined;
   const from: string[] = [];
@@ -218,7 +185,6 @@ function loadResource(name: string, copies: CoalitionCopy[]): { node?: EnfusionN
 const slash = (p: string) => p.replace(/\\/g, "/");
 const confsUnder = (copy: CoalitionCopy) => copy.list("Configs/Gearscripts").filter((f) => f.endsWith(".conf"));
 
-/** A gearscript's root-relative path from `{GUID}path`, a CRF or Lobby path (relative, or absolute in a clone) or a bare file name. */
 function findGearscript(input: string, copies: CoalitionCopy[]): string {
   if (/[\\/]/.test(input)) {
     const rel = isAbsolute(input)
@@ -227,7 +193,6 @@ function findGearscript(input: string, copies: CoalitionCopy[]): string {
     if (rel && copies.some((c) => c.exists(slash(rel)))) return slash(rel);
   }
   const want = basename(slash(input)).toLowerCase().replace(/(\.conf)?$/, ".conf");
-  // One path in both copies is one resource (a CRF override of a Lobby file), not two matches
   const all = [...new Set(copies.flatMap(confsUnder))];
   const hits = all.filter((f) => basename(f).toLowerCase() === want);
   const list = (fs: string[]) => fs.map((f) => `- ${f}`).join("\n");
@@ -249,7 +214,6 @@ function rolesConfigResource(lobby: CoalitionCopy, cvon: boolean): string {
 
 interface MissionSide { worldRel: string; field: string; gearscript: string; radios: Radios; cvon: boolean; why: string; slots: number; roles: string[] }
 
-/** One side's gearscript settings, CVON choice and slotted roles: the mission's COA_Lobby entity first, then its COA_Lobby.et chain. */
 function missionSide(config: Config, roots: CoalitionRoots, world: string, side: Side): MissionSide {
   const m = loadLobbyMission(config, roots, world);
   const nodes = lobbyNodes(config, roots, m);
@@ -260,7 +224,6 @@ function missionSide(config: Config, roots: CoalitionRoots, world: string, side:
   if (!gearscript) throw new Error(`${m.worldRel} sets no gearscript in ${field} (plugin 2 not run?). Pass gearscript.`);
   const slotted = slotRoles(m.slots[side]);
   if (!slotted.length) throw new Error(`${side} has no slots in ${m.worldRel}.`);
-  // The CVON roles config needs the component and m_bUseCVON not 0 (COA_GearscriptManager.c:773-783, COA_CVON_GamemodeOverride.c:14-23)
   const hasCvon = nodes.some((n) => member(n, "components")?.children.some((c) => c.type === "CVON_VONGameModeComponent"));
   const useCvon = first((n) => prop(n, "m_bUseCVON"));
   return {
@@ -273,17 +236,11 @@ function missionSide(config: Config, roots: CoalitionRoots, world: string, side:
 
 export interface Usage { file: string; fields: string[] }
 
-/**
- * Mission layers and worlds (every project's Worlds folder, and CRF's when it is not one of those
- * projects) and the Lobby prefab that name this gearscript GUID.
- */
 export function findGearscriptUsage(guid: string, projectPath: string, roots: CoalitionRoots): Usage[] {
   const isWorld = (f: string) => /\.(layer|ent)$/i.test(f);
-  // A worktree CRF is read in place of its main clone, so the clone's missions are not listed a second time
-  const main = worktreeMainClone(roots.crf.root);
+  const main = roots.crf.tier !== "data-only" && worktreeMainClone(roots.crf.root);
   const files: { file: string; read: () => string }[] = existsSync(projectPath)
     ? readdirSync(projectPath, { withFileTypes: true })
-        // A project the project path holds as a junction counts, as in resolveCoalitionRoots
         .filter((d) => (d.isDirectory() || d.isSymbolicLink()) && existsSync(join(projectPath, d.name, "Worlds")) && !(main && sameRealPath(join(projectPath, d.name), main)))
         .flatMap((d) => {
           const dir = join(projectPath, d.name, "Worlds");
@@ -308,14 +265,11 @@ export function findGearscriptUsage(guid: string, projectPath: string, roots: Co
     try {
       parseAll(text).forEach(walk);
     } catch {
-      // A malformed file still counts as a reference; the field stays unknown
     }
     usage.push({ file, fields: fields.length ? fields : ["(GUID found outside a gearscript settings field)"] });
   }
   return usage;
 }
-
-// ── Tool ────────────────────────────────────────────────────────────────────
 
 interface Params {
   gearscript?: string;
@@ -331,10 +285,9 @@ interface Params {
   source?: "clone" | "workshop";
 }
 
-function gearscriptInspect(config: Config, p: Params): string {
-  const coalition = resolveCoalitionRoots(config, p.crfPath, p.lobbyPath, p.source);
+function gearscriptInspect(config: Config, p: Params, coalition: CoalitionRoots): string {
   const { crf, lobby } = coalition;
-  const roots = [lobby, crf]; // base first: CRF depends on the Lobby
+  const roots = [lobby, crf];
   if (!p.world !== !p.side) throw new Error("Pass world and side together.");
   const ms = p.world && p.side ? missionSide(config, coalition, p.world, p.side) : undefined;
   const gsInput = p.gearscript ?? ms?.gearscript;
@@ -344,7 +297,6 @@ function gearscriptInspect(config: Config, p: Params): string {
   if (gs?.type !== "COA_GearScriptConfig") {
     throw new Error(`${gsPath} is not a COA_GearScriptConfig (its root is ${gs?.type ?? "empty"}).`);
   }
-  // From the .meta of a clone, the rdb of a Workshop copy
   const guid = roots.map((c) => c.guidOf(gsPath)).find(Boolean);
 
   const enums = loadLobbyEnums(roots);
@@ -354,13 +306,11 @@ function gearscriptInspect(config: Config, p: Params): string {
     throw new Error(`Unknown role ${unknown.join(", ")}. COA_EGearRole names: ${roleNames.join(", ")}`);
   }
 
-  // Explicit params win over the mission's settings (what-if)
   const radios: Radios = { ...DEFAULT_RADIOS, ...ms?.radios, ...p.radios };
   const cvon = p.cvon ?? ms?.cvon ?? true;
   const rcName = rolesConfigResource(lobby, cvon);
   const rc = loadResource(rcName, roots);
   if (!rc.node) throw new Error(`Roles config ${rcName} not found in ${lobby.root}. Pass lobbyPath.`);
-  // COA_RolesConfig keeps the last entry per role (COA_RoleConfig.c:24-28)
   const roleCfgs = new Map(items(rc.node, "m_RoleConfigs").map((r) => [roleOf(r, enums), r]));
 
   const loadouts = (p.roles?.length ? p.roles : ms?.roles ?? [...roleCfgs.keys()]).map((r) => resolveLoadout(gs, roleCfgs.get(r), r, radios, enums));
@@ -459,16 +409,18 @@ export function registerGearscriptInspect(server: McpServer, config: Config): vo
           .describe("Use the CVON roles config, as the game does when the mission's lobby has a CVON_VONGameModeComponent and m_bUseCVON is not 0. Default: from the mission with world, else true. false: the global roles config."),
         usedBy: z.boolean().default(false).describe("Also list mission layers and worlds, and the Lobby's COA_Lobby.et, that reference this gearscript."),
         format: z.enum(["markdown", "json"]).default("markdown").describe("json gives full {GUID}paths and source fields."),
-        crfPath: z.string().optional().describe(CRF_PATH_HELP),
-        lobbyPath: z.string().optional().describe(LOBBY_PATH_HELP),
+        crfPath: z.string().optional().describe(CRF_READ_PATH_HELP),
+        lobbyPath: z.string().optional().describe(LOBBY_READ_PATH_HELP),
         source: z.enum(["clone", "workshop"]).optional().describe(SOURCE_HELP),
       },
     },
     async (params) => {
+      let roots: CoalitionRoots | undefined;
       try {
-        return { content: [{ type: "text" as const, text: gearscriptInspect(config, params) }] };
+        roots = resolveCoalitionReadRoots(config, params.crfPath, params.lobbyPath, params.source);
+        return { content: [{ type: "text" as const, text: gearscriptInspect(config, params, roots) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: errorText(e) }], isError: true };
+        return { content: [{ type: "text" as const, text: errorText(e) + (roots ? `\n${copyLabels(roots)}` : "") }], isError: true };
       }
     }
   );

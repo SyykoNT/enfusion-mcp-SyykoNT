@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import { components, member, prop, SIDES, textOf, type Side } from "../coalition/mission-model.js";
@@ -11,8 +11,9 @@ import { gitOrNull } from "../release/git.js";
 import { resolveCoalitionRoots, type CoalitionCopy } from "../utils/coalition-paths.js";
 import { enumDefault, loadLobbyEnums } from "../utils/lobby-enums.js";
 import { stripGuid } from "../utils/prefab-ancestry.js";
-import { workbenchProfileDir } from "../workbench/cli.js";
-import { parseScriptErrors } from "../workbench/script-errors.js";
+import { logLine, noClient, pinLog, type Chosen, type ResolveWorkbench } from "../workbench/own-log.js";
+import { KNOWN_NOISE } from "../workbench/known-noise.js";
+import { parseScriptErrors, SCRIPT_ERROR } from "../workbench/script-errors.js";
 import { SETTINGS_FIELD } from "./gearscript-inspect.js";
 import { loadLobbyMission } from "./mission-inspect.js";
 import { changedWorld, missionGit } from "./mission-git.js";
@@ -30,25 +31,67 @@ const ASSETS: [PrefabKind, string][] = [["msp", "MSP"], ["vehicleSpawner", "vehi
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const deps = (gproj: string | null) => [...(gproj ?? "").matchAll(/"([0-9A-Fa-f]{16})"/g)].map((m) => m[1].toUpperCase());
 
-/** m_FactionName of the gearscript the Lobby sets for a side, read from CRF or the Lobby. */
 function factionOf(copies: CoalitionCopy[], gearscript: string): string | undefined {
   const text = copies.map((c) => textOf(c, stripGuid(gearscript))).find((t) => t !== undefined);
   return text?.match(/^\s*m_FactionName\s+"([^"]+)"/m)?.[1];
 }
 
-/** Counts from the newest Workbench session log, or why there are none. */
-export async function newestWorkbenchErrors(config: Config): Promise<{ session: string; errors: number; vme: number; groups: number; text: string } | null> {
-  const root = join(workbenchProfileDir(config), "logs");
-  const session = existsSync(root) ? readdirSync(root).filter((n) => n.startsWith("logs_")).sort().reverse()[0] : undefined;
-  const file = session && ["error.log", "console.log"].map((f) => join(root, session, f)).find((f) => existsSync(f));
-  if (!file) return null;
-  const s = await parseScriptErrors(readFileSync(file, "utf-8").split(/\r?\n/));
-  const text = `Newest Workbench session ${session}: ${plural(s.errors, "script error")} and ${plural(s.vme, "VM exception")} in ${plural(s.groups.length, "group")} (script_errors has the details).`;
-  return { session: session!, errors: s.errors, vme: s.vme, groups: s.groups.length, text };
+const RUN_SCAN = 20;
+export const runId = ({ pid, created }: Chosen) => `wb-${pid}-${created}`;
+export const finishedRun = (c: Chosen) => c.why.startsWith("finished run");
+
+export async function workbenchErrors(ownLog: ResolveWorkbench, named?: { run?: string; lane?: string; port: number }):
+  Promise<{ status: "pass" | "fail" | "not run"; text: string; choice?: Chosen }> {
+  let c: Awaited<ReturnType<ResolveWorkbench>>[number];
+  if (named) {
+    const runs = (await ownLog(RUN_SCAN)).filter((r): r is Chosen => !("undecided" in r) && !r.why.startsWith("no launch record"));
+    if (!named.run) return {
+      status: "not run",
+      text: `name the run to read: run: <id>; this session's runs: ${runs.map(r => `${runId(r)} (${r.folder}, ${finishedRun(r) ? "finished" : "live"})`).join(", ") || "none"}`,
+    };
+    const chosen = runs.find(r => runId(r) === named.run);
+    if (!chosen) return {
+      status: "not run",
+      text: `Logs: run ${named.run} is not a Workbench run of this session (lane ${named.lane ?? "none"}, port ${named.port}). This session's runs: ${runs.map(runId).join(", ") || "none"}.`,
+    };
+    c = chosen;
+  } else {
+    [c] = await ownLog();
+  }
+  const line = logLine(c);
+  if ("undecided" in c) return { status: "not run", text: line };
+  const choice = named ? c : undefined;
+  try {
+    const pin = pinLog(c.folder, "error", c.valid) ?? pinLog(c.folder, "console", c.valid);
+    if (!pin) return { status: "not run", text: `${line}\nNo error.log or console.log`, choice };
+    const fd = pin.open();
+    let data: string;
+    try { data = readFileSync(fd, "utf8"); } finally { closeSync(fd); }
+    const counts = new Map<string, number>();
+    const count = (id: string, n = 1) => counts.set(id, (counts.get(id) ?? 0) + n);
+    const s = await parseScriptErrors(data.split(/\r?\n/).map(raw => {
+      const msg = SCRIPT_ERROR.exec(raw)?.[1];
+      const noise = KNOWN_NOISE.find(n => n.kind === "error" && n.match === msg);
+      if (!noise) return raw;
+      count(noise.id);
+      return raw.slice(0, 12);
+    }));
+    const kn3 = KNOWN_NOISE[2];
+    const groups = s.groups.filter(g => {
+      const top = g.frames[0];
+      if (g.kind !== "vme" || !g.key.startsWith(`vme|${kn3.match}`) || !top ||
+          !/(^|[\\/])SCR_PlayerIdentityUtils\.c$/i.test(top.file) || top.func !== "GetPlayerIdentityId") return true;
+      count(kn3.id, g.count);
+      return false;
+    });
+    const vme = s.vme - (counts.get(kn3.id) ?? 0);
+    const noise = counts.size ? ` Known noise: ${KNOWN_NOISE.filter(n => counts.has(n.id)).map(n => `${n.id} x${counts.get(n.id)}`).join(", ")}.` : "";
+    if (c.bestEffort && !s.errors && !vme) return { status: "not run", text: `${line}\nshared log root: a clean log is not proof that no errors occurred; give the lane a logs folder for a proven log${noise}`, choice };
+    return { status: s.errors || vme ? "fail" : "pass", text: `${line}\n${plural(s.errors, "script error")} and ${plural(vme, "VM exception")} in ${plural(groups.length, "group")} (script_errors has the details).${noise}`, choice };
+  } catch (e) { return { status: "not run", text: `${line}\n${(e as Error).message}`, choice }; }
 }
 
-/** Text for the hand-filled sections of CRF's mission PR template. Reads files only; never posts. */
-export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}): Promise<{ text: string; unfilled: string[] }> {
+export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}, ownLog = noClient): Promise<{ text: string; unfilled: string[] }> {
   const roots = resolveCoalitionRoots(config, opts.crfPath, opts.lobbyPath);
   const { crf, lobby: lobbyCopy } = roots;
   const unfilled: string[] = [];
@@ -64,7 +107,6 @@ export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}):
   const classify = prefabClassifier(config, [...new Set([lobbyCopy, crf, m.copy])]);
   const classes = m.entities.map((e) => ({ e, c: classify(e.prefab, e.className) }));
 
-  // factions and assets
   const sides = SIDES.filter((s) => m.slots[s]);
   const faction: string[] = [];
   for (const side of sides) {
@@ -82,7 +124,6 @@ export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}):
   if (vehicles.length) unfilled.push(`Placed vehicles have no side in the files; add them to the right Assets line: ${vehicles.join(", ")}`);
   for (const s of SIDES.filter((x) => !m.slots[x])) unfilled.push(`${s}: no slots, line left out`);
 
-  // objectives
   const modes = components(m.lobby).map((c) => c.type).filter((t) => /game ?mode/i.test(t));
   const entries = taskEntries(m.entities);
   const enums = entries.length ? loadLobbyEnums([lobbyCopy, crf]) : new Map();
@@ -94,12 +135,9 @@ export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}):
   if (!objectives.length) unfilled.push("Objectives: no game mode component or Task Creator entry on COA_Lobby");
   unfilled.push("Objectives: win conditions in your own words");
 
-  // testing and mods
-  const testing = (await newestWorkbenchErrors(config))?.text;
-  if (!testing) unfilled.push("Technical testing: no Workbench session log found");
+  const testing = (await workbenchErrors(ownLog)).text;
   const links: string[] = [];
   if (branch) {
-    // missionGit succeeded, so CRF is a clone
     const before = new Set(deps(gitOrNull(crf.root, ["show", `${branch.baseCommit}:addon.gproj`])));
     const now = deps(textOf(crf, "addon.gproj") ?? null);
     const added = now.filter((g) => !before.has(g));
@@ -141,14 +179,14 @@ export async function missionPrDraft(config: Config, opts: PrDraftOptions = {}):
   return { text: text.join("\n"), unfilled };
 }
 
-export function registerMissionPrDraft(server: McpServer, config: Config): void {
+export function registerMissionPrDraft(server: McpServer, config: Config, ownLog = noClient): void {
   server.registerTool(
     "mission_pr_draft",
     {
       description:
         "Draft the hand-filled sections of CRF's mission PR template from the mission files: one 'SIDE - faction - Attacking/Defending/NA' " +
         "line per slotted side (faction from the side's gearscript), assets per side (MSPs, vehicle spawners, depots), objectives from game " +
-        "mode components and Task Creator entries, a testing note from the newest Workbench log, and mods added to addon.gproj against " +
+        "mode components and Task Creator entries, a testing note from this session's Workbench log, and mods added to addon.gproj against " +
         "origin/release. Lists what it could not fill. Returns text only: never posts, never touches GitHub.",
       inputSchema: {
         world: z.string().optional().describe("Mission world (.ent), CRF-relative or absolute (default: the one world the branch changes)"),
@@ -161,7 +199,7 @@ export function registerMissionPrDraft(server: McpServer, config: Config): void 
     },
     async (opts) => {
       try {
-        const r = await missionPrDraft(config, opts as PrDraftOptions);
+        const r = await missionPrDraft(config, opts as PrDraftOptions, ownLog);
         return { content: [{ type: "text" as const, text: `${r.text}\n\n---\nNot filled from the files:\n${r.unfilled.map((u) => `- ${u}`).join("\n")}` }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: (e as Error).message }], isError: true };

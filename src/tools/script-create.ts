@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { writeNewFiles } from "../utils/write-new-files.js";
 import { resolve, join } from "node:path";
 import type { Config } from "../config.js";
 import type { SearchEngine } from "../index/search-engine.js";
@@ -10,11 +11,21 @@ import {
   getScriptFilename,
   type ScriptType,
 } from "../templates/script.js";
-import { validateFilename, validateEnforceIdentifier } from "../utils/safe-path.js";
+import { assertWritable, validateFilename, validateEnforceIdentifier } from "../utils/safe-path.js";
 import { resolveWriteAddon } from "../utils/game-paths.js";
-import { findPids } from "../utils/process.js";
+import { findWorkbenchPids } from "../utils/workbench-image.js";
 
+const MODIFIERS = new Set(["override", "static", "protected", "private", "sealed", "event"]);
 const ATTRIBUTE_TYPE = /^[A-Za-z_]\w*(<[A-Za-z_]\w*(,\s*[A-Za-z_]\w*)?>)?$/;
+
+function closedSignature(method: string): boolean {
+  let depth = 0;
+  for (const ch of method) {
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth < 0) return false;
+  }
+  return depth === 0 && method.trimEnd().endsWith(")");
+}
 
 export function registerScriptCreate(server: McpServer, config: Config, searchEngine?: SearchEngine): void {
   server.registerTool(
@@ -86,8 +97,11 @@ export function registerScriptCreate(server: McpServer, config: Config, searchEn
           if (!ATTRIBUTE_TYPE.test(a.type)) throw new Error(`Invalid attribute type: ${a.type}`);
         }
 
-        // Resolve parent methods from API index if available and no explicit methods given.
-        // Only modded and gamemode: action, component and entity templates carry their own working stubs.
+        const unsigned = methods?.find((m) => !closedSignature(m) || m.split("(")[0].trim().split(/\s+/).filter((w) => !MODIFIERS.has(w)).length < 2);
+        if (unsigned !== undefined) {
+          throw new Error(`Method "${unsigned}" needs its full signature: return type, name and arguments, for example "void OnPostInit(IEntity owner)". Look it up with api_search.`);
+        }
+
         let dynamicMethods: string[] | undefined;
         if (!methods && searchEngine && parentClass && (scriptType === "modded" || scriptType === "gamemode")) {
           const cls = searchEngine.getClass(parentClass);
@@ -96,8 +110,6 @@ export function registerScriptCreate(server: McpServer, config: Config, searchEn
               ...(cls.methods || []),
               ...(cls.protectedMethods || []),
             ];
-            // proto/static methods can't be overridden from script, and stubbing
-            // plain getters/setters with an empty body would break the parent.
             const overridable = allMethods.filter((m) =>
               !/\b(proto|static)\b/.test(m.signature) &&
               (/^(On|EOn|Can|Handle)/.test(m.name) || /\bevent\b/.test(m.signature))
@@ -127,9 +139,8 @@ export function registerScriptCreate(server: McpServer, config: Config, searchEn
           const targetDir = resolve(target.dir, moduleFolder);
           const targetPath = join(targetDir, filename);
 
-          mkdirSync(targetDir, { recursive: true });
-
-          if (existsSync(targetPath)) {
+          if (config.profile === undefined && existsSync(targetPath)) {
+            assertWritable(config, target.dir, targetPath);
             return {
               content: [
                 {
@@ -140,11 +151,10 @@ export function registerScriptCreate(server: McpServer, config: Config, searchEn
             };
           }
 
-          writeFileSync(targetPath, code, "utf-8");
-
-          const workbenchNote = findPids("ArmaReforgerWorkbenchSteamDiag.exe").length > 0
+          const workbenchNote = config.profile === undefined && findWorkbenchPids(config).length > 0
             ? "\n\nWorkbench is open: it auto-rebuilds on .c changes, which ends a running Play session. Check with wb_validate or wb_reload."
             : "";
+          await writeNewFiles(config, target.dir, [{ path: targetPath, content: code }]);
           return {
             content: [
               {

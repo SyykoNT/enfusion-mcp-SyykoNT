@@ -1,21 +1,7 @@
 import { createNode, serialize, type EnfusionNode } from "../formats/enfusion-text.js";
 import { generateGuid } from "../formats/guid.js";
 
-// ---------------------------------------------------------------------------
-// Parent-aware widget tree model
-//
-// Enfusion .layout files nest child widgets inside an anonymous `{ }` block
-// (there is NO `Children` keyword) and each child carries a `Slot` whose TYPE
-// is determined by its PARENT widget class. This engine walks a WidgetNode
-// tree, infers the correct slot type per parent, and emits valid layout text.
-// ---------------------------------------------------------------------------
-
-/** Slot properties. Only provided keys are emitted. Keys are shared across slot
- * types; which are meaningful depends on the parent (FrameWidgetSlot uses
- * anchor/position/size/offset, LayoutSlot uses padding/sizeMode/fillWeight,
- * OverlayWidgetSlot/AlignableSlot use alignment + padding). */
 export interface LayoutSlotDef {
-  /** "left top right bottom" floats 0-1 (FrameWidgetSlot) */
   anchor?: string;
   positionX?: number;
   positionY?: number;
@@ -25,7 +11,6 @@ export interface LayoutSlotDef {
   offsetTop?: number;
   offsetRight?: number;
   offsetBottom?: number;
-  /** "left top right bottom" pixels */
   padding?: string;
   horizontalAlign?: string | number;
   verticalAlign?: string | number;
@@ -34,63 +19,28 @@ export interface LayoutSlotDef {
   sizeToContent?: boolean | string;
 }
 
-/** Expands to a `FontProperties FontProperties "{guid}" { ... }` sub-node. */
 export interface FontDef {
-  /** Font resource ref, e.g. "{GUID}UI/Fonts/RobotoCondensed/RobotoCondensed_Bold.fnt" */
   font: string;
   shadowSize?: number;
   shadowColor?: string;
 }
 
-/**
- * A script component attached to a widget, emitted as a `components { }` block.
- *
- * This is how a widget gets behaviour that script looks up by name — e.g. a footer
- * hint button only answers `SCR_InputButtonComponent.GetInputButtonComponent(name, root)`
- * if it actually carries the component here.
- */
 export interface WidgetComponentDef {
-  /** Component class, e.g. "SCR_InputButtonComponent". */
   type: string;
-  /** Component properties, e.g. { m_sLabel: "Back", m_sActionName: "MenuBack" }. */
   props?: Record<string, string>;
 }
 
-/** A widget in the layout tree. */
 export interface WidgetNode {
-  /** Friendly alias (Frame, VerticalLayout, RichText, Image, ...) or raw *WidgetClass. */
   type: string;
-  /** Widget Name — used for FindAnyWidget() lookups in scripts. */
   name: string;
-  /**
-   * Base layout this widget inherits from, e.g.
-   * "{08CF3B69CB1ACBC4}UI/layouts/WidgetLibrary/Buttons/WLib_NavigationButton.layout".
-   * Emitted as `ButtonWidgetClass "{guid}" : "{ref}" { ... }` — the pattern every
-   * WidgetLibrary-derived button (nav buttons, hint buttons) uses.
-   */
   inherits?: string;
-  /** Slot properties. Ignored for the root widget (root carries no slot). */
   slot?: LayoutSlotDef;
-  /** Raw widget properties (Text, Opacity, Color, Texture, "Blend Mode", Current, Maximum, ...). */
   props?: Record<string, string>;
-  /**
-   * Escape hatch: extra property keys to emit QUOTED, for string fields the
-   * `isStringValuedProp` allowlist doesn't cover. Known string fields (Text, Texture,
-   * Image, m_s*, ...) are already quoted automatically, so this is only needed for a
-   * rarely-used or mod-defined string property.
-   */
   quotedProps?: string[];
-  /** Optional font — expands to a FontProperties sub-node. */
   font?: FontDef;
-  /** Script components attached to this widget (emitted in a `components { }` block). */
   components?: WidgetComponentDef[];
-  /** Nested child widgets (emitted inside an anonymous { } block). */
   children?: WidgetNode[];
 }
-
-// ---------------------------------------------------------------------------
-// Friendly alias -> widget class name
-// ---------------------------------------------------------------------------
 
 const WIDGET_ALIASES: Record<string, string> = {
   Frame: "FrameWidgetClass",
@@ -107,15 +57,10 @@ const WIDGET_ALIASES: Record<string, string> = {
   Button: "ButtonWidgetClass",
 };
 
-/** Resolve a friendly alias to its *WidgetClass name; raw class names pass through. */
 export function resolveWidgetClass(type: string): string {
   if (WIDGET_ALIASES[type]) return WIDGET_ALIASES[type];
   return type;
 }
-
-// ---------------------------------------------------------------------------
-// Slot type inference (parent widget class -> child slot type)
-// ---------------------------------------------------------------------------
 
 const SLOT_TYPE_BY_PARENT: Record<string, string> = {
   FrameWidgetClass: "FrameWidgetSlot",
@@ -127,14 +72,9 @@ const SLOT_TYPE_BY_PARENT: Record<string, string> = {
   ScaleWidgetClass: "AlignableSlot",
 };
 
-/** Slot type a child gets, given its parent's resolved widget class. */
 export function slotTypeForParent(parentClass: string): string {
   return SLOT_TYPE_BY_PARENT[parentClass] ?? "LayoutSlot";
 }
-
-// ---------------------------------------------------------------------------
-// Node builders
-// ---------------------------------------------------------------------------
 
 const SLOT_KEY_ORDER: [keyof LayoutSlotDef, string][] = [
   ["anchor", "Anchor"],
@@ -188,26 +128,6 @@ function buildFontNode(font: FontDef): EnfusionNode {
   return node;
 }
 
-/**
- * Build an EnfusionNode for a widget. `parentClass` is the resolved widget class
- * of the parent, or null for the root (root gets no id and no slot).
- */
-/**
- * Properties whose values are STRING fields and must always be emitted quoted, even
- * when the value happens to look like a bare identifier.
- *
- * Derived empirically, not guessed: across the 1177 base-game `.layout` files these keys
- * are quoted 100% of the time with zero bare occurrences —
- *   Name 10434, Prefab 4039, Text 1317, Texture 1220, Image 1130, Font 577,
- *   Mask 169, DestinationPath 49, MaskImage 29.
- *
- * The complementary set (enum-valued props such as SizeMode, Clipping, "Blend Mode",
- * "Horizontal Alignment", m_Type, m_eEvents) is entirely disjoint from this one and is
- * always bare, which is what makes an allowlist safe here rather than a heuristic.
- *
- * The one genuinely ambiguous key in the whole corpus is `Format` (6 quoted / 5 bare),
- * so it is deliberately left out and defaults to bare.
- */
 const ALWAYS_QUOTED_PROPS = new Set([
   "Name",
   "Text",
@@ -220,14 +140,6 @@ const ALWAYS_QUOTED_PROPS = new Set([
   "DestinationPath",
 ]);
 
-/**
- * True when a property key names a string field, so its value must be quoted.
- *
- * The `m_s` prefix is the engine's own naming convention for string members. Verified
- * against the same corpus: every `m_s*` property is quoted, and no enum-valued property
- * (`m_e*`, `m_i*`, `m_Type`, `m_Icons`, ...) uses that prefix — so the rule cannot
- * accidentally quote an enum.
- */
 export function isStringValuedProp(key: string): boolean {
   return ALWAYS_QUOTED_PROPS.has(key) || /^m_s[A-Z]/.test(key);
 }
@@ -237,8 +149,6 @@ function buildComponentsNode(components: WidgetComponentDef[]): EnfusionNode {
   for (const comp of components) {
     const node = createNode(comp.type, { id: `{${generateGuid()}}` });
     for (const [key, value] of Object.entries(comp.props ?? {})) {
-      // Same rule as widget props: quote string fields (m_sLabel, m_sActionName), leave
-      // enum members (m_Type FOCUS, m_eEvents EVENT_CLICKED) bare.
       node.properties.push(
         isStringValuedProp(key) ? { key, value, quoted: true } : { key, value }
       );
@@ -252,18 +162,13 @@ function buildWidgetNode(widget: WidgetNode, parentClass: string | null): Enfusi
   const cls = resolveWidgetClass(widget.type);
   const isRoot = parentClass === null;
 
-  // A widget that inherits from a base layout still carries a GUID at the root of
-  // THIS file when it is a child; the root widget itself never does.
   const node = createNode(cls, {
     id: isRoot ? undefined : `{${generateGuid()}}`,
     inheritance: widget.inherits,
   });
 
-  // Name is always the first property (always quoted — it's a string field).
   node.properties.push({ key: "Name", value: widget.name, quoted: true });
 
-  // Additional widget properties. String fields are quoted automatically; `quotedProps`
-  // is the escape hatch for a string field the allowlist doesn't know about.
   if (widget.props) {
     const forceQuoted = new Set(widget.quotedProps ?? []);
     for (const [key, value] of Object.entries(widget.props)) {
@@ -272,22 +177,18 @@ function buildWidgetNode(widget: WidgetNode, parentClass: string | null): Enfusi
     }
   }
 
-  // Slot (children only) — type inferred from the parent widget class.
   if (!isRoot && widget.slot) {
     node.children.push(buildSlotNode(slotTypeForParent(parentClass!), widget.slot));
   }
 
-  // Font -> FontProperties sub-node.
   if (widget.font) {
     node.children.push(buildFontNode(widget.font));
   }
 
-  // Script components -> `components { }` block, before the children block.
   if (widget.components && widget.components.length > 0) {
     node.children.push(buildComponentsNode(widget.components));
   }
 
-  // Child widgets go inside an anonymous { } block (empty-type node).
   if (widget.children && widget.children.length > 0) {
     const block = createNode("");
     for (const child of widget.children) {
@@ -299,29 +200,17 @@ function buildWidgetNode(widget: WidgetNode, parentClass: string | null): Enfusi
   return node;
 }
 
-/**
- * Generate an Enfusion .layout file from a parent-aware widget tree.
- * The root widget carries no slot; every descendant's slot type is inferred
- * from its parent widget class.
- */
 export function generateLayoutTree(root: WidgetNode, _description?: string): string {
   const rootNode = buildWidgetNode(root, null);
   return serialize(rootNode);
 }
 
-// ---------------------------------------------------------------------------
-// Backward-compatible flat API (layoutType templates + widgets[])
-// ---------------------------------------------------------------------------
-
 export type LayoutType = "hud" | "menu" | "dialog" | "list" | "custom";
 
-/** Flat widget definition (legacy API). */
 export interface WidgetDef {
   type: string;
   name: string;
-  /** "left top right bottom" floats 0-1 */
   anchor?: string;
-  /** "left top right bottom" pixels */
   offset?: string;
   properties?: Record<string, string>;
   children?: WidgetDef[];
@@ -444,7 +333,6 @@ const LAYOUT_CONFIGS: Record<LayoutType, LayoutTypeConfig> = {
   },
 };
 
-/** Parse a "left top right bottom" pixel offset string into slot offset fields. */
 function parseOffset(offset: string): Partial<LayoutSlotDef> {
   const parts = offset.trim().split(/\s+/).map(Number);
   const out: Partial<LayoutSlotDef> = {};
@@ -455,7 +343,6 @@ function parseOffset(offset: string): Partial<LayoutSlotDef> {
   return out;
 }
 
-/** Convert a legacy WidgetDef into a WidgetNode. */
 function widgetDefToNode(def: WidgetDef): WidgetNode {
   let slot: LayoutSlotDef | undefined;
   if (def.anchor || def.offset) {
@@ -472,12 +359,6 @@ function widgetDefToNode(def: WidgetDef): WidgetNode {
   };
 }
 
-/**
- * Generate an Enfusion .layout file (legacy flat API).
- * Builds a full-screen root frame containing a positioned panel with the
- * template's default widgets plus any user widgets, then delegates to
- * generateLayoutTree so the correct slot types / anonymous blocks are emitted.
- */
 export function generateLayout(opts: LayoutOptions): string {
   const config = LAYOUT_CONFIGS[opts.layoutType];
   const rootType = opts.rootWidgetType || config.rootWidgetType;
@@ -505,16 +386,10 @@ export function generateLayout(opts: LayoutOptions): string {
   return generateLayoutTree(root, opts.description);
 }
 
-/**
- * Get the subdirectory for layout files.
- */
 export function getLayoutSubdirectory(): string {
   return "UI/layouts";
 }
 
-/**
- * Derive a filename from the layout name.
- */
 export function getLayoutFilename(name: string): string {
   return `${name}.layout`;
 }

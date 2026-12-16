@@ -9,7 +9,6 @@ import { eventLines, formatConnectionStatus, watchEvents } from "../../src/workb
 import type { Config } from "../../src/config.js";
 import type { WorkbenchClient } from "../../src/workbench/client.js";
 
-// Temp state dir and lock file; the dialog, the press, the processes and the watcher spawn are stubs.
 const RUNCMD = "Allow script 'Scripts/WorkbenchGame/MCPAuthProbe/MCPAuthProbe_Plugins.c:43'\nto access potentially dangerous\nmethod 'Workbench.RunCmd'?";
 const dialog = (text: string): WinInfo => ({
   hwnd: 5001, cls: "Qt683QWindowIcon", text: "Script Authorization Required", visible: true, owner: 0, enabled: true,
@@ -18,12 +17,13 @@ const dialog = (text: string): WinInfo => ({
 
 function answerDeps(over: Partial<AnswerDeps> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "emcp-ans-"));
-  writeFileSync(join(dir, "19524.lock"), "600"); // a live watcher
+  writeFileSync(join(dir, "19524.lock"), "600");
   const lock = join(dir, "WORKBENCH_LOCK.txt");
   writeFileSync(lock, "owner: someone\r\n");
   const press = vi.fn(async (_pid: number, _hwnd: number, _choice: 1 | 2, _hash: number) => "answered Yes");
   const d: AnswerDeps = {
-    stateDir: dir, alive: (pid) => pid === 600, dialogs: async () => [dialog(RUNCMD)], press, loadSet: () => undefined, mode: "rules", lock, now: () => new Date("2026-11-03T10:30:00").getTime(),
+    created: () => 1234,
+    stateDir: dir, alive: (pid) => pid === 600, dialogs: async () => [dialog(RUNCMD)], press, refusal: () => undefined, loadSet: () => undefined, mode: "rules", lock, now: () => new Date("2026-11-03T10:30:00").getTime(),
     ...over,
   };
   return { d, press, dir, lock };
@@ -31,6 +31,11 @@ function answerDeps(over: Partial<AnswerDeps> = {}) {
 const args = { action: "answer" as const, pid: 19524, choice: "no" as const, reason: "command not readable from source" };
 
 describe("wb_watch answer", () => {
+  it("refuses an unknown creation time without invoking the press", async () => {
+    const { d, press } = answerDeps({ created: () => undefined });
+    expect(await answerAction(args, d)).toEqual({ text: "Not answered: unknown: the Workbench creation time is not known", isError: true });
+    expect(press).not.toHaveBeenCalled();
+  });
   it("refuses with no open Script Authorization dialog, and presses nothing", async () => {
     const { d, press } = answerDeps({ dialogs: async () => [] });
     expect(await answerAction(args, d)).toEqual({ text: "No Script Authorization dialog is open in Workbench PID 19524; nothing was pressed.", isError: true });
@@ -43,7 +48,7 @@ describe("wb_watch answer", () => {
     const { d, press, dir, lock } = answerDeps();
     const r = await answerAction(args, d);
     expect(r.isError).toBeUndefined();
-    expect(press).toHaveBeenCalledWith(19524, 5001, 2, textHash(RUNCMD));
+    expect(press).toHaveBeenCalledWith(19524, 5001, 2, textHash(RUNCMD), 1234);
     const line = r.text;
     expect(line).toMatch(/^AUTH 10:30:00 PID 19524 NO explicit script 'Scripts\/WorkbenchGame\/MCPAuthProbe\/MCPAuthProbe_Plugins\.c:43' \(not in a loaded addon\) method 'Workbench\.RunCmd' command not readable from source mode rules reason command not readable from source/);
     const events = readFileSync(join(dir, "events.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
@@ -92,52 +97,59 @@ describe("wb_watch start with authorizeScripts", () => {
 });
 
 describe("the next live tool result", () => {
-  const client = { state: { connected: true, mode: "edit" } } as unknown as WorkbenchClient;
+  const ID = { host: "127.0.0.1", port: 5775, started: 1 };
+  const client = { state: { connected: true, mode: "edit" }, events: { since: 0, offset: 0 }, watchScope: { host: "127.0.0.1", port: 5775 } } as unknown as WorkbenchClient;
 
-  it("carries one line per new auth or crash event, once", () => {
+  it("carries each new auth event once and omits crash events from the footer", () => {
     const dir = mkdtempSync(join(tmpdir(), "emcp-ev-"));
     const t = Date.now() + 5000;
-    const ev = (kind: string | undefined, action: string, dt: number) => JSON.stringify({ t: t + dt, pid: 1, action, ...(kind ? { kind } : {}) }) + "\n";
-    writeFileSync(join(dir, "events.jsonl"), ev(undefined, "Ignore clicked 10:00:00", 0) + ev("auth", "AUTH 10:00:01 PID 1 YES script 'a.c:1' (A) method 'M.N' mode rules reason r", 1) + ev("crash", "CRASH 10:01:00 PID 1 reason x copied 0 files to (no folder) CrashReporter none", 2));
+    const ev = (kind: string | undefined, action: string, dt: number, started = ID.started) =>
+      JSON.stringify({ t: t + dt, pid: 1, action, ...(kind ? { kind } : {}), ...ID, started }) + "\n";
+    const detail = "CRASH 10:01:00 PID 1 reason x copied 0 files to (no folder) CrashReporter none";
+    writeFileSync(join(dir, "1.json"), JSON.stringify({ pid: 1, watcherPid: 1, state: "ok", since: 0, updated: 0, lastLines: [], actions: [], ...ID }));
+    writeFileSync(join(dir, "events.jsonl"), ev(undefined, "Ignore clicked 10:00:00", 0) +
+      ev("auth", "AUTH 10:00:01 PID 1 YES script 'a.c:1' (A) method 'M.N' mode rules reason r", 1) +
+      ev("crash", detail, 2) + ev("crash", "CRASH 10:01:09 PID 1 reason reused PID copied 0 files", 3, 2));
+    expect(eventLines(dir, { since: 0, offset: 0 })).toContain(detail);
     const status = formatConnectionStatus(client, dir);
     expect(status).toBe(
       "\n\n---\n`Workbench: edit mode`" +
-        "\n`Watchdog: AUTH 10:00:01 PID 1 YES script 'a.c:1' (A) method 'M.N' mode rules reason r`" +
-        "\n`Watchdog: CRASH 10:01:00 PID 1 reason x copied 0 files to (no folder) CrashReporter none`"
+        "\n`Watchdog: AUTH 10:00:01 PID 1 YES script 'a.c:1' (A) method 'M.N' mode rules reason r`"
     );
     expect(formatConnectionStatus(client, dir)).toBe("\n\n---\n`Workbench: edit mode`");
-    appendFileSync(join(dir, "events.jsonl"), ev("auth", "AUTH 10:02:00 PID 1 NO script 'b.c:2' (B) method 'M.N' mode rules reason r", 3));
-    expect(watchEvents(dir)).toBe("\n`Watchdog: AUTH 10:02:00 PID 1 NO script 'b.c:2' (B) method 'M.N' mode rules reason r`");
+    appendFileSync(join(dir, "events.jsonl"), ev("auth", "AUTH 10:02:00 PID 1 NO script 'b.c:2' (B) method 'M.N' mode rules reason r", 4));
+    expect(watchEvents(client, dir)).toBe("\n`Watchdog: AUTH 10:02:00 PID 1 NO script 'b.c:2' (B) method 'M.N' mode rules reason r`");
   });
 
   it("also carries dialog and watch lines, each once, and nothing older than `since`", () => {
     const dir = mkdtempSync(join(tmpdir(), "emcp-ev-"));
     const ev = (kind: string, action: string, t: number) => JSON.stringify({ t, pid: 1, action, kind }) + "\n";
     writeFileSync(join(dir, "events.jsonl"), ev("watch", "WATCH 10:00:00 PID 1 attached automatically (not started by this MCP): x", 100) + ev("dialog", 'DIALOG 10:00:10 PID 1 Ignore pressed on "leak"', 200) + ev("dialog", "DIALOG 10:00:20 PID 1 Ignore not pressed: r", 300));
-    const first = eventLines(dir, 100);
-    expect(first.lines).toEqual(['DIALOG 10:00:10 PID 1 Ignore pressed on "leak"', "DIALOG 10:00:20 PID 1 Ignore not pressed: r"]);
-    expect(eventLines(dir, 0).lines).toHaveLength(3);
-    expect(eventLines(dir, first.last).lines).toEqual([]);
+    const cursor = { since: 100, offset: 0 };
+    const first = eventLines(dir, cursor);
+    expect(first).toEqual(['DIALOG 10:00:10 PID 1 Ignore pressed on "leak"', "DIALOG 10:00:20 PID 1 Ignore not pressed: r"]);
+    expect(eventLines(dir, { since: 0, offset: 0 })).toHaveLength(3);
+    expect(eventLines(dir, cursor)).toEqual([]);
   });
 });
 
 describe("endCrashReporters", () => {
   const cr = (pid: number, ppid: number, created: number) => ({ pid, ppid, cmd: "CrashReporter.exe", created });
 
-  it("ends only a CrashReporter whose parent is the crashed Workbench and that started after it", () => {
-    const kill = vi.fn();
-    const out = endCrashReporters(100, 1_000_000, [cr(1, 100, 1_500_000), cr(2, 101, 1_500_000), cr(3, 100, 1000), cr(100, 100, 1_500_000)], kill, () => false);
+  it("ends only a CrashReporter whose parent is the crashed Workbench and that started after it", async () => {
+    const kill = vi.fn(async () => undefined);
+    const out = await endCrashReporters(100, 1_000_000, [cr(1, 100, 1_500_000), cr(2, 101, 1_500_000), cr(3, 100, 1000), cr(100, 100, 1_500_000)], kill, () => false, true);
     expect(out).toEqual([{ pid: 1, ended: true }]);
-    expect(kill.mock.calls).toEqual([[1]]);
+    expect(kill.mock.calls).toEqual([[cr(1, 100, 1_500_000)]]);
   });
 
-  it("says so when the process is still there after the request", () => {
-    expect(endCrashReporters(100, 5000, [cr(1, 100, 6000)], vi.fn(), () => true)).toEqual([{ pid: 1, ended: false, why: "still running after the end request" }]);
+  it("says so when the process is still there after the request", async () => {
+    expect(await endCrashReporters(100, 5000, [cr(1, 100, 6000)], async () => undefined, () => true, true)).toEqual([{ pid: 1, ended: false, why: "still running after the end request" }]);
   });
 
-  it("ends no CrashReporter when the Workbench start time is unknown", () => {
-    const kill = vi.fn();
-    expect(endCrashReporters(100, undefined, [cr(1, 100, 6000), cr(2, 101, 6000)], kill, () => false)).toEqual([{ pid: 1, ended: false, why: "start time unknown, left running" }]);
+  it("ends no CrashReporter when the Workbench start time is unknown", async () => {
+    const kill = vi.fn(async () => undefined);
+    expect(await endCrashReporters(100, undefined, [cr(1, 100, 6000), cr(2, 101, 6000)], kill, () => false, true)).toEqual([{ pid: 1, ended: false, why: "start time unknown, left running" }]);
     expect(kill).not.toHaveBeenCalled();
   });
 });
@@ -165,7 +177,7 @@ describe("the load set of a Workbench", () => {
     expect(set.find("Scripts/Game/Hook.c")?.addon).toBe("MyMission");
     expect(set.find("Scripts/Game/Hook.c")?.source()).toBe("// mission copy\n");
     expect(set.find("Scripts\\Game\\Own.c")?.addon).toBe("MyMission");
-    expect(set.find("Scripts/Game/Other.c")).toBeUndefined(); // an addon in the folder that this Workbench did not load
+    expect(set.find("Scripts/Game/Other.c")).toBeUndefined();
     expect(set.clones.map((c) => c.name)).toEqual(["COALITION-Lobby"]);
     expect(set.looseRoots).toHaveLength(2);
   });

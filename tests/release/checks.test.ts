@@ -138,7 +138,6 @@ describe("release checks", () => {
       "V1 warning",
     ]));
     expect(ids(b)).toContain("P4 warning");
-    // Only mission headers: the gearscript pointing at the same compiled-only image is not M7
     expect(ids(b).filter((x) => x.startsWith("M7"))).toEqual(["M7 blocker Missions/M.conf"]);
     expect(b.find((f) => f.id === "M2" && f.path === "Prefabs/Dup.et")?.fix).toMatch(/^Headless rescan: -gproj/);
     expect(b.find((f) => f.path === "Prefabs/B.et.meta")?.message).toContain("(case only)");
@@ -165,7 +164,7 @@ describe("release checks", () => {
     const { sizes } = checkSize(scan);
     const gprojBytes = scan.files.find((f) => f.rel === "addon.gproj")!.size;
     expect(sizes.largest.map(([r]) => r)).toEqual(["addon.gproj", "thumbnail.png", "Prefabs/A.et", "Scripts/Game/Clean.c", "Textures/T.png"]);
-    expect(sizes.packableBytes).toBe(gprojBytes + 33 + 18 + 11 + 3); // no .meta, no license.txt
+    expect(sizes.packableBytes).toBe(gprojBytes + 33 + 18 + 11 + 3);
   });
 
   it("S2 only for files byte-identical to a dependency's copy", () => {

@@ -1,37 +1,31 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { existsSync, mkdirSync, writeFileSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, join, extname, relative, dirname, basename } from "node:path";
 import type { Config } from "../config.js";
 import { generateGproj } from "../templates/gproj.js";
 import { generateScript } from "../templates/script.js";
 import type { PatternLibrary } from "../patterns/loader.js";
-import { forbiddenRoot, sameRealPath, validateFilename, validateProjectPath } from "../utils/safe-path.js";
-import { findGproj } from "../utils/game-paths.js";
+import { liveWriteRefusal } from "../utils/lane-acting.js";
+import { ancestorGproj, FORBIDDEN_HINT, forbiddenReason, forbiddenRoot, sameRealPath, validateFilename, validateProjectPath } from "../utils/safe-path.js";
 import type { SearchEngine } from "../index/search-engine.js";
 import { parse, getProperty } from "../formats/enfusion-text.js";
 
-import { addonsDirsError, checkPackOutput, compileAddon, handlerFiles, packAddon, pakSummary, readGproj, resolveGproj } from "../workbench/cli.js";
-import { findPids, workbenchCommandLines } from "../utils/process.js";
+import { isAddonError } from "../watchdog/launch.js";
+import { addonsDirsError, checkPackOutput, compileAddon, defaultAddon, handlerFiles, packAddon, pakSummary, readGproj, ownRun, resolveGproj } from "../workbench/cli.js";
+import { workbenchCommandLines } from "../utils/process.js";
+import { findWorkbenchPids, workbenchImages } from "../utils/workbench-image.js";
 import { duplicateAddonError } from "../pak/stack.js";
+import { findGproj } from "../utils/game-paths.js";
+import { actionArg } from "../utils/action-arg.js";
 
-// ─── create helpers ───────────────────────────────────────────────────────────
-
-/**
- * Derive a 2-4 character prefix from the mod name.
- * "MyCustomMod" → "MCM", "ZombieDefense" → "ZD"
- */
 function derivePrefix(name: string): string {
-  // Extract uppercase letters
   const uppers = name.replace(/[^A-Z]/g, "");
   if (uppers.length >= 2 && uppers.length <= 4) return uppers;
   if (uppers.length > 4) return uppers.slice(0, 3);
 
-  // Fallback: first 3 chars uppercased
   return name.slice(0, 3).toUpperCase();
 }
-
-// ─── validate helpers ─────────────────────────────────────────────────────────
 
 interface ValidationIssue {
   level: "error" | "warning" | "info";
@@ -59,7 +53,6 @@ function findFiles(dir: string, ext: string): string[] {
         }
       }
     } catch {
-      // Skip directories we can't read
     }
   };
   walk(dir);
@@ -69,7 +62,6 @@ function findFiles(dir: string, ext: string): string[] {
 function checkStructure(projectPath: string): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
-  // Check for .gproj file
   const gprojFiles = readdirSync(projectPath).filter(
     (f) => extname(f).toLowerCase() === ".gproj"
   );
@@ -79,7 +71,6 @@ function checkStructure(projectPath: string): ValidationIssue[] {
     issues.push({ level: "warning", message: `Multiple .gproj files found: ${gprojFiles.join(", ")}` });
   }
 
-  // Check standard directories
   const expectedDirs = ["Scripts/Game"];
   for (const dir of expectedDirs) {
     if (!existsSync(resolve(projectPath, dir))) {
@@ -122,13 +113,13 @@ export function checkGproj(projectPath: string): ValidationIssue[] {
 
       const deps = node.children.find((c) => c.type === "Dependencies");
       if (!deps) {
-        issues.push({ level: "error", message: `${filename}: Missing Dependencies block — mod won't load` });
+        issues.push({ level: "error", message: `${filename}: Missing Dependencies block: mod won't load` });
       } else if (!deps.values.includes("58D0FB3206B6F859")) {
         issues.push({ level: "error", message: `${filename}: Missing base game dependency (58D0FB3206B6F859)` });
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      issues.push({ level: "error", message: `${filename}: Failed to parse — ${msg}` });
+      issues.push({ level: "error", message: `${filename}: Failed to parse: ${msg}` });
     }
   }
 
@@ -138,22 +129,19 @@ export function checkGproj(projectPath: string): ValidationIssue[] {
 function checkScripts(projectPath: string): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
-  // Find all .c files in the project
   const allScripts = findFiles(projectPath, ".c");
 
   for (const scriptPath of allScripts) {
     const rel = relative(projectPath, scriptPath).replace(/\\/g, "/");
 
-    // Check if script is in a valid module folder
     if (!rel.startsWith("Scripts/Game/") && !rel.startsWith("Scripts/GameLib/") && !rel.startsWith("Scripts/WorkbenchGame/")) {
       issues.push({
         level: "error",
-        message: `${rel}: Script is outside a valid module folder (Scripts/Game/, Scripts/GameLib/, Scripts/WorkbenchGame/) — it will be silently ignored`,
+        message: `${rel}: Script is outside a valid module folder (Scripts/Game/, Scripts/GameLib/, Scripts/WorkbenchGame/): it will be silently ignored`,
       });
       continue;
     }
 
-    // Basic syntax check: look for class declaration
     try {
       const content = readFileSync(scriptPath, "utf-8");
       const hasClass = /\b(class|modded\s+class)\s+\w+/.test(content);
@@ -184,12 +172,12 @@ export function checkPrefabs(projectPath: string): ValidationIssue[] {
 
     try {
       const content = readFileSync(prefabPath, "utf-8");
-      parse(content); // Just verify it parses
+      parse(content);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       issues.push({
         level: "error",
-        message: `${rel}: Invalid prefab format — ${msg}`,
+        message: `${rel}: Invalid prefab format: ${msg}`,
       });
     }
   }
@@ -207,19 +195,16 @@ export function checkConfigs(projectPath: string, searchEngine?: SearchEngine): 
       const content = readFileSync(configPath, "utf-8");
       const root = parse(content);
 
-      // Check root node type against API index (only if searchEngine available)
       if (searchEngine && root.type && !searchEngine.hasClass(root.type)) {
         issues.push({
           level: "warning",
-          message: `${rel}: Root class "${root.type}" not found in API index — may be from another mod or misspelled.`,
+          message: `${rel}: Root class "${root.type}" not found in API index: may be from another mod or misspelled.`,
         });
       }
 
-      // Walk children and check their type names
       if (searchEngine) {
         const walkNodes = (node: ReturnType<typeof parse>) => {
           for (const child of node.children || []) {
-            // An object member's type is its key (`Suspension VehicleSuspension "{ID}" {`); check its class
             const cls = child.className ?? child.type;
             if (cls && /^[A-Z]/.test(cls) && !searchEngine.hasClass(cls)) {
               issues.push({
@@ -237,7 +222,7 @@ export function checkConfigs(projectPath: string, searchEngine?: SearchEngine): 
       const msg = e instanceof Error ? e.message : String(e);
       issues.push({
         level: "error",
-        message: `${rel}: Invalid config format — ${msg}`,
+        message: `${rel}: Invalid config format: ${msg}`,
       });
     }
   }
@@ -256,7 +241,6 @@ function checkReferences(projectPath: string, searchEngine: SearchEngine): Valid
     try {
       const content = readFileSync(scriptPath, "utf-8");
 
-      // Extract parent class from class declarations
       const classMatch = content.match(/(?:modded\s+)?class\s+\w+\s*:\s*(\w+)/);
       if (classMatch) {
         const parentClass = classMatch[1];
@@ -268,7 +252,6 @@ function checkReferences(projectPath: string, searchEngine: SearchEngine): Valid
         }
       }
     } catch {
-      // Skip unreadable files
     }
   }
 
@@ -287,7 +270,6 @@ function checkNaming(projectPath: string): ValidationIssue[] {
       const classMatch = content.match(/(?:modded\s+)?class\s+(\w+)/);
       if (classMatch) {
         const className = classMatch[1];
-        // Extract prefix (part before first underscore)
         const prefixMatch = className.match(/^([A-Z]+)_/);
         if (prefixMatch) {
           const prefix = prefixMatch[1];
@@ -295,11 +277,9 @@ function checkNaming(projectPath: string): ValidationIssue[] {
         }
       }
     } catch {
-      // Skip
     }
   }
 
-  // Find the most common prefix
   if (prefixes.size > 1) {
     let maxPrefix = "";
     let maxCount = 0;
@@ -323,14 +303,14 @@ function checkNaming(projectPath: string): ValidationIssue[] {
   return issues;
 }
 
-/** The dialog line of a headless run that stayed on one (it is the failure reason); nothing was answered. */
-const dialogLine = (run: { dialog?: string; timedOut: boolean }) =>
-  `Workbench showed a dialog that nothing answered: ${run.dialog}. ${run.timedOut ? "The run timed out with it open." : "The run was ended because it stayed open."}`;
+export const dialogLine = (run: { dialog?: string; timedOut: boolean }) =>
+  run.dialog && isAddonError(run.dialog)
+    ? `The run failed because an addon or a dependency is missing: ${run.dialog}`
+    : `Workbench showed a dialog that nothing answered: ${run.dialog}. ${run.timedOut ? "The run timed out with it open." : "The run was ended because it stayed open."}`;
 
-/** Owner line of the shared Workbench lock file (ENFUSION_WORKBENCH_LOCK), for refusal messages. */
-function lockOwner(): string {
+function lockOwner(): string | undefined {
   const path = process.env.ENFUSION_WORKBENCH_LOCK;
-  if (!path) return "no lock file configured (ENFUSION_WORKBENCH_LOCK)";
+  if (!path) return undefined;
   try {
     return /^\s*owner:\s*(.+)$/m.exec(readFileSync(path, "utf-8").replace(/^\uFEFF/, ""))?.[1].trim() ?? `no owner line in ${path}`;
   } catch {
@@ -338,7 +318,37 @@ function lockOwner(): string {
   }
 }
 
-// ─── registerMod ──────────────────────────────────────────────────────────────
+export function headlessTarget(
+  config: Config,
+  action: "build" | "compile" | "pack",
+  addonName?: string,
+  gprojPath?: string,
+  addonsDirs?: string[]
+): { gproj: string } | { error: string } {
+  const badDirs = addonsDirs ? addonsDirsError(addonsDirs) : null;
+  if (badDirs) return { error: badDirs };
+  const opened = config.launchedGproj;
+  if (action === "compile" && !addonName && !gprojPath && opened && !sameRealPath(dirname(dirname(opened)), config.projectPath)) {
+    return { error: `Refused: the Workbench started by wb_launch runs ${opened}, which is not directly under the project path, so compiling the default addon would pick another copy. Pass gprojPath.` };
+  }
+  const gproj = resolveGproj(ownRun(config, addonsDirs), addonName ?? (action === "compile" ? defaultAddon(config) : undefined), gprojPath);
+  if (!gproj) return { error: `Addon not found. Pass addonName (a folder under ${config.projectPath}) or gprojPath.` };
+  const root = forbiddenRoot(config, dirname(gproj));
+  if (root) return { error: `Refused: ${dirname(gproj)} ${forbiddenReason(dirname(gproj), root, FORBIDDEN_HINT)}. Copy what you need into your own addon.` };
+  const dup = duplicateAddonError([gproj], (addonsDirs?.length ? addonsDirs.join(",") : config.addonsDir ?? "").split(","), { via: "addonsDirs" });
+  return dup ? { error: dup } : { gproj };
+}
+
+export function openWorkbenchRefusal(config: Config, anyway: string): string | undefined {
+  if (!findWorkbenchPids(config).length) return undefined;
+  const open = workbenchCommandLines(workbenchImages(config)).map((w) => `PID ${w.pid} (${w.gproj || "unknown project"})`);
+  const owner = lockOwner();
+  return (
+    `Workbench is open${open.length ? `: ${open.join(", ")}` : ""}.${owner !== undefined ? ` Lock owner: ${owner}.` : ""} ` +
+    "A second headless Workbench on the same addon can crash the open one. If its wb_launch ownership record matches, close it with wb_close; " +
+    `otherwise ask the user${owner !== undefined ? " or the lock owner" : ""}. ${anyway}`
+  );
+}
 
 export function registerMod(
   server: McpServer,
@@ -350,18 +360,16 @@ export function registerMod(
     "mod",
     {
       description:
-        "Manage Arma Reforger addons with headless Workbench runs (Workbench does not need to be open): " +
+        "Default action: validate. Manage Arma Reforger addons with headless Workbench runs (Workbench does not need to be open): " +
         "'compile' checks every script of the addon and lists errors with file:line; 'pack' produces the " +
         "loadable addon (data.pak + .gproj + resourceDatabase.rdb) for the game / dedicated server; " +
         "'build' = compile then pack (stops on script errors); 'create' scaffolds a new addon; " +
         "'validate' runs static checks without Workbench. " +
-        "build, compile and pack are refused, before Workbench starts, when the addon or one of its dependencies exists as two copies with the same GUID in the -addonsDir folders (addonsDirs, else ENFUSION_ADDONS_DIR).",
+        "build, compile and pack are refused, before Workbench starts, when the addon or one of its dependencies exists as two copies with the same GUID in the -addonsDir folders (addonsDirs, else ENFUSION_ADDONS_DIR). Workshop downloads (folders with ServerData.json) are not counted as a copy.",
       inputSchema: {
-        action: z
-          .enum(["build", "compile", "pack", "create", "validate"])
+        action: actionArg(["build", "compile", "pack", "create", "validate"], "validate")
           .describe("build = compile + pack, compile = script check only, pack = package only, create = scaffold, validate = static checks."),
 
-        // ── build / compile / pack params ─────────────────────────────────────
         addonName: z
           .string()
           .min(1)
@@ -395,11 +403,10 @@ export function registerMod(
           .array(z.string())
           .optional()
           .describe(
-            "(build/compile/pack) Folders for -addonsDir on this run (read only), in place of ENFUSION_ADDONS_DIR (an empty list [] counts as omitted: ENFUSION_ADDONS_DIR applies); each an existing absolute folder with no quote or comma. " +
+            "(build/compile/pack) Folders for -addonsDir on this run (read only), in place of ENFUSION_ADDONS_DIR (an empty list [] counts as omitted: ENFUSION_ADDONS_DIR applies); each an existing absolute folder, not a drive root (on Windows with a drive letter, no UNC), with no quote or comma. " +
             "Use a mission folder that holds the addon and junctions to its dependencies to build against that copy and no other. A pack output inside any of them is refused."
           ),
 
-        // ── create params ─────────────────────────────────────────────────────
         name: z
           .string()
           .min(1)
@@ -425,7 +432,6 @@ export function registerMod(
           .optional()
           .describe("(create/validate) Parent directory where the addon folder will be created (create), or addon root directory (validate). Uses configured default if omitted."),
 
-        // ── validate params ───────────────────────────────────────────────────
         checks: z
           .array(z.enum(["structure", "gproj", "scripts", "prefabs", "configs", "references", "naming"]))
           .optional()
@@ -434,29 +440,15 @@ export function registerMod(
     },
     async ({ action, addonName, outputPath, gprojPath, force, allowHandlers, cleanOutput, listPak, name, description, prefix, pattern: patternName, projectPath, checks, addonsDirs }) => {
 
-      // ── build / compile / pack ─────────────────────────────────────────────
       if (action === "build" || action === "compile" || action === "pack") {
-        const badDirs = addonsDirs ? addonsDirsError(addonsDirs) : null;
-        if (badDirs) return { content: [{ type: "text", text: badDirs }], isError: true };
-        // wb_launch of an addon outside the project path leaves ENFUSION_DEFAULT_MOD naming another copy of it
-        const opened = config.launchedGproj;
-        if (action === "compile" && !addonName && !gprojPath && opened && !sameRealPath(dirname(dirname(opened)), config.projectPath)) {
-          return { content: [{ type: "text", text: `Refused: the Workbench started by wb_launch runs ${opened}, which is not directly under the project path, so compiling the default addon would pick another copy. Pass gprojPath.` }], isError: true };
-        }
-        // build and pack run a headless Workbench on the addon, so they never default to ENFUSION_DEFAULT_MOD
-        const gproj = resolveGproj(config, addonName ?? (action === "compile" ? config.defaultMod : undefined), gprojPath);
-        if (!gproj) {
-          return {
-            content: [{ type: "text", text: `Addon not found. Pass addonName (a folder under ${config.projectPath}) or gprojPath.` }],
-            isError: true,
-          };
-        }
-        const dup = duplicateAddonError([gproj], (addonsDirs?.length ? addonsDirs.join(",") : config.addonsDir ?? "").split(","), { via: "addonsDirs" });
-        if (dup) return { content: [{ type: "text", text: dup }], isError: true };
+        const target = headlessTarget(config, action, addonName, gprojPath, addonsDirs);
+        if ("error" in target) return { content: [{ type: "text", text: target.error }], isError: true };
+        const { gproj } = target;
         const addonDir = dirname(gproj);
         const project = readGproj(gproj);
-        const outDir = outputPath || join(config.packedPath, project.id || basename(addonDir));
-        // Cheap file checks first, all before Workbench starts (a build compiles before it packs)
+        const outDir = resolve(outputPath || join(config.packedPath, project.id || basename(addonDir)));
+        const live = liveWriteRefusal(config, addonDir, ...(action === "compile" ? [] : [outDir]));
+        if (live) return { content: [{ type: "text", text: live }], isError: true };
         if (action !== "compile") {
           const handlers = allowHandlers ? [] : handlerFiles(addonDir);
           if (handlers.length) {
@@ -472,18 +464,8 @@ export function registerMod(
           const outError = checkPackOutput(config, addonDir, project.guid, outDir, cleanOutput, addonsDirs);
           if (outError) return { content: [{ type: "text", text: outError }], isError: true };
         }
-        if (!force && findPids("ArmaReforgerWorkbenchSteamDiag.exe").length > 0) {
-          const open = workbenchCommandLines().map((w) => `PID ${w.pid} (${w.gproj || "unknown project"})`);
-          return {
-            content: [{
-              type: "text",
-              text: `Workbench is open${open.length ? `: ${open.join(", ")}` : ""}. Lock owner: ${lockOwner()}. ` +
-                "A second headless Workbench on the same addon can crash the open one. If this MCP session started it, close it with wb_close; " +
-                "otherwise ask the user or the lock owner, or wait. force=true runs anyway.",
-            }],
-            isError: true,
-          };
-        }
+        const held = force ? undefined : openWorkbenchRefusal(config, "force=true runs anyway.");
+        if (held) return { content: [{ type: "text", text: held }], isError: true };
         const lines: string[] = [`## ${action === "compile" ? "Compile" : action === "pack" ? "Pack" : "Build"}: ${project.id || basename(addonDir)}`, ""];
 
         try {
@@ -492,7 +474,7 @@ export function registerMod(
             const c = await compileAddon(config, gproj, undefined, addonsDirs);
             const own = c.errors.filter((e) => e.inAddon);
             compiled = { ok: c.ok, errors: own, warnings: c.warnings };
-            lines.push(`**Scripts:** ${c.ok ? "compiled OK" : "FAILED"} (${c.run.seconds}s${c.run.timedOut ? ", timed out" : ""})`);
+            lines.push(`**Scripts:** ${c.ok ? "compiled OK" : "FAILED"} (${c.run.seconds}s${c.run.timedOut ? ", timed out" : ""})${c.unsure ? `: ${c.unsure}` : ""}`);
             if (own.length) {
               lines.push("", "### Errors in this addon");
               for (const e of own.slice(0, 50)) lines.push(`- \`${e.file}:${e.line}\` ${e.message}`);
@@ -527,8 +509,8 @@ export function registerMod(
               lines.push(`data.pak could not be listed: ${e instanceof Error ? e.message : String(e)}`);
             }
           }
-          if (existsSync(join(addonDir, "Scripts", "WorkbenchGame", "EnfusionMCP"))) {
-            lines.push("", "⚠ The EnfusionMCP Workbench handler scripts are inside this addon and were packed with it. Run `wb_cleanup` before publishing.");
+          if (pak ? pak.handlerEntries > 0 : existsSync(join(addonDir, "Scripts", "WorkbenchGame", "EnfusionMCP"))) {
+            lines.push("", `⚠ The EnfusionMCP Workbench handler scripts are inside this addon and ${pak ? "were" : "may have been"} packed with it. Run \`wb_cleanup\` before publishing.`);
           }
           if (p.ok) {
             lines.push(
@@ -555,7 +537,6 @@ export function registerMod(
         }
       }
 
-      // ── create ─────────────────────────────────────────────────────────────
       if (action === "create") {
         if (!name) {
           return {
@@ -588,7 +569,6 @@ export function registerMod(
           };
         }
 
-        // Validate pattern before creating any directories
         if (patternName) {
           const patternDef = patterns.get(patternName);
           if (!patternDef) {
@@ -608,6 +588,10 @@ export function registerMod(
         const addonDir = resolve(basePath, name);
         const classPrefix = prefix ?? derivePrefix(name);
 
+        if ((config.protectedAddons ?? []).some((p) => p.toLowerCase() === name.toLowerCase())) {
+          return { content: [{ type: "text", text: `Refused: ${name} is a protected addon name (ENFUSION_PROTECTED_ADDONS). Nothing written. Choose another name.` }], isError: true };
+        }
+
         if (existsSync(addonDir)) {
           return {
             content: [
@@ -625,30 +609,35 @@ export function registerMod(
           return {
             content: [{
               type: "text",
-              text: `Refused: ${addonDir} is inside ${root} (game or Tools install, Workshop cache, or ENFUSION_FORBIDDEN_DIRS). Create the addon in your own projects folder.`,
+              text: `Refused: ${addonDir} ${forbiddenReason(addonDir, root, FORBIDDEN_HINT)}. Create the addon in your own projects folder.`,
             }],
             isError: true,
           };
         }
 
-        // A new addon never goes inside another addon (protected ones like CRF included)
-        for (let d = resolve(basePath); ; d = dirname(d)) {
-          const outer = findGproj(d);
-          if (outer) {
-            return {
-              content: [{ type: "text", text: `Refused: ${basePath} is inside the addon ${d} (${basename(outer)}). Pass the folder that holds addons as projectPath.` }],
-              isError: true,
-            };
-          }
-          if (dirname(d) === d) break;
+        let outer: string | null;
+        try {
+          let existing = resolve(basePath);
+          while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+          outer = ancestorGproj(existing, true) ?? ancestorGproj(realpathSync.native(existing), true);
+        } catch (e) {
+          return { content: [{ type: "text", text: `Refused: the folders above ${basePath} cannot be read (${(e as Error).message}), so whether it is inside an addon is unknown.` }], isError: true };
+        }
+        if (outer) {
+          return {
+            content: [{ type: "text", text: `Refused: ${basePath} is inside the addon ${dirname(outer)} (${basename(outer)}). Pass the folder that holds addons as projectPath.` }],
+            isError: true,
+          };
         }
 
-        // Check for filename collisions after prefix replacement, before anything is written
         if (patternName) {
           const patternDef = patterns.get(patternName)!;
           const scriptPaths: string[] = [];
           for (const scriptDef of patternDef.scripts) {
             const className = scriptDef.className.replace(/\{PREFIX\}/g, classPrefix);
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(className)) {
+              return { content: [{ type: "text", text: `Refused: the class name ${className} is not a valid Enforce identifier. Nothing written. Pass a prefix that starts with a letter and holds only letters, digits and underscores.` }], isError: true };
+            }
             const path = `Scripts/Game/${className}.c`;
             if (scriptPaths.includes(path)) {
               return {
@@ -682,7 +671,6 @@ export function registerMod(
         try {
           const createdFiles: string[] = [];
 
-          // Create directory structure
           const dirs = [
             addonDir,
             join(addonDir, "Scripts", "Game"),
@@ -698,20 +686,17 @@ export function registerMod(
             mkdirSync(dir, { recursive: true });
           }
 
-          // Generate and write .gproj
           const gprojContent = generateGproj({
             name,
             title: name,
           });
           const gprojFilePath = join(addonDir, `${name}.gproj`);
-          writeFileSync(gprojFilePath, gprojContent, "utf-8");
+          writeFileSync(gprojFilePath, gprojContent, { encoding: "utf-8", flag: "wx" });
           createdFiles.push(`${name}.gproj`);
 
-          // Apply pattern if specified (already validated above)
           if (patternName) {
             const patternDef = patterns.get(patternName)!;
 
-            // Generate scripts from pattern
             for (const scriptDef of patternDef.scripts) {
               const className = scriptDef.className.replace(/\{PREFIX\}/g, classPrefix);
               const code = generateScript({
@@ -719,35 +704,31 @@ export function registerMod(
                 scriptType: scriptDef.scriptType as any,
                 parentClass: scriptDef.parentClass || undefined,
                 methods: scriptDef.methods.length > 0 ? scriptDef.methods : undefined,
+                newMethods: scriptDef.newMethods,
                 description: scriptDef.description,
               });
               const scriptPath = join(addonDir, "Scripts", "Game", `${className}.c`);
-              writeFileSync(scriptPath, code, "utf-8");
+              writeFileSync(scriptPath, code, { encoding: "utf-8", flag: "wx" });
               createdFiles.push(`Scripts/Game/${className}.c`);
             }
 
-            // Create prefab subdirectories from pattern
             for (const prefabDef of patternDef.prefabs) {
               const prefabName = prefabDef.name.replace(/\{PREFIX\}/g, classPrefix);
-              // Ensure directory exists (prefabs go in type-specific subdirs)
               const prefabDir = join(addonDir, "Prefabs");
               mkdirSync(prefabDir, { recursive: true });
-              // Note: prefab file generation is done via prefab_create tool for full control
               createdFiles.push(`(Use prefab_create for: ${prefabName})`);
             }
 
-            // Apply pattern configs
             for (const configDef of patternDef.configs) {
               const configName = configDef.name.replace(/\{PREFIX\}/g, classPrefix);
               const configContent = configDef.content.replace(/\{PREFIX\}/g, classPrefix);
               const targetPath = join(addonDir, "Configs", `${configName}.conf`);
               mkdirSync(resolve(targetPath, ".."), { recursive: true });
-              writeFileSync(targetPath, configContent, "utf-8");
+              writeFileSync(targetPath, configContent, { encoding: "utf-8", flag: "wx" });
               createdFiles.push(`Configs/${configName}.conf`);
             }
           }
 
-          // Build response
           const lines: string[] = [];
           lines.push(`## Addon Created: ${name}`);
           lines.push(`Path: ${addonDir}`);
@@ -806,11 +787,8 @@ export function registerMod(
         }
       }
 
-      // ── validate ───────────────────────────────────────────────────────────
-      // action === "validate"
       let basePath: string;
       if (projectPath) {
-        // Validate user-supplied path is within the configured project directory
         try {
           basePath = validateProjectPath(config.projectPath, projectPath);
         } catch {
@@ -823,6 +801,10 @@ export function registerMod(
             ],
           };
         }
+      } else if (addonName || gprojPath) {
+        const gproj = resolveGproj(config, addonName, gprojPath);
+        if (!gproj) return { content: [{ type: "text", text: `Addon not found: ${gprojPath ?? addonName}.` }], isError: true };
+        basePath = dirname(gproj);
       } else {
         basePath = config.projectPath;
       }
@@ -846,6 +828,9 @@ export function registerMod(
           ],
           isError: true,
         };
+      }
+      if (!findGproj(basePath)) {
+        return { content: [{ type: "text", text: `${basePath} has no .gproj, so it is no addon folder; nothing was validated. Name one addon: mod {"action":"validate","addonName":"<addon folder>"}` }], isError: true };
       }
 
       const enabledChecks = (checks as CheckName[] | undefined) ?? ALL_CHECKS;
@@ -871,7 +856,6 @@ export function registerMod(
         allIssues.push(...issues);
       }
 
-      // Format report
       const errors = allIssues.filter((i) => i.level === "error");
       const warnings = allIssues.filter((i) => i.level === "warning");
       const infos = allIssues.filter((i) => i.level === "info");

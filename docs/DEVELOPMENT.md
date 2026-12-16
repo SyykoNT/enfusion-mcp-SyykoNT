@@ -3,17 +3,41 @@
 ```bash
 npm run dev             # run the server from source (tsx)
 npm test                # vitest
-node scripts/build-info.mjs && npx tsc -p tsconfig.build.json   # compile to dist/ with the build stamp
+npm run smoke           # build, then replay scripts/smoke/offline.json against dist over stdio (no Workbench, under 3 min)
+                        # -- --env <file.json> server env; SMOKE_ADDON_DIR a scratch addon for the addon-target cases
+                        # -- --live adds launch, edit, compile, Play and close on SMOKE_ADDON_DIR with SMOKE_WORLD
+                        # it compiles before it opens the world: a script reload with a world open can hang Workbench
+                        # a "pending" case names the row that fixes it and does not fail the run until that row lands
+                        # a case: { tool, args, expect: "ok" | "error" | "any", match, not, ms, retry, row, pending }
+                        # retry: a failed reply that matches it is asked for again until ms is over
+npm run build           # compile to dist/ with the build stamp
+                        # files of deleted sources stay in dist/ until npm run clean (only when no client uses this folder)
+                        # the build refuses a dist/ that holds links
 npm run scrape          # rebuild data/api from the local Workbench docs (scrape:remote uses the BI website)
 npm run check:recipes   # check prefab recipes against the installed game
 npm run tuning-server   # local web UI for vehicle tuning (port 5790)
 ```
+
+On Windows, case-sensitive tests first try `fsutil` in a disposable fixture. If that fails, set
+`EMCP_TEST_ACL_FALLBACK=1` for the Vitest run to try again under a new fixture parent with an ACL grant
+for the current user. The grant applies only in the temp root owned by the test environment. The
+fixture and its parent are removed after use. Without the opt-in, no ACL is changed.
 
 ## Vehicle tuning server
 
 `npm run tuning-server` serves a page at `http://127.0.0.1:5790` for the wheeled vehicles under
 `Prefabs/Vehicles` in one addon (`ENFUSION_PROJECT_PATH` plus `ENFUSION_TUNING_ADDON`). It is built for the
 Reforger 1.9 vehicle data.
+
+The addon defaults to `RoadForger`. Writing is on by default, and the server exits at startup when that addon fails the
+write check (see below), for example because you have no `RoadForger` addon: set `ENFUSION_TUNING_ADDON` first.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ENFUSION_TUNING_ADDON` | `RoadForger` | Addon folder under `ENFUSION_PROJECT_PATH`, also in read-only mode. |
+| `ENFUSION_TUNING_READONLY` | writing on | `1` turns writing off and skips the write check. |
+| `ENFUSION_TUNING_PORT` | `5790` | Port on 127.0.0.1. |
+| `ENFUSION_TUNING_POST_WRITE` | `rebuild` | What to ask of Workbench after a write: `rebuild` (rebuild the changed `.et`), `scripts` (reload scripts), `menu:A,B` (run that World Editor menu path) or `none` (write only). Unset or empty selects `rebuild`; any other unrecognised value acts as `scripts`. |
 
 - **Reads:** the engine, the tyre model (`Pacejka2002` or `Pacejka94`), each axle's Tyre, Steering, Suspension,
   Wheel and Swaybar, and the differentials. Each value shows whether it is set in the vehicle's own `.et`,

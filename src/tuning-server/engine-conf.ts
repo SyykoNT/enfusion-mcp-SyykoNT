@@ -1,6 +1,3 @@
-// The Engine keys of Reforger 1.9 vehicle data (T1 record 2026-11-08_TUNING-1.9_schema, section 2).
-// Inertia and Friction are kept because some 1.9 vanilla files still carry them; whether 1.9
-// reads them is unverified (TUNING-1.9 T6 checks it live).
 export interface EngineFields {
   MaxPower: number;
   MaxTorque: number;

@@ -1,4 +1,3 @@
-// Parsed node from AGF
 export interface ParsedNode {
   type: string;
   name: string;

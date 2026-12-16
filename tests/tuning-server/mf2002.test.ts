@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import { fx0, fy0, fx, fy, mz0, fx94, fy94, curve, KEY_TABLE, MF2002_GROUPS } from "../../src/tuning-server/public/mf2002.js";
 import { TYRE_MODEL_GROUPS } from "../../src/tuning-server/resolve-chassis.js";
 
-// Made-up but plausible coefficients; every offset term (PHX, PVX, PHY, PVY) is 0.
 const BASE: Record<string, number> = {
   NominalLoad: 4000,
   NominalRadius: 0.3,
@@ -32,7 +31,6 @@ describe("Pacejka 2002 maths", () => {
   });
 
   it("the sampled peak is within 1% of D for 1 <= C < 2, E <= 1 (below the cap) and SV = 0", () => {
-    // At Fz = Fz0 (dfz 0) and no load terms, D is PDX1 * Fz and PDY1 * Fz.
     const Fz = 4000;
     const xs = range(-20, 20, 0.001);
     for (const C of [1, 1.3, 1.65, 1.95]) {
@@ -47,14 +45,12 @@ describe("Pacejka 2002 maths", () => {
   });
 
   it("combined Fx at slip angle 0 equals pure Fx, combined Fy at slip ratio 0 equals pure Fy", () => {
-    // Offsets on here too: the combined weighting is normalised at its own shift.
     const p = { ...BASE, PHX1: 0.002, PVX1: 0.01, PHY1: 0.003, PVY1: 0.02 };
     for (const Fz of LOADS) {
       for (const s of [-0.6, -0.1, 0, 0.03, 0.4]) {
         expect(fx(p, s, 0, Fz)).toBeCloseTo(fx0(p, s, Fz), 9);
         expect(fy(p, 0, s, Fz, 0.02)).toBeCloseTo(fy0(p, s, Fz, 0.02), 9);
       }
-      // And slip in the other direction does reduce the force.
       expect(Math.abs(fx(p, 0.1, 0.15, Fz))).toBeLessThan(Math.abs(fx0(p, 0.1, Fz)));
     }
   });

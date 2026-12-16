@@ -1,10 +1,15 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Config } from "../../src/config.js";
 import {
   stripGuid,
   parseParentPath,
   parseComponents,
   mergeAncestryComponents,
   mergeTopLevelComponents,
+  walkChain,
   type AncestorLevel,
 } from "../../src/utils/prefab-ancestry.js";
 
@@ -95,15 +100,15 @@ describe("mergeAncestryComponents", () => {
 
   it("child overrides parent for same GUID", () => {
     const parent = makeLevel(0, { AAAAAAAAAAAAAAAA: "MeshObject" });
-    const child = makeLevel(1, { AAAAAAAAAAAAAAAA: "MeshObject" }); // same GUID, re-declared
+    const child = makeLevel(1, { AAAAAAAAAAAAAAAA: "MeshObject" });
     const merged = mergeAncestryComponents([parent, child]);
     expect(merged.size).toBe(1);
-    expect(merged.get("AAAAAAAAAAAAAAAA")!.source.depth).toBe(1); // child wins
+    expect(merged.get("AAAAAAAAAAAAAAAA")!.source.depth).toBe(1);
   });
 
   it("includes ancestor-only components not present in leaf", () => {
     const parent = makeLevel(0, { AAAAAAAAAAAAAAAA: "MeshObject" });
-    const child = makeLevel(1, { BBBBBBBBBBBBBBBB: "RigidBody" }); // different GUID
+    const child = makeLevel(1, { BBBBBBBBBBBBBBBB: "RigidBody" });
     const merged = mergeAncestryComponents([parent, child]);
     expect(merged.size).toBe(2);
     expect(merged.has("AAAAAAAAAAAAAAAA")).toBe(true);
@@ -121,5 +126,59 @@ describe("mergeTopLevelComponents", () => {
     const merged = mergeTopLevelComponents([parent, child]);
     expect([...merged.keys()].sort()).toEqual(["AAAAAAAAAAAAAAAA", "CCCCCCCCCCCCCCCC"]);
     expect(merged.get("CCCCCCCCCCCCCCCC")!.source.depth).toBe(1);
+  });
+});
+describe("walkChain on the vehicle fixture", () => {
+  const vanilla = join(__dirname, "..", "tuning-server", "fixtures", "vanilla");
+  const scratch = mkdtempSync(join(tmpdir(), "emcp-pa-"));
+  const cfg = { gamePath: join(scratch, "nogame"), projectPath: "" } as unknown as Config;
+  const shadow = "Prefabs/Vehicles/Wheeled/Fix/Fix_shadow.et";
+
+  it("keeps the parent's properties that a child component leaves unchanged", () => {
+    const { levels } = walkChain(shadow, cfg, vanilla);
+    const body = mergeAncestryComponents(levels).get("731B26FCA2F19855")!.comp.rawBody;
+    expect(body).toMatch(/MaxPower 90/);
+    expect(body).toMatch(/DragCoefficient 0\.55/);
+    expect(body).toMatch(/MaxClutchTorque 200/);
+    expect(body).toMatch(/Output "Clutch"/);
+  });
+
+  it("does not list nested objects as components", () => {
+    const { levels } = walkChain("Prefabs/Vehicles/Wheeled/Fix/Fix_base.et", cfg, vanilla);
+    const keys = [...mergeAncestryComponents(levels).keys()];
+    expect(keys).toContain("731B26FCA2F19855");
+    expect(keys).not.toContain("4D8B26DF957A8E1C");
+    expect(keys).not.toContain("4D8B26DF8CF2F3D8");
+  });
+
+  it("follows the parent of a file saved with a byte order mark", () => {
+    const text = readFileSync(join(vanilla, shadow), "utf-8");
+    expect(parseParentPath("﻿" + text)).toEqual(parseParentPath(text));
+    expect(parseParentPath("﻿" + text).parentPath).toBe("Prefabs/Vehicles/Wheeled/Fix/Fix_base.et");
+  });
+
+  it("follows a same-path parent of another GUID into the game instead of reporting a cycle", () => {
+    const game = join(scratch, "extracted");
+    const addon = join(scratch, "addon");
+    mkdirSync(join(game, "Prefabs"), { recursive: true });
+    mkdirSync(join(addon, "Prefabs"), { recursive: true });
+    writeFileSync(join(game, "Prefabs", "Bus.et"), 'GenericEntity {\n components {\n  MeshObject "{AAAAAAAAAAAAAAAA}" {\n  }\n }\n}\n');
+    writeFileSync(join(addon, "Prefabs", "Bus.et"), 'GenericEntity : "{5555555555555555}Prefabs/Bus.et" {\n}\n');
+    const { levels, warnings } = walkChain("Prefabs/Bus.et", { ...cfg, extractedPath: game } as Config, addon);
+    expect(warnings).toEqual([]);
+    expect(levels).toHaveLength(2);
+    expect(mergeAncestryComponents(levels).has("AAAAAAAAAAAAAAAA")).toBe(true);
+  });
+
+  it("still reports a real cycle", () => {
+    const addon = join(scratch, "cyc");
+    mkdirSync(join(addon, "Prefabs"), { recursive: true });
+    writeFileSync(join(addon, "Prefabs", "A.et"), 'GenericEntity : "{5555555555555555}Prefabs/B.et" {\n}\n');
+    writeFileSync(join(addon, "Prefabs", "B.et"), 'GenericEntity : "{6666666666666666}Prefabs/A.et" {\n}\n');
+    expect(walkChain("Prefabs/A.et", cfg, addon).warnings.join()).toMatch(/Cycle detected/);
+    const game = join(scratch, "cycgame");
+    mkdirSync(join(game, "Prefabs"), { recursive: true });
+    writeFileSync(join(game, "Prefabs", "A.et"), "GenericEntity {\n}\n");
+    expect(walkChain("Prefabs/A.et", { ...cfg, extractedPath: game } as Config, addon).warnings.join()).toMatch(/Cycle detected/);
   });
 });

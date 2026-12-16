@@ -7,7 +7,8 @@
       "className": "{PREFIX}_HudComponent",
       "scriptType": "component",
       "parentClass": "ScriptComponent",
-      "methods": ["void ShowWidget()", "void HideWidget()", "void UpdateDisplay(string text)"],
+      "methods": [],
+      "newMethods": ["void ShowWidget()", "void HideWidget()", "void UpdateDisplay(string text)"],
       "description": "HUD manager component that controls the custom widget"
     }
   ],

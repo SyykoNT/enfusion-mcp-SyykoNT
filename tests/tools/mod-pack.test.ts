@@ -1,14 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 import type { SearchEngine } from "../../src/index/search-engine.js";
 import type { PatternLibrary } from "../../src/patterns/loader.js";
 import { buildTestPak } from "../pak/test-pak.js";
 
-// No real Workbench: compile and pack are stubbed, and no Workbench counts as running
 vi.mock("../../src/workbench/cli.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/workbench/cli.js")>()),
   compileAddon: vi.fn(),
@@ -72,18 +71,18 @@ describe("mod pack refusals", () => {
     expect(cli.packAddon).not.toHaveBeenCalled();
   });
 
-  it("names the open Workbench and the lock owner instead of telling the caller to close it", async () => {
+  it.each([false, true])("refuses compile with a lock configured: %s", async (configured) => {
     const lock = join(root, "WORKBENCH_LOCK.txt");
     writeFileSync(lock, "\uFEFFowner: Session A (test)\npid: 123\n");
     vi.mocked(proc.findPids).mockReturnValueOnce([123]);
-    process.env.ENFUSION_WORKBENCH_LOCK = lock;
+    vi.stubEnv("ENFUSION_WORKBENCH_LOCK", configured ? lock : undefined);
     try {
       const r = await mod({ action: "compile", addonName: "Clean" });
       expect(r.isError).toBe(true);
-      expect(r.content[0].text).toMatch(/PID 123 \(C:\\Other\\addon\.gproj\)\. Lock owner: Session A \(test\)\..*If this MCP session started it, close it with wb_close; otherwise ask the user or the lock owner, or wait/);
+      expect(r.content[0].text).toBe(`Workbench is open: PID 123 (C:\\Other\\addon.gproj).${configured ? " Lock owner: Session A (test)." : ""} A second headless Workbench on the same addon can crash the open one. If its wb_launch ownership record matches, close it with wb_close; otherwise ask the user${configured ? " or the lock owner" : ""}. force=true runs anyway.`);
       expect(cli.compileAddon).not.toHaveBeenCalled();
     } finally {
-      delete process.env.ENFUSION_WORKBENCH_LOCK;
+      vi.unstubAllEnvs();
     }
   });
 });
@@ -94,7 +93,7 @@ describe("mod pack result", () => {
       mkdirSync(outDir, { recursive: true });
       writeFileSync(join(outDir, "data.pak"), buildTestPak([{ path: "Configs/X.conf", content: "abc", compress: false }]));
       writeFileSync(join(outDir, "addon.gproj"), gproj);
-      return { ok: true, outDir, files: ["data.pak", "addon.gproj"], errors: [], run: { exitCode: 0, timedOut: false, seconds: 1, logDir: null, console: "" } };
+      return { ok: true, outDir, files: ["data.pak", "addon.gproj"], errors: [], run: { exitCode: 0, timedOut: false, seconds: 1, logDir: null, console: "", args: [], newLogs: [] } };
     });
     const r = await mod({ action: "pack", addonName: "Clean" });
     expect(r.isError).toBeUndefined();
@@ -110,8 +109,19 @@ describe("mod pack result", () => {
   });
 });
 
-describe("crash folders saved before a headless run (B-044)", () => {
-  const run = (savedCrashes?: string) => ({ exitCode: 0, timedOut: false, seconds: 1, logDir: null, console: "", ...(savedCrashes ? { savedCrashes } : {}) });
+describe("mod pack with a relative outputPath", () => {
+  it("hands Workbench the absolute folder that was checked", async () => {
+    const rel = join("emcp-rel-out", "Test");
+    vi.mocked(cli.packAddon).mockImplementation(async (_c, _g, outDir) => ({ ok: false, outDir, files: [], errors: [], run: { exitCode: 1, timedOut: false, seconds: 1, logDir: null, console: "", args: [], newLogs: [] } }));
+    await mod({ action: "pack", addonName: "Clean", outputPath: rel });
+    const outDir = vi.mocked(cli.packAddon).mock.calls[0][2];
+    expect(isAbsolute(outDir)).toBe(true);
+    expect(outDir).toBe(resolve(rel));
+  });
+});
+
+describe("crash folders saved before a headless run", () => {
+  const run = (savedCrashes?: string) => ({ exitCode: 0, timedOut: false, seconds: 1, logDir: null, console: "", args: [], newLogs: [], ...(savedCrashes ? { savedCrashes } : {}) });
   const line = "Saved 2 crash folder(s) to C:\\Crash Logs";
 
   it("compile and pack results carry the line once when something was saved, and nothing otherwise", async () => {
@@ -130,7 +140,7 @@ describe("crash folders saved before a headless run (B-044)", () => {
 });
 
 describe("a headless run that stayed on a dialog", () => {
-  const run = { exitCode: 0, timedOut: false, seconds: 45, logDir: null, console: "", dialog: '"World data problem" (The data is broken)' };
+  const run = { exitCode: 0, timedOut: false, seconds: 45, logDir: null, console: "", args: [], newLogs: [], dialog: '"World data problem" (The data is broken)' };
   const line = 'Workbench showed a dialog that nothing answered: "World data problem" (The data is broken).';
 
   it("compile and pack results print the dialog line with its title", async () => {

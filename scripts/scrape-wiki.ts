@@ -1,23 +1,12 @@
-/**
- * Scrapes the BI Community Wiki for Arma Reforger modding pages using Playwright.
- * community.bistudio.com blocks bot user-agents, so we use a real browser.
- *
- * Usage: npx tsx scripts/scrape-wiki.ts
- *
- * Collects pages from Category:Arma_Reforger/Modding recursively,
- * fetches raw wikitext via action=raw, converts to plain text, and merges
- * with existing engine wiki docs in data/wiki/pages.json.
- */
-
 import { chromium, type Page } from "playwright";
-import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { rewriteFile } from "../src/utils/rewrite-file.js";
 import { join } from "node:path";
 
 const BASE_URL = "https://community.bistudio.com";
 const CATEGORY_URL = `${BASE_URL}/wiki/Category:Arma_Reforger/Modding`;
 const OUTPUT_PATH = join(import.meta.dirname, "..", "data", "wiki", "pages.json");
 
-// Rate limit: be respectful
 const DELAY_MS = 1_200;
 
 interface WikiPage {
@@ -31,9 +20,6 @@ async function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Recursively collect all page URLs from a category and its subcategories.
- */
 async function collectPageUrls(
   page: Page,
   categoryUrl: string,
@@ -50,7 +36,6 @@ async function collectPageUrls(
     const pages: string[] = [];
     const subcats: string[] = [];
 
-    // Subcategories section
     const subcatSection = document.querySelector("#mw-subcategories");
     if (subcatSection) {
       for (const a of subcatSection.querySelectorAll("a")) {
@@ -61,7 +46,6 @@ async function collectPageUrls(
       }
     }
 
-    // Pages section
     const pagesSection = document.querySelector("#mw-pages");
     if (pagesSection) {
       for (const a of pagesSection.querySelectorAll("a")) {
@@ -85,44 +69,31 @@ async function collectPageUrls(
   return allPages;
 }
 
-/**
- * Convert MediaWiki markup to clean readable text.
- */
 function wikitextToPlainText(wikitext: string): string {
   let text = wikitext;
 
-  // Remove TOC directive
   text = text.replace(/\{\{TOC\|[^}]*\}\}/g, "");
 
-  // Remove image/file links
   text = text.replace(/\[\[File:[^\]]*\]\]/g, "");
   text = text.replace(/\[\[Image:[^\]]*\]\]/g, "");
 
-  // Remove category tags
   text = text.replace(/\{\{GameCategory[^}]*\}\}/g, "");
 
-  // Convert {{Feature|...|text}} to just the text
   text = text.replace(/\{\{Feature\|[^|]*\|([^}]*)\}\}/g, "Note: $1");
 
-  // Convert {{Link|Page Name}} and {{Link|Page Name|Display}}
   text = text.replace(/\{\{Link\|([^|}]+)\|([^}]+)\}\}/g, "$2");
   text = text.replace(/\{\{Link\|([^}]+)\}\}/g, "$1");
 
-  // Convert {{hl|text}} (highlight) to just text
   text = text.replace(/\{\{hl\|([^}]*)\}\}/g, "$1");
 
-  // Convert {{Wiki|TODO}} etc
   text = text.replace(/\{\{Wiki\|([^}]*)\}\}/g, "[$1]");
 
-  // Convert <enforce inline>code</enforce> to `code`
   text = text.replace(/<enforce\s+inline>(.*?)<\/enforce>/gs, "`$1`");
 
-  // Convert <enforce>code</enforce> to code blocks
   text = text.replace(/<enforce>(.*?)<\/enforce>/gs, (_, code) => {
     return "\n```\n" + code.trim() + "\n```\n";
   });
 
-  // Convert <syntaxhighlight> and <source> to code blocks
   text = text.replace(/<syntaxhighlight[^>]*>(.*?)<\/syntaxhighlight>/gs, (_, code) => {
     return "\n```\n" + code.trim() + "\n```\n";
   });
@@ -130,34 +101,25 @@ function wikitextToPlainText(wikitext: string): string {
     return "\n```\n" + code.trim() + "\n```\n";
   });
 
-  // Convert <pre> to code blocks
   text = text.replace(/<pre>(.*?)<\/pre>/gs, (_, code) => {
     return "\n```\n" + code.trim() + "\n```\n";
   });
 
-  // Convert <code> to inline code
   text = text.replace(/<code>(.*?)<\/code>/gs, "`$1`");
 
-  // Convert wiki headings: == H2 ==, === H3 ===, etc.
   text = text.replace(/^={5}\s*(.*?)\s*={5}/gm, "##### $1");
   text = text.replace(/^={4}\s*(.*?)\s*={4}/gm, "#### $1");
   text = text.replace(/^={3}\s*(.*?)\s*={3}/gm, "### $1");
   text = text.replace(/^={2}\s*(.*?)\s*={2}/gm, "## $1");
 
-  // Convert [[Page|display]] links to just display text
   text = text.replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, "$1");
-  // Convert [[Page]] links to just page name
   text = text.replace(/\[\[([^\]]*)\]\]/g, "$1");
 
-  // Convert external links [url text]
   text = text.replace(/\[https?:\/\/\S+\s+([^\]]*)\]/g, "$1");
 
-  // Convert bold '''text''' and italic ''text''
   text = text.replace(/'''(.*?)'''/g, "$1");
   text = text.replace(/''(.*?)''/g, "$1");
 
-  // Convert wiki tables to readable format
-  // Simple approach: extract cell contents
   text = text.replace(/\{\|[^\n]*\n([\s\S]*?)\|\}/g, (_, tableContent) => {
     const lines = tableContent.split("\n");
     const rows: string[] = [];
@@ -184,25 +146,18 @@ function wikitextToPlainText(wikitext: string): string {
     return rows.join("\n");
   });
 
-  // Remove remaining HTML tags
   text = text.replace(/<\/?[^>]+>/g, "");
 
-  // Remove remaining template calls we don't handle
   text = text.replace(/\{\{[^}]*\}\}/g, "");
 
-  // Clean up whitespace
   text = text.replace(/\n{3,}/g, "\n\n");
   text = text.trim();
 
   return text;
 }
 
-/**
- * Fetch raw wikitext for a page using action=raw.
- */
 async function fetchRawPage(page: Page, url: string): Promise<WikiPage | null> {
   try {
-    // Extract page title from URL for the raw action
     const pageName = url.replace(`${BASE_URL}/wiki/`, "");
     const rawUrl = `${BASE_URL}/wiki/${pageName}?action=raw`;
 
@@ -210,14 +165,12 @@ async function fetchRawPage(page: Page, url: string): Promise<WikiPage | null> {
     await delay(DELAY_MS);
 
     const rawText = await page.evaluate(() => {
-      // action=raw returns plain text in a <pre> or just as the body text
       const pre = document.querySelector("pre");
       if (pre) return pre.textContent || "";
       return document.body.innerText || "";
     });
 
     if (!rawText || rawText.length < 30) {
-      // Fallback: try scraping the rendered HTML
       return await fetchRenderedPage(page, url);
     }
 
@@ -228,7 +181,6 @@ async function fetchRawPage(page: Page, url: string): Promise<WikiPage | null> {
       return null;
     }
 
-    // Extract title from page name
     const title = decodeURIComponent(pageName)
       .replace(/Arma_Reforger:/, "")
       .replace(/_/g, " ");
@@ -245,9 +197,6 @@ async function fetchRawPage(page: Page, url: string): Promise<WikiPage | null> {
   }
 }
 
-/**
- * Fallback: scrape rendered HTML if raw wikitext isn't available.
- */
 async function fetchRenderedPage(page: Page, url: string): Promise<WikiPage | null> {
   try {
     await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -261,13 +210,11 @@ async function fetchRenderedPage(page: Page, url: string): Promise<WikiPage | nu
 
       const title = titleEl.textContent?.trim() || "";
 
-      // Clone and clean
       const clone = contentEl.cloneNode(true) as HTMLElement;
       clone
         .querySelectorAll(".mw-editsection, #toc, .toc, .navbox, .mbox-small, .noprint, script, style")
         .forEach((el) => el.remove());
 
-      // Get text with basic structure preservation
       const text = clone.innerText || "";
       return { title, content: text };
     });
@@ -294,13 +241,11 @@ async function main(): Promise<void> {
   });
   const page = await context.newPage();
 
-  // Step 1: Collect all page URLs
   console.log("=== Collecting page URLs ===\n");
   const pageUrls = await collectPageUrls(page, CATEGORY_URL);
   const uniqueUrls = [...new Set(pageUrls)];
   console.log(`\nFound ${uniqueUrls.length} unique pages.\n`);
 
-  // Step 2: Scrape each page
   console.log("=== Scraping pages ===\n");
   const pages: WikiPage[] = [];
 
@@ -318,16 +263,14 @@ async function main(): Promise<void> {
 
   await browser.close();
 
-  // Step 3: Merge with existing wiki pages
   let existing: WikiPage[] = [];
   if (existsSync(OUTPUT_PATH)) {
     existing = JSON.parse(readFileSync(OUTPUT_PATH, "utf-8"));
-    // Keep non-bistudio-wiki pages (engine docs)
     existing = existing.filter((p: any) => p.source !== "bistudio-wiki");
   }
 
   const merged = [...existing, ...pages];
-  writeFileSync(OUTPUT_PATH, JSON.stringify(merged, null, 2), "utf-8");
+  rewriteFile(OUTPUT_PATH, JSON.stringify(merged, null, 2));
 
   console.log(`\n=== Done ===`);
   console.log(`  BI wiki pages scraped: ${pages.length}`);

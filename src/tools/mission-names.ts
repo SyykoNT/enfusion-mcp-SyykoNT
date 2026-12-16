@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { actionArg } from "../utils/action-arg.js";
 import type { Config } from "../config.js";
 import { parseAll } from "../formats/enfusion-text.js";
 import { prop, slotRoles, SIDES, textOf } from "../coalition/mission-model.js";
@@ -8,26 +9,16 @@ import { CRF_PATH_HELP, LOBBY_PATH_HELP, resolveCoalitionRoots } from "../utils/
 import { loadLobbyEnums } from "../utils/lobby-enums.js";
 import { loadLobbyMission } from "./mission-inspect.js";
 
-/**
- * The five names the COALITION guide asks for (Name Your Mission), built and checked with the rules
- * Lobby plugin 6 (COA_MissionConfigurationPlugin.c) and CRF's mission_synopsis.py apply. Read only.
- */
-
 export interface NameParts { author: string; mode: string; name: string; terrain: string; slots?: number }
 export interface Names { branch: string; world: string; conf: string; inGame: string; prTitle: string }
 export interface Note { level: "warning" | "info"; text: string }
 
-/** SCR_StringHelper.Filter(s, ALPHANUMERICAL): keeps ASCII letters and digits only. */
 export const alnum = (s: string) => s.replace(/[^A-Za-z0-9]/g, "");
 
-/** MMDD of Workbench.GetPackedUtcTime(), the date plugin 6 puts in the .conf name. */
 export const utcMmdd = (d: Date) => `${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
 
-// shortcut: the guide's web form is not published code; this slug matches both of its examples
-// ("The Patrol" -> mission/the-patrol, "BoatPatrol" -> mission/boatpatrol); upgrade if the form's rule turns up
 export const branchSlug = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
-/** 'COA TVT32 The Patrol' -> 'The Patrol' (mission_synopsis.py strip_display_prefix). */
 export const stripDisplayPrefix = (s: string) => s.match(/^\s*(?:COA|CRF)\s+\S*\d+\s+(.+)$/)?.[1].trim() ?? s.trim();
 
 export function buildNames(p: NameParts, date: Date): Names {
@@ -37,12 +28,10 @@ export function buildNames(p: NameParts, date: Date): Names {
     world: `Worlds/${p.terrain}/${alnum(p.author)}_${p.mode}_${alnum(p.name)}.ent`,
     conf: `Missions/${p.terrain}/${alnum(p.author)}_${utcMmdd(date)}_${p.mode}${count}_${alnum(p.name)}.conf`,
     inGame: `COA ${p.mode}${count} ${p.name}`,
-    // The PR title workflow drops whitespace from the author only (mission_synopsis.py title_author)
     prTitle: `New Mission | ${p.author.replace(/\s+/g, "")} ${p.mode}${count} ${p.name}`,
   };
 }
 
-/** Plugin 6 dates the .conf in UTC, so an evening run west of Greenwich gets tomorrow's date. */
 export function dateNote(date: Date): Note | undefined {
   const local = `${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
   const utc = utcMmdd(date);
@@ -51,7 +40,6 @@ export function dateNote(date: Date): Note | undefined {
 
 export interface Header { conf: string; name: string; author: string; mode: string; terrain: string }
 
-/** Rule checks of one world against its .conf files, its slot count, the CRF branch and the known game modes. */
 export function checkNames(world: { worldRel: string; slots: number; confs: Header[] }, branch: string | null, modes: string[], now: Date): { notes: Note[]; expected?: Names } {
   const notes: Note[] = [];
   const parts = world.worldRel.split("/");
@@ -106,6 +94,7 @@ export function checkNames(world: { worldRel: string; slots: number; confs: Head
 }
 
 export interface NamesParams {
+  branch?: string;
   action: "build" | "check";
   author?: string;
   mode?: string;
@@ -136,7 +125,6 @@ export function missionNames(config: Config, p: NamesParams, now = new Date()): 
     if (missing.length) throw new Error(`build needs ${missing.join(", ")}.`);
     const mode = modes.find((m) => m.toLowerCase() === p.mode!.trim().toLowerCase());
     if (!mode) throw new Error(`Unknown game mode "${p.mode}". COA_EGamemode (Lobby and CRF): ${modes.join(", ")}.`);
-    // The terrain becomes a folder name in two paths
     if (!/^[A-Za-z0-9_\-]+$/.test(p.terrain!)) throw new Error(`terrain must be one folder name (letters, digits, _ or -), got "${p.terrain}".`);
     for (const k of ["author", "name"] as const) if (!alnum(p[k]!)) throw new Error(`${k} "${p[k]}" has no letters or digits, which plugin 6's file name keeps.`);
     const names = buildNames({ author: p.author!.trim(), mode, name: p.name!.trim(), terrain: p.terrain!, slots: p.slots }, now);
@@ -152,8 +140,7 @@ export function missionNames(config: Config, p: NamesParams, now = new Date()): 
     const f = (k: string) => (prop(header, k) ?? "").trim();
     return { conf, name: f("m_sName"), author: f("m_sAuthor"), mode: f("m_sGameMode"), terrain: f("m_sTerrainName") };
   });
-  // A Workshop copy has no branch: checkNames then says the branch is unknown
-  const branch = (crf.kind === "loose" && gitOrNull(crf.root, ["branch", "--show-current"])) || null;
+  const branch = p.branch ?? ((crf.kind === "loose" && gitOrNull(crf.root, ["branch", "--show-current"])) || null);
   const { notes, expected } = checkNames({ worldRel: m.worldRel, slots, confs }, branch, modes, now);
   return [
     `mission_names check ${m.worldRel}  (${slots} slots, branch ${branch ?? "unknown"})`,
@@ -170,12 +157,12 @@ export function registerMissionNames(server: McpServer, config: Config): void {
     "mission_names",
     {
       description:
-        "The COALITION guide's five mission names (branch, world file, mission .conf, in-game name, PR title), with the rules " +
+        "Default action: check. The COALITION guide's five mission names (branch, world file, mission .conf, in-game name, PR title), with the rules " +
         "Lobby plugin 6 and CRF's PR workflow apply. build: from author, game mode (checked against COA_EGamemode), mission " +
         "name, terrain folder and optional slot count; the .conf date is UTC, as plugin 6 writes it. check: compares a world's " +
         "path, its .conf names and header with those rules and its slot count, and the CRF branch with mission/. Read-only, offline.",
       inputSchema: {
-        action: z.enum(["build", "check"]),
+        action: actionArg(["build", "check"], "check"),
         author: z.string().optional().describe("build: author as typed in plugin 6, e.g. 'Tanaka'"),
         mode: z.string().optional().describe("build: game mode, a COA_EGamemode member such as TVT, COOP, COTVT"),
         name: z.string().optional().describe("build: mission name, e.g. 'The Patrol'"),

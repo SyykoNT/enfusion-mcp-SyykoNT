@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { crashLogsDir, crashLogsFolder, parseScriptIssues, readGproj, workbenchProfileDir } from "../../src/workbench/cli.js";
 import type { Config } from "../../src/config.js";
 
-// Lines copied from a real `-wbSilent` run on Arma Reforger Tools 1.8 with a broken addon script
 const LOG = [
   `19:57:04.925    SCRIPT    (E): @"Scripts/Game/MCT_Broken.c,5": Unknown type 'UnknownType'`,
   `19:57:04.925    SCRIPT    (E): @"Scripts/Game/MCT_Broken.c,5": Unknown type 'UnknownType'`,

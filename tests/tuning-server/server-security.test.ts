@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,10 @@ import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { IncomingMessage } from "node:http";
 import { createTuningServer, readBody, MAX_BODY_BYTES } from "../../src/tuning-server/server.js";
+import type { Config } from "../../src/config.js";
 import { VEHICLES_SUBPATH } from "../../src/tuning-server/discover.js";
+
+const config = { projectPath: tmpdir(), gamePath: join(tmpdir(), "no-game"), workbenchPath: join(tmpdir(), "no-tools") } as Config;
 
 const REL = "Prefabs/Vehicles/Wheeled/M151A2/M151A2.et";
 
@@ -41,7 +45,6 @@ describe("tuning server write path, hostile requests", () => {
   let port: number;
   let server: ReturnType<typeof createTuningServer>;
 
-  /** node:http, not fetch: the test has to control Host and Origin exactly. */
   const send = (
     method: string,
     path: string,
@@ -68,7 +71,7 @@ describe("tuning server write path, hostile requests", () => {
     mkdirSync(dir, { recursive: true });
     etPath = join(dir, "M151A2.et");
     writeFileSync(etPath, VEHICLE_ET);
-    server = createTuningServer(addonDir, undefined, true);
+    server = createTuningServer(config, addonDir, undefined, true);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as AddressInfo).port;
   });
@@ -153,7 +156,6 @@ describe("tuning server write path, hostile requests", () => {
       unchanged();
     });
 
-    // A loop of posts caught this only by chance (5 of 5 runs at 1000 posts, 5 of 6 at 600, 2 of 5 at 300, 0 of 5 at 100); the header is the cause.
     it("the 413 keeps the connection open: closing with the upload unread resets the socket and the client sometimes loses the 413", async () => {
       const res = await post({}, JSON.stringify({ pad: "x".repeat(2 * 1024 * 1024) }));
       expect(res.status).toBe(413);
@@ -178,10 +180,10 @@ describe("tuning server write path, hostile requests", () => {
     });
 
     it("readBody stops collecting at the cap: later chunks are never looked at", async () => {
-      const req = new EventEmitter() as IncomingMessage; // readBody only listens for data, end and error
+      const req = new EventEmitter() as IncomingMessage;
       const body = readBody(req);
-      body.catch(() => {}); // rejected below, before the awaits
-      req.emit("data", Buffer.alloc(MAX_BODY_BYTES)); // exactly the cap is still allowed
+      body.catch(() => {});
+      req.emit("data", Buffer.alloc(MAX_BODY_BYTES));
       req.emit("data", Buffer.alloc(1));
       let looked = 0;
       req.emit("data", { get length() { looked++; return 1; } });

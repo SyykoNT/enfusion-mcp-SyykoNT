@@ -2,16 +2,16 @@ import { describe, it, expect } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Config } from "../../src/config.js";
 import { myGamesDir } from "../../src/utils/game-paths.js";
 import { registerProject } from "../../src/tools/project.js";
 import { registerScenarioCreate } from "../../src/tools/scenario-create.js";
 import { registerAnimationGraph } from "../../src/tools/animation-graph.js";
 
-// The writers WG-AUDIT moved to resolveWriteAddon: project write, scenario_create_conflict, animation_graph author and setup.
 const root = mkdtempSync(join(tmpdir(), "emcp-wga-"));
-// A fake home, so the "Workshop cache" case is a temp folder: an unguarded build must not reach the real cache.
 process.env.USERPROFILE = process.env.HOME = join(root, "home");
 const projects = join(root, "projects");
 const addon = (dir: string, guid: string) => {
@@ -35,22 +35,24 @@ const config = {
 } as Config;
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }>;
-const tools: Record<string, Handler> = {};
-const server = { registerTool: (name: string, _def: unknown, h: Handler) => void (tools[name] = h) } as unknown as McpServer;
+const server = new McpServer({ name: "wga", version: "0" });
 registerProject(server, config);
 registerScenarioCreate(server, config);
 registerAnimationGraph(server, config);
+const client = new Client({ name: "wga-client", version: "0" });
+const [local, remote] = InMemoryTransport.createLinkedPair();
+await server.connect(remote);
+await client.connect(local);
+const tools = new Proxy({} as Record<string, Handler>, {
+  get: (_t, name: string) => (args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as ReturnType<Handler>,
+});
 
 const listing = () => readdirSync(root, { recursive: true }).map(String).sort();
 const before = listing();
 const files = (dir: string) => readdirSync(dir, { recursive: true }).map(String).filter((f) => f !== "addon.gproj").sort();
 
 const scenario = { scenarioName: "WGA_Conflict", worldName: "Arland", bases: [{ name: "BaseAlpha", position: "100 0 100", faction: "US", type: "MOB" }, { name: "BaseBravo", position: "200 0 200", faction: "USSR", type: "MOB" }] };
-// The handler gets raw arguments (no zod defaults), so pass the defaults the schema would fill.
-const anim = {
-  vehicleName: "WGA_Truck", vehicleType: "wheeled", wheelCount: 4, hasTurret: false, hasSuspensionIK: true, hasShockAbsorbers: false,
-  hasSteeringLinkage: false, seatTypes: ["driver"], dialList: [], source: "mod", inspectAction: "inspect", step: "all", setupSubAction: "setup",
-};
+const anim = { vehicleName: "WGA_Truck" };
 
 describe("refusals write nothing", () => {
   it("project write refuses a file outside any addon, a protected addon and the Workshop cache", async () => {

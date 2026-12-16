@@ -1,0 +1,8 @@
+{
+  "exe": "ArmaReforgerWorkbenchSteamDiag.exe",
+  "version": "1.9.0.42",
+  "sha256": "A81DD4CA52EBBCA584D56FE4968C4A12F2F80F2AC7A0C0A176B68EA23294C9B6",
+  "timeDateStamp": 1794513390,
+  "sizeOfImage": 71356416,
+  "values": [{ "name": "workbenchName", "rva": 46275384, "encoding": "ascii", "expect": "Arma Reforger Workbench" }]
+}

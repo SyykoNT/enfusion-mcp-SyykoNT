@@ -1,0 +1,564 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`finds the exact event in two defining files of a fake addon stack 1`] = `
+"{
+  "event": "Two Words",
+  "matches": [
+    "Project.acp",
+    "Second.acp"
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the events text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "events": [
+    {
+      "name": "Two Words",
+      "nodes": [
+        {
+          "id": "1033",
+          "origin": "inline"
+        }
+      ]
+    },
+    {
+      "name": "From Parent",
+      "nodes": [
+        {
+          "id": "5129",
+          "origin": "inherited",
+          "parent": "Defs/Name.conf"
+        }
+      ]
+    }
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the graph text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "graph": {
+    "nodes": [
+      {
+        "section": "sounds",
+        "type": "SoundClass",
+        "id": "1033",
+        "headId": "1033",
+        "name": "Two Words"
+      },
+      {
+        "section": "sounds",
+        "type": "SoundClass",
+        "id": "5129",
+        "headId": "5129",
+        "parent": "Defs/Name.conf"
+      },
+      {
+        "section": "signals",
+        "type": "SignalClass",
+        "id": "2061",
+        "headId": "2061",
+        "name": "Level"
+      },
+      {
+        "section": "mixers",
+        "type": "MixerClass",
+        "id": "3083",
+        "headId": "3083"
+      },
+      {
+        "section": "banks_local",
+        "type": "BankLocalClass",
+        "id": "4100",
+        "headId": "4100"
+      },
+      {
+        "section": "vars",
+        "type": "VariableClass",
+        "id": "6174",
+        "headId": "6174"
+      }
+    ],
+    "edges": [
+      {
+        "kind": "input",
+        "from": "2061",
+        "out": "7",
+        "to": "1033",
+        "in": "2"
+      },
+      {
+        "kind": "signal-input",
+        "from": "4100",
+        "out": "65",
+        "to": "2061",
+        "in": "3"
+      },
+      {
+        "kind": "input",
+        "from": "1033",
+        "out": "65",
+        "to": "3083",
+        "in": "20"
+      }
+    ]
+  },
+  "incomplete": []
+}"
+`;
+
+exports[`matches the mixer text fixture 1`] = `
+"{
+  "path": "Defs/Mix.afm",
+  "mixer": [
+    {
+      "section": "Mixers",
+      "type": "OBusClass",
+      "id": "20",
+      "name": "Output",
+      "fields": {
+        "type": "OBusClass",
+        "properties": [
+          {
+            "key": "id",
+            "value": "20"
+          },
+          {
+            "key": "name",
+            "value": "Output"
+          }
+        ],
+        "values": [],
+        "children": []
+      }
+    }
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the node text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "node": {
+    "section": "sounds",
+    "type": "SoundClass",
+    "id": "1033",
+    "headId": "1033",
+    "name": "Two Words",
+    "fields": {
+      "type": "SoundClass",
+      "headId": "1033",
+      "properties": [
+        {
+          "key": "id",
+          "value": "1033"
+        },
+        {
+          "key": "name",
+          "value": "Two Words"
+        },
+        {
+          "key": "outState",
+          "value": "3083"
+        },
+        {
+          "key": "outStatePort",
+          "value": "20"
+        }
+      ],
+      "values": [],
+      "children": [
+        {
+          "type": "ins",
+          "properties": [],
+          "values": [],
+          "children": [
+            {
+              "type": "ConnectionsClass",
+              "headId": "con:2",
+              "properties": [
+                {
+                  "key": "id",
+                  "value": "2"
+                }
+              ],
+              "values": [],
+              "children": [
+                {
+                  "type": "links",
+                  "properties": [],
+                  "values": [],
+                  "children": [
+                    {
+                      "type": "ConnectionClass",
+                      "headId": "connection",
+                      "properties": [
+                        {
+                          "key": "id",
+                          "value": "2061"
+                        },
+                        {
+                          "key": "port",
+                          "value": "7"
+                        }
+                      ],
+                      "values": [],
+                      "children": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "links": [
+      {
+        "kind": "input",
+        "from": "2061",
+        "out": "7",
+        "to": "1033",
+        "in": "2"
+      },
+      {
+        "kind": "input",
+        "from": "1033",
+        "out": "65",
+        "to": "3083",
+        "in": "20"
+      }
+    ]
+  },
+  "incomplete": []
+}"
+`;
+
+exports[`matches the nodes text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "nodes": [
+    {
+      "section": "sounds",
+      "type": "SoundClass",
+      "id": "1033",
+      "headId": "1033",
+      "name": "Two Words"
+    },
+    {
+      "section": "sounds",
+      "type": "SoundClass",
+      "id": "5129",
+      "headId": "5129",
+      "parent": "Defs/Name.conf"
+    },
+    {
+      "section": "signals",
+      "type": "SignalClass",
+      "id": "2061",
+      "headId": "2061",
+      "name": "Level"
+    },
+    {
+      "section": "mixers",
+      "type": "MixerClass",
+      "id": "3083",
+      "headId": "3083"
+    },
+    {
+      "section": "banks_local",
+      "type": "BankLocalClass",
+      "id": "4100",
+      "headId": "4100"
+    },
+    {
+      "section": "vars",
+      "type": "VariableClass",
+      "id": "6174",
+      "headId": "6174"
+    }
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the references text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "references": [
+    {
+      "key": "inheritance",
+      "value": "Defs/Name.conf",
+      "node": "5129",
+      "form": "path",
+      "path": "Defs/Name.conf",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "unknownGuid": false
+    },
+    {
+      "key": "res",
+      "value": "Defs/Level.sig",
+      "node": "2061",
+      "form": "path",
+      "path": "Defs/Level.sig",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "unknownGuid": false
+    },
+    {
+      "key": "res",
+      "value": "Defs/Mix.afm",
+      "node": "3083",
+      "form": "path",
+      "path": "Defs/Mix.afm",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "unknownGuid": false
+    },
+    {
+      "key": "Filename",
+      "value": "{0000000000000001}Samples/a.wav",
+      "node": "4100",
+      "form": "guid-path",
+      "path": "Samples/a.wav",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "note": "Example: no resourceDatabase.rdb; {0000000000000001}Samples/a.wav answered from its .meta file",
+      "unknownGuid": false
+    },
+    {
+      "key": "Filename",
+      "value": "{0000000000000002}",
+      "node": "4100",
+      "form": "braced-guid",
+      "path": "Samples/b.wav",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "note": "Example: no resourceDatabase.rdb; {0000000000000002}Samples/b.wav answered from its .meta file",
+      "unknownGuid": false
+    },
+    {
+      "key": "Filename",
+      "value": "Samples/c.wav",
+      "node": "4100",
+      "form": "path",
+      "path": "Samples/c.wav",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "unknownGuid": false
+    },
+    {
+      "key": "varResource",
+      "value": "Defs/Vars.conf",
+      "node": "6174",
+      "form": "path",
+      "path": "Defs/Vars.conf",
+      "exists": true,
+      "layer": "loose",
+      "mismatch": false,
+      "unknownGuid": false
+    }
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the samples text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "samples": [
+    {
+      "section": "banks_local",
+      "type": "BankLocalClass",
+      "id": "4100",
+      "headId": "4100",
+      "samples": [
+        {
+          "position": 0,
+          "index": "0",
+          "filename": "{0000000000000001}Samples/a.wav",
+          "form": "guid-path",
+          "path": "Samples/a.wav",
+          "exists": true,
+          "layer": "loose",
+          "mismatch": false,
+          "note": "Example: no resourceDatabase.rdb; {0000000000000001}Samples/a.wav answered from its .meta file",
+          "unknownGuid": false,
+          "meta": true
+        },
+        {
+          "position": 1,
+          "index": "1",
+          "filename": "{0000000000000002}",
+          "form": "braced-guid",
+          "path": "Samples/b.wav",
+          "exists": true,
+          "layer": "loose",
+          "mismatch": false,
+          "note": "Example: no resourceDatabase.rdb; {0000000000000002}Samples/b.wav answered from its .meta file",
+          "unknownGuid": false,
+          "meta": true
+        },
+        {
+          "position": 2,
+          "filename": "Samples/c.wav",
+          "form": "path",
+          "path": "Samples/c.wav",
+          "exists": true,
+          "layer": "loose",
+          "mismatch": false,
+          "unknownGuid": false,
+          "meta": true
+        }
+      ]
+    }
+  ],
+  "incomplete": []
+}"
+`;
+
+exports[`matches the signal text fixture 1`] = `
+"{
+  "path": "Defs/Level.sig",
+  "signal": {
+    "compiled": true,
+    "nodes": [
+      {
+        "section": "Inputs",
+        "type": "IOPItemInputClass",
+        "id": "3",
+        "name": "Source",
+        "fields": {
+          "type": "IOPItemInputClass",
+          "properties": [
+            {
+              "key": "id",
+              "value": "3"
+            },
+            {
+              "key": "name",
+              "value": "Source"
+            }
+          ],
+          "values": [],
+          "children": [
+            {
+              "type": "children",
+              "properties": [],
+              "values": [
+                "7"
+              ],
+              "children": []
+            }
+          ]
+        }
+      },
+      {
+        "section": "Outputs",
+        "type": "IOPItemOutputClass",
+        "id": "7",
+        "name": "Level",
+        "fields": {
+          "type": "IOPItemOutputClass",
+          "properties": [
+            {
+              "key": "id",
+              "value": "7"
+            },
+            {
+              "key": "name",
+              "value": "Level"
+            },
+            {
+              "key": "input",
+              "value": "3"
+            }
+          ],
+          "values": [],
+          "children": []
+        }
+      }
+    ]
+  },
+  "incomplete": []
+}"
+`;
+
+exports[`matches the summary text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "summary": {
+    "kind": "project",
+    "lineEnding": "LF",
+    "sections": {
+      "sounds": 2,
+      "signals": 1,
+      "mixers": 1,
+      "banks_local": 1,
+      "vars": 1
+    },
+    "events": [
+      {
+        "name": "Two Words",
+        "nodes": [
+          {
+            "id": "1033",
+            "origin": "inline"
+          }
+        ]
+      },
+      {
+        "name": "From Parent",
+        "nodes": [
+          {
+            "id": "5129",
+            "origin": "inherited",
+            "parent": "Defs/Name.conf"
+          }
+        ]
+      }
+    ],
+    "unresolved": 0
+  },
+  "incomplete": []
+}"
+`;
+
+exports[`matches the validate text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "validate": {
+    "verdict": "clean",
+    "findings": []
+  },
+  "incomplete": []
+}"
+`;
+
+exports[`matches the variables text fixture 1`] = `
+"{
+  "path": "Project.acp",
+  "variables": [
+    {
+      "id": "6174",
+      "name": "Speed",
+      "resource": "Defs/Vars.conf",
+      "declared": true
+    }
+  ],
+  "incomplete": []
+}"
+`;

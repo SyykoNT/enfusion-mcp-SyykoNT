@@ -10,8 +10,9 @@ import {
 } from "../release/checks.js";
 import { gitState } from "../release/git.js";
 import { walkAddon } from "../release/scan.js";
-import { forbiddenRoot } from "../utils/safe-path.js";
-import { readGproj, resolveGproj } from "../workbench/cli.js";
+import { gitRevision } from "../utils/coalition-paths.js";
+import { forbiddenReason, forbiddenRoot } from "../utils/safe-path.js";
+import { readGproj, defaultAddon, resolveGproj } from "../workbench/cli.js";
 
 const CHECKS = ["handlers", "git", "gproj", "meta", "leftovers", "text", "size", "preview", "overrides"] as const;
 
@@ -27,13 +28,13 @@ export interface AuditOptions {
 export interface AuditJson {
   addon: string;
   dir: string;
+  revision: string | null;
   verdict: "blocked" | "warnings" | "clean";
   counts: Record<Level, number>;
   findings: (Omit<Finding, "path" | "fix"> & { path: string | null; fix: string | null })[];
   sizes: Sizes | null;
 }
 
-/** GUIDs the addon's dependency closure (base game included) declares, from each dependency's rdb. */
 function dependencyOwners(config: Config, gproj: string): GuidOwners {
   const owners: GuidOwners = new Map();
   for (const a of closure(config, gproj).order.slice(0, -1)) {
@@ -42,9 +43,8 @@ function dependencyOwners(config: Config, gproj: string): GuidOwners {
   return owners;
 }
 
-/** Read-only release report for one addon: never writes, never starts Workbench, git without optional locks. */
 export function releaseAudit(config: Config, opts: AuditOptions = {}): { report: string; json: AuditJson } | { error: string } {
-  const gproj = resolveGproj(config, opts.addonName ?? config.defaultMod, opts.gprojPath);
+  const gproj = resolveGproj(config, opts.addonName ?? defaultAddon(config), opts.gprojPath);
   if (!gproj) return { error: `Addon not found. Pass addonName (a folder under ${config.projectPath}) or gprojPath.` };
   const dir = dirname(gproj);
   const findings: Finding[] = [];
@@ -52,7 +52,7 @@ export function releaseAudit(config: Config, opts: AuditOptions = {}): { report:
 
   const root = forbiddenRoot(config, dir);
   if (root) {
-    findings.push({ id: "X1", level: "blocker", check: "root", message: `${dir} is inside ${root}; not audited`, fix: "Work on a clone under the projects folder" });
+    findings.push({ id: "X1", level: "blocker", check: "root", message: `${dir} ${forbiddenReason(dir, root)}; not audited`, fix: "Work on a clone under the projects folder" });
   } else {
     const want = new Set<Check>(opts.checks ?? CHECKS);
     const run = (check: Check, fn: () => Finding[]) => {
@@ -60,7 +60,6 @@ export function releaseAudit(config: Config, opts: AuditOptions = {}): { report:
       try {
         findings.push(...fn());
       } catch (e) {
-        // A git check that could not run is a blocker: its G1, G2 and G5 findings are exactly what a warning would hide.
         findings.push({ id: "U1", level: check === "git" ? "blocker" : "warning", check, message: `${check} check failed: ${(e as Error).message}` });
       }
     };
@@ -96,6 +95,7 @@ export function releaseAudit(config: Config, opts: AuditOptions = {}): { report:
   const json: AuditJson = {
     addon: readGproj(gproj).id || dir,
     dir,
+    revision: root ? null : gitRevision(dir),
     verdict: counts.blocker ? "blocked" : counts.warning ? "warnings" : "clean",
     counts,
     findings: findings.map((f) => ({ ...f, path: f.path ?? null, fix: f.fix ?? null })),
@@ -105,7 +105,7 @@ export function releaseAudit(config: Config, opts: AuditOptions = {}): { report:
 }
 
 function formatReport(j: AuditJson, ran: Check[]): string {
-  const lines = [`# Release audit: ${j.addon}`, j.dir, "", `Verdict: **${j.verdict}** (${j.counts.blocker} blockers, ${j.counts.warning} warnings, ${j.counts.info} info)`];
+  const lines = [`# Release audit: ${j.addon}`, `${j.dir} (${j.revision ?? "not audited"})`, "", `Verdict: **${j.verdict}** (${j.counts.blocker} blockers, ${j.counts.warning} warnings, ${j.counts.info} info)`];
   const titles: [Level, string][] = [["blocker", "Blockers"], ["warning", "Warnings"], ["info", "Info"]];
   for (const [level, title] of titles) {
     const fs = j.findings.filter((f) => f.level === level);
@@ -125,15 +125,15 @@ export function registerReleaseAudit(server: McpServer, config: Config): void {
     {
       description:
         "Offline, read-only release report for one addon before a commit, test pack or Workshop publish: MCP handler files, git state " +
-        "and commit messages, .gproj, meta and resourceDatabase.rdb registration, GUID clashes with dependencies, leftovers, BOM and " +
-        "public-text rules, packable size and preview image. Findings have stable IDs (H1, G1, M2...) and a verdict: blocked, warnings or clean. " +
+        "and, with ENFUSION_TEXT_STYLE=strict, commit attribution and public-text checks; also .gproj, meta and resourceDatabase.rdb registration, " +
+        "GUID clashes with dependencies, leftovers, BOM, packable size and preview image. Findings have stable IDs and a verdict: blocked, warnings or clean. " +
         "Never writes, packs, publishes or starts Workbench.",
       inputSchema: {
         addonName: z.string().optional().describe("Addon folder under the projects path (default ENFUSION_DEFAULT_MOD)"),
         gprojPath: z.string().optional().describe("Path to the addon's .gproj, instead of addonName (for example a test addon)"),
         previewImage: z.string().optional().describe("Planned Workshop preview image (default thumbnail.png, then .github/preview.png in the addon)"),
         checks: z.array(z.enum(CHECKS)).optional().describe("Subset of checks to run (default all; overrides also needs compareOverrides)"),
-        gitBase: z.string().optional().describe("Ref for the commit-message scan (default the upstream; without one, commits on no remote branch)"),
+        gitBase: z.string().optional().describe("Ref for counting unpushed commits and scanning their messages in strict mode (default the upstream; without one, commits on no remote branch)"),
         compareOverrides: z.boolean().optional().describe("Compare files that override a dependency path byte for byte (reads dependency paks; slower)"),
         format: z.enum(["text", "json"]).optional().describe("json returns only the JSON block (default text)"),
       },

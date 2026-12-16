@@ -1,20 +1,13 @@
 export interface StringTableEntry {
-  /** String key e.g. "STR_MyMod_FactionName" */
   key: string;
-  /** English (original) text */
   original: string;
 }
 
 export interface StringTableOptions {
-  /** Mod/package name */
   modName: string;
-  /** String entries */
   entries: StringTableEntry[];
 }
 
-/**
- * Generate an Enfusion .st string table file (XML format).
- */
 export function generateStringTable(opts: StringTableOptions): string {
   const lines: string[] = [];
   lines.push('<?xml version="1.0" encoding="utf-8"?>');
@@ -34,10 +27,6 @@ export function generateStringTable(opts: StringTableOptions): string {
   return lines.join("\n");
 }
 
-/**
- * Derive a string table key from mod name, context, and label.
- * e.g. deriveStringKey("MyMod", "Faction", "Name") => "STR_MyMod_Faction_Name"
- */
 export function deriveStringKey(
   modName: string,
   context: string,

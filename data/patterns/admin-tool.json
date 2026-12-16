@@ -7,7 +7,8 @@
       "className": "{PREFIX}_AdminComponent",
       "scriptType": "component",
       "parentClass": "ScriptComponent",
-      "methods": ["void ToggleGodMode()", "void TeleportToPosition(vector pos)", "void SpawnEntity(ResourceName prefab)"],
+      "methods": [],
+      "newMethods": ["void ToggleGodMode()", "void TeleportToPosition(vector pos)", "void SpawnEntity(ResourceName prefab)"],
       "description": "Admin tools component with keybind-triggered commands"
     },
     {

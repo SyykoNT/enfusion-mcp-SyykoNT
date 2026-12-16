@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_Localization.c - Localization editor handler
- *
- * Actions: insert, delete, modify, getTable, listLanguages
- * Uses the LocalizationEditor Workbench module.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_Localization"
- */
-
 class EMCP_WB_LocalizationRequest : JsonApiStruct
 {
 	string action;
@@ -152,7 +144,6 @@ class EMCP_WB_Localization : NetApiHandler
 				return resp;
 			}
 
-			// Get the string table to find the item container
 			BaseContainer table = locEditor.GetTable();
 			if (!table)
 			{
@@ -161,7 +152,6 @@ class EMCP_WB_Localization : NetApiHandler
 				return resp;
 			}
 
-			// Find the item in the table by iterating children
 			int childCount = table.GetNumChildren();
 			BaseContainer itemContainer = null;
 			for (int i = 0; i < childCount; i++)
@@ -185,7 +175,6 @@ class EMCP_WB_Localization : NetApiHandler
 				return resp;
 			}
 
-			// Find the variable index for the property
 			int varIdx = itemContainer.GetVarIndex(req.property);
 			if (varIdx < 0)
 			{
@@ -241,7 +230,7 @@ class EMCP_WB_Localization : NetApiHandler
 			if (!table || table.GetNumChildren() == 0)
 			{
 				resp.status = "ok";
-				resp.message = "No entries in table — cannot detect languages";
+				resp.message = "No entries in table: cannot detect languages";
 				return resp;
 			}
 
@@ -253,7 +242,6 @@ class EMCP_WB_Localization : NetApiHandler
 				return resp;
 			}
 
-			// Language columns match pattern: 5 chars, index 2 is underscore (e.g. en_us, fr_fr)
 			int varCount = firstEntry.GetNumVars();
 			for (int v = 0; v < varCount; v++)
 			{

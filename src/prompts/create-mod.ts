@@ -31,14 +31,14 @@ Work step by step. Ask the user when information is missing or before anything t
 
 Before writing any code, assess the scope of what the user is asking for. Think about how many distinct systems, scripts, prefabs, and configs this mod would need if fully built.
 
-**Simple mod** (1-5 scripts, 1-3 prefabs — e.g., a HUD widget, a custom action, a weapon reskin):
+**Simple mod** (1-5 scripts, 1-3 prefabs, e.g. a HUD widget, a custom action, a weapon reskin):
 → Skip to STEP 1 and build it in one pass. No need to discuss the plan.
 
-**Complex mod** (6+ scripts, multiple interconnected systems — e.g., a survival game mode, a DayZ-style overhaul, a full faction with custom AI):
+**Complex mod** (6+ scripts, multiple interconnected systems, e.g. a survival game mode, a DayZ-style overhaul, a full faction with custom AI):
 → Do NOT attempt to build everything at once. Instead:
 
 1. Tell the user this is a large project and roughly how many systems are involved.
-2. Break the full mod into **phases**, where each phase is a standalone deliverable that builds on the previous one. Phase 1 should always be the minimum viable foundation — the mod should load and do *something* testable after Phase 1.
+2. Break the full mod into **phases**, where each phase is a standalone deliverable that builds on the previous one. Phase 1 should always be the minimum viable foundation: the mod should load and do *something* testable after Phase 1.
 3. For each phase, list:
    - What systems/features it covers
    - What scripts, prefabs, and configs it will need
@@ -55,16 +55,16 @@ Before writing any code, assess the scope of what the user is asking for. Think 
 
 ## Phases
 
-### Phase 1: [Title] — COMPLETE
+### Phase 1: [Title] (COMPLETE)
 - [What was built]
 - [Key files created]
 
-### Phase 2: [Title] — PENDING
+### Phase 2: [Title] (PENDING)
 - [What this phase covers]
 - [Systems/features involved]
 - [Expected scripts, prefabs, configs]
 
-### Phase 3: [Title] — PENDING
+### Phase 3: [Title] (PENDING)
 ...
 
 ## Architecture Notes
@@ -72,7 +72,7 @@ Before writing any code, assess the scope of what the user is asking for. Think 
 - [Any important design decisions, dependencies between systems, etc.]
 \`\`\`
 
-This file is the handoff document. A future Claude instance with zero context will read this file and know exactly what the mod is, what's done, and what to build next. Be specific — list actual file names, class names, and system relationships. The user can then use \`/modify-mod\` to continue with subsequent phases.
+This file is the handoff document. A future agent with zero context will read this file and know exactly what the mod is, what's done, and what to build next. Be specific: list actual file names, class names, and system relationships. The user can then use \`/modify-mod\` to continue with subsequent phases.
 
 ## RESEARCH
 
@@ -88,19 +88,19 @@ Use the MCP tools first (they read .pak files and an offline wiki snapshot). If 
 **NEVER guess, assume, or invent Enfusion API method names.** The Enfusion scripting API is non-standard and poorly documented. Methods that seem obvious often do not exist (e.g., \`HitZone.SetHealth()\`, \`IEntity.GetVelocity()\`, \`AIWorld.GetAIGroups()\`).
 
 Before writing ANY script that calls an Enfusion API method, you MUST:
-1. Use **api_search** to find the class — inherited methods from parent classes are included automatically, so one lookup is usually enough
+1. Use **api_search** to find the class: inherited methods from parent classes are included automatically, so one lookup is usually enough
 2. Read the method list in the results (includes both own and inherited methods)
 3. Only use methods that appear in the search results
-4. If the method you need doesn't exist, search for alternative classes or approaches — check the **Related Classes** section for sibling classes in the same API group
-5. For enums/constants: use \`api_search(type: "enum")\` — this detects enum-like constant classes even when formal enum data is missing
+4. If the method you need doesn't exist, search for alternative classes or approaches: check the **Related Classes** section for sibling classes in the same API group
+5. For enums/constants: use \`api_search(type: "enum")\`: this detects enum-like constant classes even when formal enum data is missing
 6. For damage/health: use \`SCR_CharacterDamageManagerComponent.FullHeal()\`, NOT per-hitzone SetHealth
 7. For any class interaction: search the class first, read its methods, then write code
 
-If you cannot find a method via api_search, it probably does not exist. Do NOT write code that calls unverified methods — it will fail to compile silently in Workbench.
+If you cannot find a method via api_search, it probably does not exist. Do NOT write code that calls unverified methods: it will fail to compile silently in Workbench.
 
 ## CRITICAL: VISIBLE ENTITIES NEED A MESH
 
-Any entity that should be visible in the game world MUST have a **MeshObject** component with its \`Object\` property set to an actual 3D model (\`.xob\` file) from the base game. Without this, the entity will be **completely invisible** — no model, no collision, nothing.
+Any entity that should be visible in the game world MUST have a **MeshObject** component with its \`Object\` property set to an actual 3D model (\`.xob\` file) from the base game. Without this, the entity will be **completely invisible**: no model, no collision, nothing.
 
 You don't need to create custom models. Borrow one from the base game that roughly fits the purpose:
 - Find a model with **asset_search** (type 'model'), copy its {GUID}path from the result.
@@ -150,7 +150,7 @@ This applies to ALL physical in-game objects: interactive props, spawn points wi
 ## STEP 2: SUMMARIZE
 
 Enfusion rules:
-- NEVER guess API methods — if you didn't find it via api_search, it doesn't exist
+- NEVER guess API methods: if you didn't find it via api_search, it doesn't exist
 - All scripts go in Scripts/Game/ (other folders are silently ignored)
 - Use a consistent class prefix (e.g., ZS_ for Zombie Survival)
 - modded classes affect ALL instances globally

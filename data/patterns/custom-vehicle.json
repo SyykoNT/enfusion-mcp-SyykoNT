@@ -7,7 +7,8 @@
       "className": "{PREFIX}_VehicleController",
       "scriptType": "component",
       "parentClass": "ScriptComponent",
-      "methods": ["void OnEngineStart()", "void OnEngineStop()", "void OnSpeedChanged(float speed)"],
+      "methods": [],
+      "newMethods": ["void OnEngineStart()", "void OnEngineStop()", "void OnSpeedChanged(float speed)"],
       "description": "Custom vehicle behavior controller"
     }
   ],

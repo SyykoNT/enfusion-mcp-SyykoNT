@@ -1,8 +1,11 @@
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
+import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 
-const TEST_DIR = resolve(import.meta.dirname, "../../tmp-test-config-validate");
+const ROOT = mkdtempSync(join(tmpdir(), "emcp-config-validate-"));
+const TEST_DIR = join(ROOT, "addon");
 
 function setup(files: Record<string, string>) {
   rmSync(TEST_DIR, { recursive: true, force: true });
@@ -13,11 +16,7 @@ function setup(files: Record<string, string>) {
   }
 }
 
-function cleanup() {
-  rmSync(TEST_DIR, { recursive: true, force: true });
-}
-
-afterAll(cleanup);
+afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 describe("config validation test structures", () => {
   it("valid .conf file parses correctly", () => {

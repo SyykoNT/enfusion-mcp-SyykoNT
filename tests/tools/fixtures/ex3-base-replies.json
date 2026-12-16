@@ -1,0 +1,101 @@
+{
+  "playGood": {
+    "content": [
+      {
+        "type": "text",
+        "text": "**Play Mode Started**\n\nScript freshness not checked: the Workbench has no absolute -gproj\n\nWorkbench is now compiling and entering game mode.\ndone\n\n**Reload started after this request: finished**\n\n\"14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms\"\n\nIt may not be the reload this call sent; it compiled scripts at least as new as those on disk when the request was made.\n\nReloadScripts was sent.\n\n---\n`Workbench: fixture`\n\nLast log lines:\n14:45:01.837  SCRIPT       : SCRIPT       : Reloading game scripts\n14:45:02.409 SCRIPT       : Reloading game scripts\n14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms"
+      }
+    ]
+  },
+  "playBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "No world file: the open world is unnamed. Play may ask to save it, which opens Workbench's \"Save world as\" dialog and blocks every MCP call. Save it once in Workbench (File > Save World As) or open a world from a file. Play was not started.\n\n---\n`Workbench: fixture`"
+      }
+    ],
+    "isError": true
+  },
+  "stopGood": {
+    "content": [
+      {
+        "type": "text",
+        "text": "**Edit Mode Restored**\n\nWorkbench has returned to edit mode.\ndone\n\n---\n`Workbench: fixture`"
+      }
+    ]
+  },
+  "stopBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Cannot stop play mode: Workbench is in edit mode (read just now). Call wb_play first to enter play mode.\n\n---\n`Workbench: fixture`"
+      }
+    ],
+    "isError": true
+  },
+  "scriptGood": {
+    "content": [
+      {
+        "type": "text",
+        "text": "## Script runtime errors: <fixture>/script-errors.log, 1 session (case, script-errors.log, 0.0 MB, 0.0 s)\n0 VM exceptions in 0 groups; 1 other SCRIPT errors in 1 group.\n\n1. 1x  06:00:59.022 to 06:00:59.022  fixture runtime error"
+      }
+    ]
+  },
+  "scriptBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Not found: <fixture>/script-errors.log.missing"
+      }
+    ],
+    "isError": true
+  },
+  "captureGood": {
+    "content": [
+      {
+        "type": "image",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgZGL+DwABFAEG1rmmRQAAAABJRU5ErkJggg==",
+        "mimeType": "image/png"
+      },
+      {
+        "type": "text",
+        "text": "saved: <fixture>/.enfusion-mcp/captures/viewport-20261129-112233-045-01234567.png\nproduced format: PNG\nname as produced: emcp-viewport-0123456789abcdef0123456789abcdef.png\ncaptured size: 1x1\nreturned size: 1x1\nmethod: System.MakeScreenshot (EMCP_WB_Screenshot)\nblank: yes (#010203)\ntime from call to file: 0 ms"
+      }
+    ]
+  },
+  "captureBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "refused: the Workbench on port 5775 was not started by this MCP"
+      }
+    ],
+    "isError": true
+  },
+  "captureLaneBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Refused on lane W2: capture_viewport is not available on lane copies in this version. Nothing was sent to Workbench. Nothing was written. A lane copy needs a separately identified Workbench. Use the bundled new-workbench-lane.ps1 for fresh copies of supported builds. For one Workbench, remove ENFUSION_WORKBENCH_LANE and ENFUSION_WORKBENCH_PORT from this server's settings."
+      }
+    ],
+    "isError": true
+  },
+  "reloadGood": {
+    "content": [
+      {
+        "type": "text",
+        "text": "**Reload started after this request: finished**\n\n\"14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms\"\n\nIt may not be the reload this call sent; it compiled scripts at least as new as those on disk when the request was made.\n\nReloadScripts was sent.\n\n---\n`Workbench: fixture`\n\nLast log lines:\n14:45:01.837  SCRIPT       : SCRIPT       : Reloading game scripts\n14:45:02.409 SCRIPT       : Reloading game scripts\n14:45:04.345  PROFILING    : Reloading game scripts took: 2506.951300 ms"
+      }
+    ]
+  },
+  "reloadBad": {
+    "content": [
+      {
+        "type": "text",
+        "text": "**Reload not sent: Cannot connect**\n\n---\n`Workbench: fixture`"
+      }
+    ],
+    "isError": true
+  }
+}

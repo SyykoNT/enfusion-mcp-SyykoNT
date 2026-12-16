@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_ListEntities.c - Entity listing with pagination and name filter
- *
- * Lists editor entities with offset/limit pagination.
- * Uses OnPack() to build JSON array dynamically via StartArray/EndArray.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_ListEntities"
- */
-
 class EMCP_WB_ListEntitiesRequest : JsonApiStruct
 {
 	int offset;
@@ -28,10 +20,10 @@ class EMCP_WB_ListEntitiesResponse : JsonApiStruct
 	int returnedCount;
 	int offset;
 
-	// Entity data collected before OnPack
 	ref array<string> m_aNames;
 	ref array<string> m_aClassNames;
 	ref array<string> m_aPositions;
+	ref array<int> m_aIndices;
 
 	void EMCP_WB_ListEntitiesResponse()
 	{
@@ -44,6 +36,7 @@ class EMCP_WB_ListEntitiesResponse : JsonApiStruct
 		m_aNames = {};
 		m_aClassNames = {};
 		m_aPositions = {};
+		m_aIndices = {};
 	}
 
 	override void OnPack()
@@ -55,6 +48,7 @@ class EMCP_WB_ListEntitiesResponse : JsonApiStruct
 			StoreString("name", m_aNames[i]);
 			StoreString("className", m_aClassNames[i]);
 			StoreString("position", m_aPositions[i]);
+			StoreInteger("index", m_aIndices[i]);
 			EndObject();
 		}
 		EndArray();
@@ -101,7 +95,6 @@ class EMCP_WB_ListEntities : NetApiHandler
 		string filter = req.nameFilter;
 		filter.ToLower();
 
-		// Collect matching entities with pagination
 		int matched = 0;
 		int skipped = 0;
 		resp.totalCount = 0;
@@ -114,7 +107,6 @@ class EMCP_WB_ListEntities : NetApiHandler
 
 			string entName = entSrc.GetName();
 
-			// Apply name filter
 			if (filter != "")
 			{
 				string lowerName = entName;
@@ -125,20 +117,17 @@ class EMCP_WB_ListEntities : NetApiHandler
 
 			resp.totalCount++;
 
-			// Pagination: skip until offset
 			if (skipped < pageOffset)
 			{
 				skipped++;
 				continue;
 			}
 
-			// Pagination: stop at limit
 			if (matched >= pageLimit)
 				continue;
 
 			string className = entSrc.GetClassName();
 
-			// Get position from the runtime entity
 			string posStr = "0 0 0";
 			IEntity ent = api.SourceToEntity(entSrc);
 			if (ent)
@@ -150,6 +139,7 @@ class EMCP_WB_ListEntities : NetApiHandler
 			resp.m_aNames.Insert(entName);
 			resp.m_aClassNames.Insert(className);
 			resp.m_aPositions.Insert(posStr);
+			resp.m_aIndices.Insert(i);
 			matched++;
 		}
 

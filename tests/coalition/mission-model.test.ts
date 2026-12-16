@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { rmSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { loadMission, prop, slotRoles, type Mission } from "../../src/coalition/mission-model.js";
 import type { Layer } from "../../src/pak/stack.js";
 import { makeProjects } from "./fixture.js";

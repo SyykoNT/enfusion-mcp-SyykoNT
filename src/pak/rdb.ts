@@ -2,31 +2,18 @@ import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { logger } from "../utils/logger.js";
 
-/**
- * Reader for an addon's resourceDatabase.rdb: the map from resource path to
- * resource GUID (what Workbench shows as "{GUID}path"). Base-game files ship in
- * .pak archives without .meta files, so this is the only place their GUIDs live.
- *
- * Layout (reverse-engineered from Arma Reforger 1.8, "FORM....RDBC" header):
- * each resource is stored as
- *   u32 length | path bytes + NUL (length includes the NUL) | 6 bytes | u64 GUID (little-endian) | ...
- * We scan for that shape rather than walking the full chunk structure, and
- * validate each hit (printable path with an extension) so stray bytes can't match.
- */
 export interface RdbEntry {
-  /** 16-char upper-case hex GUID */
   guid: string;
-  /** Path with its original casing */
   path: string;
 }
 
 export function parseResourceDatabase(buf: Buffer): Map<string, RdbEntry> {
-  const out = new Map<string, RdbEntry>(); // keyed by lower-case path
+  const out = new Map<string, RdbEntry>();
   const end = buf.length - 14;
   for (let i = 0; i + 4 < end; i++) {
     const len = buf.readUInt32LE(i);
     if (len < 4 || len > 400) continue;
-    const strEnd = i + 4 + len - 1; // index of the NUL
+    const strEnd = i + 4 + len - 1;
     if (strEnd + 15 > buf.length || buf[strEnd] !== 0) continue;
     let ok = true;
     let hasDot = false;
@@ -39,7 +26,6 @@ export function parseResourceDatabase(buf: Buffer): Map<string, RdbEntry> {
     const path = buf.toString("latin1", i + 4, strEnd);
     if (!/^[\w$ .\-/()&+,'!#@~[\]]+\.\w+$/.test(path)) continue;
     const guid = Buffer.from(buf.subarray(strEnd + 7, strEnd + 15)).reverse().toString("hex").toUpperCase();
-    // Scripts and other non-resource files are stored with an all-zero GUID
     if (guid !== "0000000000000000") out.set(path.toLowerCase(), { guid, path });
     i = strEnd + 14;
   }
@@ -48,13 +34,19 @@ export function parseResourceDatabase(buf: Buffer): Map<string, RdbEntry> {
 
 let cache: { gamePath: string; map: Map<string, RdbEntry> } | null = null;
 
-/** GUID map for every resourceDatabase.rdb under `<gamePath>/addons/*`, cached per game path. */
+export const byPrecedence = (a: string, b: string) =>
+  Number(a.toLowerCase() === "core") - Number(b.toLowerCase() === "core") || (a < b ? -1 : a > b ? 1 : 0);
+
+export function invalidateGameGuidMap(): void {
+  cache = null;
+}
+
 export function gameGuidMap(gamePath: string): Map<string, RdbEntry> {
   if (cache?.gamePath === gamePath) return cache.map;
   const map = new Map<string, RdbEntry>();
   const addons = join(gamePath, "addons");
   if (existsSync(addons)) {
-    for (const dir of readdirSync(addons, { withFileTypes: true })) {
+    for (const dir of readdirSync(addons, { withFileTypes: true }).sort((a, b) => byPrecedence(a.name, b.name))) {
       const rdb = join(addons, dir.name, "resourceDatabase.rdb");
       if (!dir.isDirectory() || !existsSync(rdb)) continue;
       try {
@@ -69,7 +61,6 @@ export function gameGuidMap(gamePath: string): Map<string, RdbEntry> {
   return map;
 }
 
-/** "{GUID}path" for a base-game resource, or null if unknown. */
 export function resourceName(gamePath: string, path: string): string | null {
   const bare = path.replace(/^\{[0-9A-Fa-f]{16}\}/, "").replace(/\\/g, "/");
   const e = gameGuidMap(gamePath).get(bare.toLowerCase());

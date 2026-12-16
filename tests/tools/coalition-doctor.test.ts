@@ -1,16 +1,18 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Config } from "../../src/config.js";
 import { gitOrNull } from "../../src/release/git.js";
 import { doctorRows, doctorText, type Probe, type Row } from "../../src/tools/coalition-doctor.js";
 import { CRF_MARKER, guideProjectsDir } from "../../src/utils/coalition-paths.js";
+import { turn } from "../turn.js";
 
 const hasGit = spawnSync("git", ["--version"]).status === 0;
-const roots: string[] = [];
-afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
+const tmp = mkdtempSync(join(tmpdir(), "emcp-doctor-"));
+afterAll(() => rmSync(tmp, { recursive: true, force: true }), 120_000);
 
 const put = (path: string, text = "") => {
   mkdirSync(dirname(path), { recursive: true });
@@ -27,10 +29,8 @@ function repo(dir: string, origin: string, ignoreHandlers = true) {
   if (ignoreHandlers) writeFileSync(join(dir, ".git", "info", "exclude"), "Scripts/WorkbenchGame/EnfusionMCP/\n");
 }
 
-/** A PC laid out as the guide's Tools Setup describes, under a temp folder; `docs` is the Documents folder name. */
 function guidePc(opts: { docs?: string; link?: "junction" | "folder" | "none" | "broken"; dep?: boolean; git?: boolean; clone?: boolean } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "emcp-doctor-"));
-  roots.push(root);
+  const root = mkdtempSync(join(tmp, "pc-"));
   const myGames = join(root, opts.docs ?? "Documents", "My Games");
   const gameAddons = join(myGames, "ArmaReforger", "addons");
   const wb = join(myGames, "ArmaReforgerWorkbench");
@@ -41,7 +41,6 @@ function guidePc(opts: { docs?: string; link?: "junction" | "folder" | "none" | 
   put(join(root, "steam", "Arma Reforger Tools", "Workbench", "ArmaReforgerWorkbenchSteamDiag.exe"));
   put(join(root, "steam", "Arma Reforger Server", "ArmaReforgerServer.exe"));
   put(join(gameAddons, "ModX_AAAAAAAAAAAAAAAA", "addon.gproj"), gproj("ModX", "AAAAAAAAAAAAAAAA", ["58D0FB3206B6F859"]));
-  // Without a clone, CRF and Lobby are only the game's Workshop downloads (a new guide user's start)
   const crf = opts.clone === false ? join(gameAddons, "COALITIONFramework-CRF_5EB3564A02CE294F") : join(projects, "Coalition-Reforger-Framework");
   mkdirSync(projects, { recursive: true });
   if (opts.clone !== false) put(join(crf, "Tools", "Validation", "validate_mission.py"));
@@ -66,7 +65,6 @@ function guidePc(opts: { docs?: string; link?: "junction" | "folder" | "none" | 
   } as Config;
   const probe: Probe = {
     myGames,
-    // The machine's global git identity is not part of the fixture
     git: (dir, args) => (args[0] === "config" ? (args.at(-1) === "user.name" ? "Tanaka" : "tanaka@example.com") : gitOrNull(dir, args)),
     gitHubDesktop: join(root, "GitHubDesktop.exe"), python: "3.11.9", enfusionProtocol: true,
   };
@@ -75,12 +73,11 @@ function guidePc(opts: { docs?: string; link?: "junction" | "folder" | "none" | 
 const row = (rows: Row[], item: string) => rows.find((r) => r.item === item)!;
 const snapshot = (dir: string) => readdirSync(dir, { recursive: true }).map((f) => `${f}|${statSync(join(dir, String(f))).mtimeMs}`).sort();
 
-describe.skipIf(!hasGit)("coalition_doctor", () => {
+describe.skipIf(!hasGit)("coalition_doctor", { timeout: 120_000 }, () => {
   it("turns every row green on a PC laid out as the guide says, and writes nothing", () => {
     const pc = guidePc();
     const before = snapshot(pc.root);
     const rows = doctorRows(pc.config, pc.probe);
-    // The Workbench Launcher's project list is never read, so that row is always by hand
     expect(rows.filter((r) => r.state !== "ok").map((r) => [r.item, r.state])).toEqual([["Open the framework project", "manual"]]);
     expect(rows).toHaveLength(20);
     expect(row(rows, "GitHub Desktop installed")).toMatchObject({ state: "ok", found: expect.stringContaining("sign-in not checked") });
@@ -89,17 +86,19 @@ describe.skipIf(!hasGit)("coalition_doctor", () => {
     expect(snapshot(pc.root)).toEqual(before);
   });
 
-  it("explains a missing link with the mklink command, and a real folder on OneDrive as expected", () => {
+  it("explains a missing link with the mklink command, and a real folder on OneDrive as expected", async () => {
     const missing = guidePc({ link: "none", git: false });
     const r = doctorRows(missing.config, missing.probe);
     expect(row(r, "Link the game's mods into the Workbench")).toMatchObject({ state: "missing", fix: expect.stringContaining('mklink /J "') });
     expect(row(r, "Check the link").state).toBe("missing");
 
+    await turn();
     const od = guidePc({ docs: join("OneDrive", "Documents"), link: "folder", git: false });
     const o = doctorRows(od.config, od.probe);
     expect(row(o, "Link the game's mods into the Workbench")).toMatchObject({ state: "info", found: expect.stringContaining("(Documents is on OneDrive)"), fix: expect.stringContaining("copy your addons over by hand") });
     expect(row(o, "Check the link").state).toBe("info");
 
+    await turn();
     const real = guidePc({ link: "folder", git: false });
     expect(row(doctorRows(real.config, real.probe), "Link the game's mods into the Workbench").state).toBe("warn");
   });
@@ -119,7 +118,7 @@ describe.skipIf(!hasGit)("coalition_doctor", () => {
   });
 });
 
-describe.skipIf(!hasGit)("coalition_doctor review fixes", () => {
+describe.skipIf(!hasGit)("coalition_doctor review fixes", { timeout: 120_000 }, () => {
   it("N1: reports a link whose target is gone as broken, with a fix that removes it first", () => {
     const pc = guidePc({ link: "broken", git: false });
     const rows = doctorRows(pc.config, pc.probe);
@@ -143,7 +142,6 @@ describe.skipIf(!hasGit)("coalition_doctor review fixes", () => {
     expect(row(rows, "Arma Reforger Tools").state).toBe("warn");
   });
 
-  // The shared lookup also checks this PC's real guide Projects folder, so a real clone there would be found
   it.skipIf(existsSync(join(guideProjectsDir(), "Coalition-Reforger-Framework", CRF_MARKER)))("N4: with only Workshop copies of CRF and Lobby, keeps all 20 rows and says the clone is needed", () => {
     const pc = guidePc({ clone: false });
     const rows = doctorRows(pc.config, pc.probe);

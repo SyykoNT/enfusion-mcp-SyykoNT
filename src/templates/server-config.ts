@@ -1,47 +1,28 @@
-/**
- * Arma Reforger dedicated server config (server.json).
- * Field names follow backend/DSConfigSchema.json shipped in the 1.8 game data
- * (the pre-1.0 gameHostBindAddress/gameHostBindPort/... keys are gone).
- */
-
 export interface ServerMod {
-  /** Workshop mod GUID */
   modId: string;
   name?: string;
-  /** "x.y.z"; omit for latest */
   version?: string;
   required?: boolean;
 }
 
 export interface ServerConfigOptions {
-  /** Server display name */
   name: string;
-  /** Legacy single-mod shortcut: addon ID from .gproj */
   modName?: string;
-  /** Legacy single-mod shortcut: addon GUID from .gproj */
   modId?: string;
-  /** Workshop mods the server loads (clients download them) */
   mods?: ServerMod[];
-  /** Scenario resource e.g. "{ECC61978EDCC2B5A}Missions/23_Campaign.conf" */
   scenarioId?: string;
   maxPlayers?: number;
-  /** UDP game port (default 2001) */
   port?: number;
-  /** A2S query port (default 17777) */
   a2sPort?: number;
   visible?: boolean;
   password?: string;
   passwordAdmin?: string;
-  /** Identity IDs / Steam IDs of admins */
   admins?: string[];
   crossPlatform?: boolean;
   battlEye?: boolean;
-  /** RCON (disabled when no password) */
   rconPassword?: string;
-  /** Persistence: autosave every N minutes (0 = off) */
   autoSaveInterval?: number;
   aiLimit?: number;
-  /** IPv4 the game, A2S and RCON sockets bind to (default 0.0.0.0 = every interface; 127.0.0.1 = this PC only) */
   bindAddress?: string;
 }
 
@@ -93,7 +74,6 @@ export function generateServerConfig(opts: ServerConfigOptions): string {
   return JSON.stringify(config, null, 2);
 }
 
-/** Minimal JSON-Schema check (type / required / properties / additionalProperties / items / enum / min / max). */
 export function validateAgainstSchema(value: unknown, schema: Record<string, any>, path = "$"): string[] {
   const errs: string[] = [];
   const types = ([] as string[]).concat(schema.type ?? []);

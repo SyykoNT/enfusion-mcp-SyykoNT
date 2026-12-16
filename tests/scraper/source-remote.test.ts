@@ -8,7 +8,6 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 describe("downloadDocs", () => {
   it("throws when pages are missing, so a partial scrape never replaces the index", async () => {
-    // annotated.html links two pages; interfaceB is blocked (404 fails at once, no retries).
     vi.stubGlobal("fetch", async (url: string) => {
       const name = url.split("/").pop();
       if (name === "annotated.html") return new Response('<a href="interfaceA.html">A</a><a href="interfaceB.html">B</a>');

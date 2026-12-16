@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Only rmSync of a lock file is stubbed, to fail like a scanner holding it (EBUSY). No probe, PowerShell or Workbench runs.
 const rm = vi.hoisted(() => ({ fail: false }));
 vi.mock("node:fs", async (orig) => {
   const fs = await orig<typeof import("node:fs")>();
@@ -18,7 +17,7 @@ vi.mock("node:fs", async (orig) => {
 
 import { runWatcher } from "../../src/watchdog/wb-watch.js";
 
-describe("runWatcher's finally (B-099 item 2)", () => {
+describe("runWatcher's finally", () => {
   it("a lock that cannot be removed after a clean exit does not turn exit 0 into a throw", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "emcp-rw-"));
     let alive = true;
@@ -26,12 +25,12 @@ describe("runWatcher's finally (B-099 item 2)", () => {
     try {
       const code = await runWatcher(
         { pid: 19524, owned: false, stateDir, dismiss: "watched", autoRecover: false, recoverAfterMin: 5, host: "127.0.0.1", port: 5775 },
-        { probe: () => ({ stop: vi.fn() }), alive: () => alive, wait: () => new Promise((r) => setImmediate(() => { alive = false; r(undefined); })) }
+        { probe: () => ({ stop: vi.fn() }), identity: async () => ({ state: alive ? "unknown" : "absent" }), wait: () => new Promise((r) => setImmediate(() => { alive = false; r(undefined); })) }
       );
       expect(code).toBe(0);
     } finally {
       rm.fail = false;
     }
-    expect(existsSync(join(stateDir, "19524.lock"))).toBe(true); // left behind; the next claim takes it over
+    expect(existsSync(join(stateDir, "19524.lock"))).toBe(true);
   });
 });

@@ -1,4 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { oneLineToolErrors, refuseUnknownArgs } from "./utils/action-arg.js";
+import { addonTargetAliases } from "./utils/addon-target.js";
+import { annotateTools } from "./utils/tool-annotations.js";
+import { usageOnNoArgs } from "./utils/no-arg-usage.js";
+import { pagingArgs, replyBudget } from "./utils/reply-budget.js";
 import { registerApiSearch } from "./tools/api-search.js";
 import { registerComponentSearch } from "./tools/component-search.js";
 import { registerWikiSearch } from "./tools/wiki-search.js";
@@ -12,12 +17,17 @@ import { registerServerConfig } from "./tools/server-config.js";
 import { registerMissionValidate } from "./tools/mission-validate.js";
 import { registerGearscriptInspect } from "./tools/gearscript-inspect.js";
 import { registerMissionInspect } from "./tools/mission-inspect.js";
+import { registerMissionQaLint } from "./tools/mission-qa-lint.js";
 import { registerMissionGit } from "./tools/mission-git.js";
 import { registerMissionPrDraft } from "./tools/mission-pr-draft.js";
 import { registerMissionPreflight } from "./tools/mission-preflight.js";
+import { registerMissionTestAddon } from "./tools/mission-test-addon.js";
 import { registerMissionNames } from "./tools/mission-names.js";
 import { registerCoalitionDoctor } from "./tools/coalition-doctor.js";
+import { registerPrSynopsis } from "./tools/coalition-pr-synopsis.js";
+import { registerMissionBorder } from "./tools/mission-border.js";
 import { registerLayoutCreate } from "./tools/layout-create.js";
+import { registerLayerEdit } from "./tools/layer-edit.js";
 import { registerLayoutRecipe } from "./tools/layout-recipe.js";
 import { registerMenuCreate } from "./tools/menu-create.js";
 import { registerGamemodeScaffold } from "./tools/gamemode-scaffold.js";
@@ -27,14 +37,19 @@ import { registerServerModPrompt } from "./prompts/server-mod.js";
 import { registerClassResource } from "./resources/class-resource.js";
 import { registerPatternResource } from "./resources/pattern-resource.js";
 import { registerGroupResource } from "./resources/group-resource.js";
-import { SearchEngine } from "./index/search-engine.js";
-import { PatternLibrary } from "./patterns/loader.js";
-import { WorkbenchClient } from "./workbench/client.js";
+import { sharedSearchEngine } from "./index/shared.js";
+import { sharedPatternLibrary } from "./index/shared.js";
+import { WorkbenchClient, invocationTools } from "./workbench/client.js";
 import { registerWbLaunch } from "./tools/wb-launch.js";
 import { registerWbConnect } from "./tools/wb-connect.js";
 import { registerWbDiagnose } from "./tools/wb-diagnose.js";
 import { registerWbWatch } from "./tools/wb-watch-tool.js";
+import { registerWbDialogs } from "./tools/wb-dialogs.js";
+import { registerWbDialogAction } from "./tools/wb-dialog-action.js";
+import { registerWbControls } from "./tools/wb-controls.js";
+import { registerWbControlAction } from "./tools/wb-control-action.js";
 import { registerWbReload } from "./tools/wb-reload.js";
+import { registerScriptCheck } from "./tools/script-check.js";
 import { registerWbEditorTools } from "./tools/wb-editor.js";
 import { registerWbExecuteAction } from "./tools/wb-execute-action.js";
 import { registerWbEntityTools } from "./tools/wb-entities.js";
@@ -43,6 +58,7 @@ import { registerWbReadProps } from "./tools/wb-read-props.js";
 import { registerWbTerrain } from "./tools/wb-terrain.js";
 import { registerWbLayers } from "./tools/wb-layers.js";
 import { registerWbResources } from "./tools/wb-resources.js";
+import { registerWbTextureImport } from "./tools/wb-texture-import.js";
 import { registerWbPrefabs } from "./tools/wb-prefabs.js";
 import { registerWbClipboard } from "./tools/wb-clipboard.js";
 import { registerWbScriptEditor } from "./tools/wb-script-editor.js";
@@ -50,14 +66,21 @@ import { registerWbLocalization } from "./tools/wb-localization.js";
 import { registerWbProjects } from "./tools/wb-projects.js";
 import { registerWbValidate } from "./tools/wb-validate.js";
 import { registerWbState } from "./tools/wb-state.js";
+import { registerWbNative } from "./tools/wb-native.js";
 import { registerGameBrowse } from "./tools/game-browse.js";
 import { registerGameRead } from "./tools/game-read.js";
+import { registerAudioInspect } from "./tools/audio-inspect.js";
+import { registerPakExtract } from "./tools/pak-extract.js";
 import { registerAssetSearch } from "./tools/asset-search.js";
+import { registerPakSearchText } from "./tools/pak-search-text.js";
 import { registerResourceResolve } from "./tools/resource-resolve.js";
 import { registerGameDuplicate } from "./tools/game-duplicate.js";
 import { registerWbEntityDuplicate } from "./tools/wb-entity-duplicate.js";
 import { registerWorkshopInfo } from "./tools/workshop-info.js";
+import { registerWorkshopLookup } from "./tools/workshop-lookup.js";
+import { registerWorkshopPublish } from "./tools/workshop-publish.js";
 import { registerAddonDeps } from "./tools/addon-deps.js";
+import { registerWorldDiff } from "./tools/world-diff.js";
 import { registerAddonGitGuard } from "./tools/addon-git-guard.js";
 import { registerReleaseAudit } from "./tools/release-audit.js";
 import { registerScenarioTools } from "./tools/wb-scenario.js";
@@ -71,80 +94,118 @@ import { registerServer } from "./tools/server.js";
 import { registerServerParams } from "./tools/server-params.js";
 import { registerMissionServer } from "./tools/mission-server.js";
 import { registerLogWatch } from "./tools/log-watch.js";
+import { registerLogRead } from "./tools/log-read.js";
 import { registerGame } from "./tools/game.js";
 import { registerScriptErrors } from "./tools/script-errors.js";
 import { registerEnvCheck } from "./tools/env-check.js";
+import { registerCapture } from "./tools/capture.js";
+import { registerCaptureViewport } from "./tools/capture-viewport.js";
+import { registerWbPlayTest } from "./tools/wb-play-test.js";
+import { registerWbLayoutPreview } from "./tools/wb-layout-preview.js";
+import { registerRuntimeTools, runtimeCallsEnabled } from "./tools/runtime.js";
 import type { Config } from "./config.js";
+import { laneTools, profileTools, toolsetTools } from "./http/allowlist.js";
+import { popupNotices } from "./watchdog/popups.js";
+import { ownWorkbenchLog } from "./workbench/own-log.js";
 
-/** The COALITION mission-making tools; registered only when ENFUSION_COALITION_TOOLS is on. */
 const COALITION_TOOLS = [
   registerCoalitionDoctor, registerMissionInspect, registerMissionValidate, registerGearscriptInspect, registerMissionNames,
-  registerMissionGit, registerMissionPrDraft, registerMissionPreflight, registerServerParams,
+  registerMissionGit, registerServerParams, registerPrSynopsis, registerMissionBorder, registerMissionQaLint, registerMissionTestAddon,
 ];
 
 export function registerTools(server: McpServer, config: Config): void {
-  const searchEngine = new SearchEngine(config.dataDir);
-  const patterns = new PatternLibrary(config.patternsDir);
+  oneLineToolErrors(server);
+  refuseUnknownArgs(server);
+  annotateTools(server);
+  addonTargetAliases(server, config);
+  pagingArgs(server);
+  let toolCount = 0;
+  const counted = new Proxy(server, {
+    get(target, key) {
+      if (key !== "registerTool") return Reflect.get(target, key);
+      return (...args: unknown[]) => {
+        const tool = Reflect.apply(target.registerTool, target, args);
+        toolCount++;
+        return tool;
+      };
+    },
+  });
+  const wbClient = new WorkbenchClient(config.workbenchHost, config.workbenchPort, config);
+  popupNotices(server, config);
+  server = invocationTools(laneTools(toolsetTools(profileTools(counted, config), config), config), wbClient);
+  usageOnNoArgs(server);
+  replyBudget(server);
+  const searchEngine = sharedSearchEngine(config.dataDir);
+  const patterns = sharedPatternLibrary(config.patternsDir);
 
-  // Phase 0 tools
   registerApiSearch(server, searchEngine);
   registerComponentSearch(server, searchEngine);
   registerWikiSearch(server, searchEngine);
   registerWikiRead(server, searchEngine);
   registerProject(server, config);
 
-  // Phase 1 tools
   registerMod(server, config, searchEngine, patterns);
   registerScriptCreate(server, config, searchEngine);
   registerPrefab(server, config);
 
-  // Phase 3 tools
   registerConfigCreate(server, config);
   registerServerConfig(server, config);
   if (config.coalitionTools) COALITION_TOOLS.forEach((register) => register(server, config));
   registerLayoutCreate(server, config);
+  registerLayerEdit(server, config);
   registerLayoutRecipe(server, config);
   registerMenuCreate(server, config);
   registerGamemodeScaffold(server, config);
 
-  // Workbench Live Control tools (Phase 4)
-  const wbClient = new WorkbenchClient(
-    config.workbenchHost,
-    config.workbenchPort,
-    config
-  );
+  const ownLog = (count?: number) => ownWorkbenchLog(wbClient, config, count);
+  if (config.coalitionTools) {
+    registerMissionPrDraft(server, config, ownLog);
+    registerMissionPreflight(server, config, ownLog, wbClient);
+  }
   registerWbLaunch(server, config, wbClient);
   registerWbConnect(server, wbClient);
-  registerWbDiagnose(server, wbClient);
+  registerWbDiagnose(server, wbClient, undefined, config, () => toolCount);
   registerWbWatch(server, config);
+  registerWbDialogs(server, config);
+  registerWbDialogAction(server, config);
+  registerWbControls(server, config);
+  registerWbControlAction(server);
   registerWbReload(server, wbClient);
+  registerScriptCheck(server, config, wbClient);
   registerWbEditorTools(server, wbClient, config);
-  registerWbExecuteAction(server, wbClient);
+  registerWbExecuteAction(server, wbClient, config);
   registerWbEntityTools(server, wbClient);
   registerWbComponent(server, wbClient);
   registerWbReadProps(server, wbClient);
   registerWbTerrain(server, wbClient);
   registerWbLayers(server, wbClient, config);
-  registerWbResources(server, wbClient);
-  registerWbPrefabs(server, wbClient);
+  registerWbResources(server, wbClient, config);
+  registerWbTextureImport(server, wbClient, config);
+  registerWbPrefabs(server, wbClient, config);
   registerWbClipboard(server, wbClient);
   registerWbScriptEditor(server, wbClient);
   registerWbLocalization(server, wbClient);
-  registerWbProjects(server, wbClient);
+  registerWbProjects(server, wbClient, config);
   registerWbValidate(server, wbClient);
   registerWbState(server, wbClient);
-  registerScenarioTools(server, wbClient);
+  registerWbNative(server, config, wbClient);
+  registerScenarioTools(server, wbClient, config);
   registerScenarioCreate(server, config);
 
-  // Base game access tools
   registerGameBrowse(server, config);
   registerGameRead(server, config);
+  registerAudioInspect(server, config);
+  registerPakExtract(server, config);
   registerAssetSearch(server, config);
+  registerPakSearchText(server, config);
   registerResourceResolve(server, config);
   registerGameDuplicate(server, config, wbClient);
   registerWbEntityDuplicate(server, config, wbClient);
   registerWorkshopInfo(server, config);
+  registerWorkshopLookup(server, config);
+  registerWorkshopPublish(server, config);
   registerAddonDeps(server, config);
+  registerWorldDiff(server, config);
   registerAddonGitGuard(server, config);
   registerReleaseAudit(server, config);
   registerAnimationGraph(server, config);
@@ -154,17 +215,25 @@ export function registerTools(server: McpServer, config: Config): void {
   registerEconomy(server, config);
   registerServer(server, config);
   registerMissionServer(server, config);
-  registerLogWatch(server, config);
+  registerLogWatch(server, config, ownLog);
+  registerLogRead(server, config, ownLog);
   registerGame(server, config);
-  registerScriptErrors(server, config);
+  registerScriptErrors(server, config, ownLog);
   registerEnvCheck(server, config, wbClient);
+  registerCapture(server, config);
+  registerCaptureViewport(server, config, wbClient);
+  registerWbPlayTest(server, wbClient, config, ownLog);
+  registerWbLayoutPreview(server, config, wbClient);
+  const allowed = config.toolset?.tools;
+  if (config.profile === undefined && runtimeCallsEnabled() &&
+      (!allowed || ["runtime_inspect", "runtime_call", "wb_diag_menu"].some((name) => allowed.has(name)))) {
+    registerRuntimeTools(server, config, wbClient);
+  }
 
-  // MCP Prompts
   registerCreateModPrompt(server, patterns);
   registerModifyModPrompt(server);
   registerServerModPrompt(server);
 
-  // MCP Resources
   registerClassResource(server, searchEngine);
   registerPatternResource(server, patterns);
   registerGroupResource(server, searchEngine);

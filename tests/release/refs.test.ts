@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { collectRefs, classifyRefs, metaGuids } from "../../src/release/refs.js";

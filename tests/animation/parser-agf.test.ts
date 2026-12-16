@@ -125,7 +125,6 @@ describe("parseAgfToStruct", () => {
     expect(transitions[0].postEval).toBe(true);
     expect(transitions[0].blendFn).toBe("S");
 
-    // States add children
     expect(sm.children).toContain("IdleSrc");
     expect(sm.children).toContain("WalkBlend");
     expect(sm.children).toContain("FallbackSM");
@@ -148,7 +147,7 @@ describe("parseAgfToStruct", () => {
     expect(bones[0].op).toBe("Rotate");
     expect(bones[0].axis).toBe("Y");
     expect(bones[0].amount).toBe("GetUpperRTime() * RotationSpeed");
-    expect(bones[1].axis).toBeNull(); // no Axis = default X
+    expect(bones[1].axis).toBeNull();
   });
 
   it("parses Blend with weights and optimization", () => {

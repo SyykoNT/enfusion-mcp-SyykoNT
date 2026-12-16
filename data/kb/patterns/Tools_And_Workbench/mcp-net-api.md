@@ -302,12 +302,12 @@ Key: the GUID that matters is in the `.meta` file (`Name "{GUID}path"`), NOT the
 `CreateEntityTemplate` on a placed scene entity produces a thin scene override — do NOT use it for duplication.
 
 **Manual Workbench workflow:**
-1. Use `E:\Arma reforger data\extracted_files\` to find the prefab path and GUID
+1. Use `asset_search`, or search your extracted game data folder (`ENFUSION_EXTRACTED_PATH`), to find the prefab path and GUID
 2. In Workbench resource browser, find the base game prefab
 3. **Right-click → Duplicate** into your mod's folder — Workbench assigns a proper GUID and registers it
 4. Reference the duplicate by its new GUID+path
 
 **Or, reference base game prefabs directly** (without copying) using the GUID found in the extracted library:
-- Find GUID by grepping `E:\Arma reforger data\extracted_files\Configs\EntityCatalog\` for the prefab name
+- Find the GUID with `asset_search`, or by grepping `Configs\EntityCatalog\` in your extracted game data folder (`ENFUSION_EXTRACTED_PATH`) for the prefab name
 - Set `m_sObjectToSpawn` in UI using `{GUID}Prefabs/path/to/file.et` format
 - Base game prefabs are always loaded alongside the mod, so their GUIDs resolve at runtime

@@ -1,11 +1,3 @@
-/**
- * EMCP_WB_ScriptEditor.c - Script editor operations handler
- *
- * Actions: getCurrentFile, getLine, setLine, insertLine, removeLine, getLinesCount, openFile
- * Uses the ScriptEditor Workbench module.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_ScriptEditor"
- */
-
 class EMCP_WB_ScriptEditorRequest : JsonApiStruct
 {
 	string action;
@@ -47,6 +39,35 @@ class EMCP_WB_ScriptEditorResponse : JsonApiStruct
 
 class EMCP_WB_ScriptEditor : NetApiHandler
 {
+	static string NormPath(string p)
+	{
+		string x = p;
+		x.ToLower();
+		x.Replace("\\", "/");
+		return x;
+	}
+
+	static bool SamePath(string a, string b)
+	{
+		string longer = NormPath(a);
+		string shorter = NormPath(b);
+		if (longer == "" || shorter == "")
+			return false;
+		if (longer == shorter)
+			return true;
+		if (shorter.Length() > longer.Length())
+		{
+			string t = longer;
+			longer = shorter;
+			shorter = t;
+		}
+		int cut = longer.Length() - shorter.Length();
+		if (cut < 1 || longer.Substring(cut, shorter.Length()) != shorter)
+			return false;
+		string sep = longer.Substring(cut - 1, 1);
+		return sep == "/" || sep == ":";
+	}
+
 	override JsonApiStruct GetRequest()
 	{
 		return new EMCP_WB_ScriptEditorRequest();
@@ -97,7 +118,7 @@ class EMCP_WB_ScriptEditor : NetApiHandler
 			else
 			{
 				resp.status = "error";
-				resp.message = "GetLineText returned false for line " + req.line.ToString();
+				resp.message = "GetLineText returned false for 0-based line index " + req.line.ToString();
 			}
 		}
 		else if (req.action == "setLine")
@@ -133,12 +154,27 @@ class EMCP_WB_ScriptEditor : NetApiHandler
 				return resp;
 			}
 
+			string before;
+			scriptEditor.GetCurrentFile(before);
 			bool result = scriptEditor.SetOpenedResource(req.path);
-			resp.status = "ok";
-			if (result)
-				resp.message = "Opened file: " + req.path;
-			else
+			string current;
+			scriptEditor.GetCurrentFile(current);
+			resp.currentFile = current;
+			if (!result)
+			{
+				resp.status = "error";
 				resp.message = "SetOpenedResource returned false for: " + req.path;
+			}
+			else if (SamePath(current, req.path) && (NormPath(current) == NormPath(req.path) || current != before || FileIO.FileExists(req.path)))
+			{
+				resp.status = "ok";
+				resp.message = "Opened file: " + req.path;
+			}
+			else
+			{
+				resp.status = "error";
+				resp.message = "File not opened: " + req.path + " (the Script Editor shows '" + current + "')";
+			}
 		}
 		else
 		{

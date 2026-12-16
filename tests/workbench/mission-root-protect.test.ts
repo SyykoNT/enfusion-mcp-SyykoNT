@@ -1,23 +1,28 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { stubLaunch } from "../helpers/launch.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../../src/config.js";
 
-// No Workbench counts as running; the temp Tools folder has no exe, so nothing is ever spawned.
 vi.mock("../../src/utils/process.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/process.js")>()),
   findPids: vi.fn(() => []),
 }));
-// The guide's Documents\My Games folder is a temp folder, never the real one.
 const myGames = mkdtempSync(join(tmpdir(), "emcp-mrp-mygames-"));
 vi.mock("../../src/utils/game-paths.js", async (importActual) => ({
   ...(await importActual<typeof import("../../src/utils/game-paths.js")>()),
   myGamesDir: () => myGames,
 }));
+vi.mock("../../src/workbench/launch-preflight.js", async (orig) => {
+  const m = await orig<typeof import("../../src/workbench/launch-preflight.js")>();
+  m.probe.platform = "linux";
+  return m;
+});
 const { isProtectedAddon, protectedAddonOf, resolveWriteAddon } = await import("../../src/utils/game-paths.js");
 const { forbiddenRoot } = await import("../../src/utils/safe-path.js");
 const { WorkbenchClient } = await import("../../src/workbench/client.js");
@@ -39,11 +44,6 @@ type Result = { content: { text: string }[]; isError?: boolean };
 const made: string[] = [myGames];
 afterEach(() => { for (const d of made.splice(1)) rmSync(d, { recursive: true, force: true }); });
 
-/**
- * A mission root: a protected clone, a git worktree of it, and a junction to a second protected addon.
- *   projects/BaseAddon (git clone, GUID BASE)    mission-roots/M1/BaseAddon (worktree)
- *   projects/DepAddon (GUID DEP)                 mission-roots/M1/DepAddon (junction to it)
- */
 function setup(protectedAddons = [BASE_GUID, DEP_GUID]) {
   const root = mkdtempSync(join(tmpdir(), "emcp-mrp-"));
   made.push(root);
@@ -64,8 +64,9 @@ function setup(protectedAddons = [BASE_GUID, DEP_GUID]) {
   const junction = join(mission, "DepAddon");
   symlinkSync(dep, junction, "junction");
   const config = { projectPath: projects, workbenchPath: join(root, "tools"), protectedAddons } as Config;
-  const client = new WorkbenchClient("127.0.0.1", 1, config);
-  client.worldProbe.netstat = async () => ""; // no real netstat
+  const client = stubLaunch(new WorkbenchClient("127.0.0.1", 1, config));
+  client.worldProbe.netstat = async () => "";
+  client.ownerProbe.listeners = async () => "";
   const tools: Record<string, (a: Record<string, unknown>) => Promise<Result>> = {};
   registerWbLaunch({ registerTool: (n: string, _d: unknown, h: (a: Record<string, unknown>) => Promise<Result>) => { tools[n] = h; } } as unknown as McpServer, config, client);
   return { root, projects, base, dep, mission, worktree, junction, config, client, tools };
@@ -94,7 +95,7 @@ describe.skipIf(!hasGit)("protection holds for a git worktree and a junction (mi
     expect(wt).toMatchObject({ error: expect.stringContaining(`GUID ${BASE_GUID}) is protected`) });
     const jn = resolveWriteAddon(s.config, { projectPath: s.junction });
     expect(jn).toMatchObject({ error: expect.stringContaining(`GUID ${DEP_GUID}) is protected`) });
-    const open = setup([]); // the same folders with nothing listed resolve, so the refusal above is the protection
+    const open = setup([]);
     expect(resolveWriteAddon(open.config, { projectPath: open.worktree })).toMatchObject({ dir: resolve(open.worktree) });
     expect(resolveWriteAddon(open.config, { projectPath: open.junction })).toMatchObject({ dir: resolve(open.junction) });
   });
@@ -121,7 +122,7 @@ describe.skipIf(!hasGit)("protection holds for a git worktree and a junction (mi
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toMatch(/protected addon .*kept/);
     expect(snap(dir)).toBe(before);
-    expect(() => s.client.cleanupHandlerScripts(s.worktree)).toThrow(/protected/);
+    await expect(s.client.cleanupHandlers([s.worktree], { named: true })).rejects.toThrow(/protected/);
     expect(snap(dir)).toBe(before);
   });
 
@@ -136,7 +137,7 @@ describe.skipIf(!hasGit)("protection holds for a git worktree and a junction (mi
     s.config.workshopPath = workshop;
     expect(forbiddenRoot(s.config, link)).toBe(workshop);
     expect(forbiddenRoot(s.config, join(link, "addon.gproj"))).toBe(workshop);
-    expect(forbiddenRoot(s.config, s.worktree)).toBeNull(); // protected, but not a forbidden root
+    expect(forbiddenRoot(s.config, s.worktree)).toBeNull();
     expect(resolveWriteAddon(s.config, { projectPath: link })).toMatchObject({ error: expect.stringContaining("is inside") });
     const r = await s.tools.wb_handlers({ action: "install", gprojPath: join(link, "addon.gproj") });
     expect(r.isError).toBe(true);

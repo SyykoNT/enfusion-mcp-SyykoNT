@@ -1,16 +1,5 @@
-// Magic Formula tyre maths for the tuner page. Pure functions, so the page loads this file
-// and a test imports it.
-//
-// Pacejka2002 follows the published MF 5.2 ("2002") equations (Pacejka, Tire and Vehicle
-// Dynamics) with every scaling factor at 1, no turn slip and no pressure terms. Inputs:
-// slip ratio kappa (unitless), slip angle alpha and camber gamma in radians, load Fz in N
-// (NominalLoad is Fz0 in the same unit). A coefficient the prefab does not set counts as 0.
-// A function returns NaN when a coefficient it needs is missing; curve() turns that into a
-// flat zero curve with a flag, so the page never draws NaN.
-
 const seq = (prefix, from, to) => Array.from({ length: to - from + 1 }, (_, i) => `${prefix}${from + i}`);
 
-/** Every Pacejka2002 key the 1.9 data carries, per group (no QDZ5 in that data). */
 export const MF2002_GROUPS = {
   top: ["NominalLoad", "NominalRadius"],
   Longitudinal: "PCX1 PDX1 PDX2 PEX1 PEX2 PEX3 PEX4 PKX1 PKX2 PKX3 PHX1 PHX2 PVX1 PVX2".split(" "),
@@ -33,7 +22,6 @@ const UNUSED = {
   ...Object.fromEntries(seq("QSSZ", 1, 4).map((k) => [k, "combined-slip Mz term (s times Fx), not drawn here"])),
 };
 
-/** `PCX1` is the book's p_Cx1: lower-case owner letter, upper-case factor, lower-case axis. */
 function symbolOf(key) {
   if (key === "NominalLoad") return "Fz0";
   if (key === "NominalRadius") return "R0";
@@ -41,7 +29,6 @@ function symbolOf(key) {
   return key[0].toLowerCase() + key[1] + key[2].toLowerCase() + key.slice(3);
 }
 
-/** Key to textbook symbol, and whether the curves on the page use it. */
 export const KEY_TABLE = Object.fromEntries(
   Object.entries(MF2002_GROUPS).flatMap(([group, keys]) =>
     keys.map((key) => [key, { group, symbol: symbolOf(key), used: !(key in UNUSED), ...(key in UNUSED ? { note: UNUSED[key] } : {}) }])
@@ -50,7 +37,6 @@ export const KEY_TABLE = Object.fromEntries(
 
 const c = (p, key) => (typeof p[key] === "number" ? p[key] : 0);
 const capE = (e) => Math.min(1, e);
-/** y = D sin(C atan(Bx - E(Bx - atan Bx))) */
 const magic = (x, B, C, D, E) => D * Math.sin(C * Math.atan(B * x - E * (B * x - Math.atan(B * x))));
 
 function load(p, Fz) {
@@ -58,7 +44,6 @@ function load(p, Fz) {
   return { Fz0, dfz: (Fz - Fz0) / Fz0 };
 }
 
-/** Pure longitudinal force Fx0(kappa). */
 export function fx0(p, kappa, Fz) {
   const { dfz } = load(p, Fz);
   const kx = kappa + c(p, "PHX1") + c(p, "PHX2") * dfz;
@@ -85,15 +70,12 @@ function lateral(p, alpha, Fz, gamma) {
   return { Fy0, mu, B, C, K, SHy, SVy, Fz0, dfz };
 }
 
-/** Pure lateral force Fy0(alpha). */
 export function fy0(p, alpha, Fz, gamma = 0) {
   return lateral(p, alpha, Fz, gamma).Fy0;
 }
 
-/** cos(C atan(Bx - E(Bx - atan Bx))), the combined-slip weighting shape. */
 const weight = (x, B, C, E) => Math.cos(C * Math.atan(B * x - E * (B * x - Math.atan(B * x))));
 
-/** Combined-slip longitudinal force Fx(kappa) at slip angle alpha. */
 export function fx(p, kappa, alpha, Fz) {
   const { dfz } = load(p, Fz);
   const SH = c(p, "RHX1");
@@ -103,7 +85,6 @@ export function fx(p, kappa, alpha, Fz) {
   return (weight(alpha + SH, B, C, E) / weight(SH, B, C, E)) * fx0(p, kappa, Fz);
 }
 
-/** Combined-slip lateral force Fy(alpha) at slip ratio kappa. */
 export function fy(p, kappa, alpha, Fz, gamma = 0) {
   const L = lateral(p, alpha, Fz, gamma);
   const SH = c(p, "RHY1");
@@ -115,7 +96,6 @@ export function fy(p, kappa, alpha, Fz, gamma = 0) {
   return (weight(kappa + SH, B, C, E) / weight(SH, B, C, E)) * L.Fy0 + SV;
 }
 
-/** Pure-slip aligning moment Mz0(alpha) = -t Fy0 + Mzr, in N m. */
 export function mz0(p, alpha, Fz, gamma = 0) {
   const L = lateral(p, alpha, Fz, gamma);
   const { dfz, Fz0 } = L;
@@ -135,10 +115,6 @@ export function mz0(p, alpha, Fz, gamma = 0) {
   return -t * L.Fy0 + Dr * Math.cos(Math.atan(Br * ar)) * Math.cos(alpha);
 }
 
-// Pacejka '94 as the page drew it before 1.9: Fz in kN, slip in percent and degrees, result
-// as force over load. b0..b10 longitudinal, a0..a14 lateral.
-
-/** Pacejka '94 longitudinal Fx/Fz at slip in percent. */
 export function fx94(p, slipPct, FzkN) {
   const C = c(p, "b0");
   const D = (c(p, "b1") * FzkN + c(p, "b2")) * FzkN;
@@ -149,7 +125,6 @@ export function fx94(p, slipPct, FzkN) {
   return magic(slipPct + Sh, BCD / (C * D), C, D, E) / (FzkN * 1000);
 }
 
-/** Pacejka '94 lateral Fy/Fz at slip angle and camber in degrees. */
 export function fy94(p, alphaDeg, FzkN, camberDeg = 0) {
   const C = c(p, "a0");
   const D = (c(p, "a1") * FzkN + c(p, "a2")) * FzkN;
@@ -161,7 +136,6 @@ export function fy94(p, alphaDeg, FzkN, camberDeg = 0) {
   return (magic(alphaDeg + Sh, BCD / (C * D), C, D, E) + Sv) / (FzkN * 1000);
 }
 
-/** Sample f over xs. One non-finite value means a coefficient is missing: the whole curve is flat zero. */
 export function curve(f, xs) {
   const ys = xs.map((x) => f(x));
   const missing = !ys.every(Number.isFinite);

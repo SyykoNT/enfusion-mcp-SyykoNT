@@ -1,4 +1,3 @@
-// Lines researched in tests/records/2026-11-02_AI-ATTR_research.md (in the MCP project folder). strip = the hook deletes it.
 export const AI_SAMPLES: { line: string; strip: boolean }[] = [
   { line: "Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>", strip: true },
   { line: "Co-Authored-By: Claude <noreply@anthropic.com>", strip: true },

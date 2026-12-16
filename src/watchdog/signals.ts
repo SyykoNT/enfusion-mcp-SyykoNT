@@ -1,8 +1,3 @@
-/**
- * Pure parts of the Workbench watchdog (PX-N5): read Workbench's own logs and decide the state.
- * No I/O here; wb-watch.ts feeds it what it reads.
- */
-
 import { dirname, resolve } from "node:path";
 import type { AuthMode } from "../config.js";
 
@@ -13,7 +8,6 @@ export interface LogEvent {
   line: string;
 }
 
-/** Bytes of a line not yet ended, plus the clock: log lines carry only HH:MM:SS.mmm. */
 export interface LogCarry {
   partial: string;
   day: number;
@@ -23,7 +17,6 @@ export interface LogCarry {
 const DAY = 86_400_000;
 const midnight = (ms: number) => new Date(ms).setHours(0, 0, 0, 0);
 
-/** Carry for a log that starts at `startMs` (the Workbench process start time). */
 export const newCarry = (startMs: number): LogCarry => ({ partial: "", day: midnight(startMs), last: startMs });
 
 const PATTERNS: [LogEventKind, RegExp][] = [
@@ -33,7 +26,6 @@ const PATTERNS: [LogEventKind, RegExp][] = [
   ["shutdown", /ResourceDB: saving cache/],
 ];
 
-/** Parse new console.log text. Returns events, every complete line, the time of the last stamped line and the next carry. */
 export function parseLogChunk(text: string, carry: LogCarry): { events: LogEvent[]; lines: string[]; lastAt?: number; carry: LogCarry } {
   const all = (carry.partial + text).split(/\r?\n/);
   const partial = all.pop() ?? "";
@@ -45,7 +37,6 @@ export function parseLogChunk(text: string, carry: LogCarry): { events: LogEvent
     const m = line.match(/^(\d\d):(\d\d):(\d\d)\.(\d{3})/);
     if (!m) continue;
     let at = day + ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1000 + +m[4];
-    // Past midnight the clock starts again; logs never go back in time otherwise.
     if (at < last - DAY / 2) {
       day += DAY;
       at += DAY;
@@ -57,7 +48,6 @@ export function parseLogChunk(text: string, carry: LogCarry): { events: LogEvent
   return { events, lines, lastAt, carry: { partial, day, last } };
 }
 
-/** The last entry of a Workbench crash.log: "Assertion failed", "File:", "Line:", "Reason:". */
 export function parseCrashLog(text: string): { reason?: string; file?: string; line?: number; assert: boolean } {
   const block = text.split(/^-{20,}\s*$/m).pop() ?? "";
   const field = (k: string) => block.match(new RegExp(`^${k}:\\s*(.+?)\\s*$`, "m"))?.[1];
@@ -65,10 +55,6 @@ export function parseCrashLog(text: string): { reason?: string; file?: string; l
   return { reason: field("Reason"), file: field("File"), line: line ? Number(line) : undefined, assert: /Assertion failed/.test(block) };
 }
 
-/**
- * Folders of the projects a Workbench loads: the -gproj from "CLI Params" plus its Dependencies, recursively,
- * resolved through the "gproj: '<path>' guid: '<GUID>'" lines. Those lines alone list every addon in -addonsDir.
- */
 export function loadedProjects(consoleHead: string, readGproj: (path: string) => string | undefined): string[] {
   const target = consoleHead.match(/CLI Params:.*?-gproj\s+"?(.+?\.gproj)"?(?=\s|$)/i)?.[1];
   if (!target) return [];
@@ -89,7 +75,6 @@ export function loadedProjects(consoleHead: string, readGproj: (path: string) =>
   return [...seen.values()].map((p) => dirname(p));
 }
 
-/** Files written from 5 s before to 1 s after a reload: what made Workbench reload by itself. */
 export const likelyTrigger = (files: { path: string; mtimeMs: number }[], reloadAt: number) =>
   files.filter((f) => f.mtimeMs >= reloadAt - 5000 && f.mtimeMs <= reloadAt + 1000).map((f) => f.path);
 
@@ -101,26 +86,32 @@ export interface WinInfo {
   text: string;
   visible?: boolean;
   hung?: boolean;
+  unread?: boolean;
+  ownerUnread?: boolean;
+  foreignChildren?: number;
+  foreign?: number;
   children?: WinInfo[];
-  /** Owner window (0 or absent: none) and whether it is enabled; null when the owner belongs to another process. */
-  owner?: number;
+  owner?: number | null;
   ownerEnabled?: boolean | null;
-  /** The window itself; a modal blocks its whole app, so tool windows under it are disabled too. */
   enabled?: boolean;
+  threadId?: number | null;
+  exStyle?: number | null;
   buttons?: string[];
+  namesTruncated?: boolean;
 }
 
 const DIALOG_TITLES = ["Opening world", "Script Authorization Required"];
 const VALIDATING = "Validating ";
 
-/** A blocking dialog (D3): it is enabled and its same-PID owner is disabled; fallback for owners we could not read: box class or known title. */
+export const isUnreadWin = (w: WinInfo) => w.unread === true;
+export const isUnsure = (w: WinInfo) => isUnreadWin(w) || w.ownerUnread === true;
+
 export function isDialog(w: WinInfo): boolean {
-  return !!w.visible && ((!!w.owner && w.ownerEnabled === false && w.enabled !== false) || w.cls === "#32770" || DIALOG_TITLES.includes(w.text) || w.text.startsWith(VALIDATING));
+  return !isUnreadWin(w) && !!w.visible && ((!w.ownerUnread && !!w.owner && w.ownerEnabled === false && w.enabled !== false) || w.cls === "#32770" || DIALOG_TITLES.includes(w.text) || w.text.startsWith(VALIDATING));
 }
 
 export type DialogKind = "leak_assert" | "script_authorization" | "open_world_prompt" | "obsolete_world" | "save_as" | "other";
 
-/** Title and body text are data from the window, only compared here, never used to build a command. */
 export function dialogKind(w: WinInfo): DialogKind {
   if (leakAssertButton(w)) return "leak_assert";
   if (w.text === "Script Authorization Required") return "script_authorization";
@@ -130,13 +121,10 @@ export function dialogKind(w: WinInfo): DialogKind {
   return "other";
 }
 
-/** Body text of a dialog: its child texts, capped at 300 characters. */
 export const dialogText = (w: WinInfo) => (w.children ?? []).map((c) => c.text).filter(Boolean).join(" | ").slice(0, 300);
 
-/** Windows that blocked one Workbench PID, or why they could not be read. */
-export type DialogProbe = { pid: number; dialogs: WinInfo[] } | { pid: number; unavailable: string };
+export type DialogProbe = { pid: number; dialogs: WinInfo[]; unread?: number[] } | { pid: number; unavailable: string };
 
-/** The text appended to a timeout or launch failure. Empty when there is no Workbench PID to report on. */
 export function formatDialogs(list: DialogProbe[]): string {
   const lines: string[] = [];
   let open = false;
@@ -147,16 +135,18 @@ export function formatDialogs(list: DialogProbe[]): string {
       open = true;
       lines.push(`Workbench PID ${p.pid} has a dialog open, which blocks every NET API call:`);
       for (const w of p.dialogs) {
-        const text = dialogText(w);
-        lines.push(`- "${w.text}" (${w.cls})${text ? `: "${text}"` : ""}${w.buttons?.some(Boolean) ? ` buttons: ${w.buttons.filter(Boolean).join(", ")}` : ""} [${dialogKind(w)}]`);
+        const native = (w.children ?? []).filter((c) => c.cls === "Button" && c.text).map((c) => c.text);
+        const buttons = w.buttons?.some(Boolean) ? w.buttons.filter(Boolean) : native;
+        const text = (w.children ?? []).filter((c) => c.cls !== "Button" || w.buttons?.some(Boolean)).map((c) => c.text).filter(Boolean).join(" | ").slice(0, 300);
+        lines.push(`- "${w.text}" (${w.cls})${text ? `: "${text}"` : ""}${buttons.length ? ` buttons: ${buttons.join(", ")}` : ""} [${dialogKind(w)}]`);
       }
     }
   }
+  for (const p of list) if ("dialogs" in p && p.unread?.length) lines.push(`${p.unread.length} window(s) of Workbench PID ${p.pid} could not be read as its own; they may be dialogs.`);
   if (open) lines.push("The call may still run once the dialog is closed. Check the state before repeating it.");
   return lines.join("\n");
 }
 
-/** Handle of the "&Ignore" button when `win` is the leak assert box, else undefined. Exact matches only. */
 export function leakAssertButton(win: WinInfo): number | undefined {
   if (win.cls !== "#32770" || !win.visible) return undefined;
   const kids = win.children ?? [];
@@ -164,20 +154,6 @@ export function leakAssertButton(win: WinInfo): number | undefined {
   return kids.find((c) => c.cls === "Button" && c.text === "&Ignore")?.hwnd;
 }
 
-/** `key: value` lines of WORKBENCH_LOCK.txt; the first of each key wins. */
-export function parseLock(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const m of text.matchAll(/^([a-z]+):[ \t]*(.*?)[ \t]*$/gim)) out[m[1].toLowerCase()] ??= m[2];
-  return out;
-}
-
-/** True only when the lock's `session:` line names this session; an `owner:` line alone is a person's hold, never ours (review B1). */
-export function lockHeldBy(lockText: string | undefined, who: { session?: string }): boolean {
-  const l = parseLock(lockText ?? "");
-  return !!l.session && l.session === who.session;
-}
-
-/** PID listening on `port` in `netstat -ano` output. The state word is localized, so a listener is the row whose foreign address is the empty one; the PID is the last number on the row. */
 export function portOwner(netstat: string, port: number): number | undefined {
   const m = netstat.match(new RegExp(`^[ \\t]*TCP[ \\t]+\\S+:${port}[ \\t]+(?:0\\.0\\.0\\.0:0|\\[::\\]:0|\\*:\\*)[ \\t]+[^\\r\\n]*?(\\d+)[ \\t]*$`, "m"));
   return m ? Number(m[1]) : undefined;
@@ -185,10 +161,8 @@ export function portOwner(netstat: string, port: number): number | undefined {
 
 export type UnsavedWorld = { state: "unsaved"; world: string } | { state: "clean" } | { state: "unknown" };
 
-/** The World Editor title Workbench 1.9.0.37 shows with unsaved changes: `World Editor - <addon>/<path>.ent*` (B-089 T1). Other windows and a `*` elsewhere do not count. */
 const UNSAVED_TITLE = /^World Editor - (.+)\*$/;
 
-/** Unsaved state from the window titles of one Workbench. No window at all is "unknown" (the owner may run in another Windows session); the titles are data, only compared. */
 export function unsavedWorld(wins: { text: string }[]): UnsavedWorld {
   if (wins.length === 0) return { state: "unknown" };
   for (const w of wins) {
@@ -198,42 +172,30 @@ export function unsavedWorld(wins: { text: string }[]): UnsavedWorld {
   return { state: "clean" };
 }
 
-export type WatchStateName = "ok" | "busy" | "blocked_dialog" | "not_responding" | "stalled" | "exited" | "crashed";
+export type WatchStateName = "unknown" | "ok" | "busy" | "blocked_dialog" | "not_responding" | "stalled" | "exited" | "crashed";
 export type Dismiss = "owned" | "watched" | "never";
 
 export interface Signals {
   now: number;
   alive: boolean;
-  /** Visible dialog box of the PID and when it was first seen. */
   dialog?: { hwnd: number; kind: "leak_assert" | "script_authorization" | "other"; since: number; button?: number };
-  /** Main window has reported IsHungAppWindow continuously since. */
   hungSince?: number;
-  /** Last "Application hangs" line or FREEZE_*.mdmp. */
   hangAt?: number;
-  /** crash.log mtime and its parsed entry. */
   crash?: { at: number; reason?: string; assert: boolean };
   dumpAt?: number;
   reloadOpenSince?: number;
   lastLogAt?: number;
   shutdownSeen?: boolean;
-  /** hwnd already clicked, so a slow dialog is not clicked twice. */
   clicked?: number;
 }
 
 export interface Ctx {
   owned: boolean;
   dismiss: Dismiss;
-  autoRecover: boolean;
-  lockHeld: boolean;
-  recoverAfterMs: number;
-  /** When the current not_responding or stalled spell began. */
-  badSince?: number;
-  recovered?: boolean;
 }
 
-export type Action = { type: "click"; hwnd: number; button: number } | { type: "recover" };
+export type Action = { type: "click"; hwnd: number; button: number };
 
-/** State and actions per PX-N5 sections 3.3 and 3.4. Only one click (Ignore on the leak assert) and one recovery exist. */
 export function decide(s: Signals, ctx: Ctx): { state: WatchStateName; kind?: string; actions: Action[] } {
   if (!s.alive) {
     const fresh = (t?: number) => t !== undefined && t >= (s.lastLogAt ?? 0) - 2000;
@@ -246,7 +208,6 @@ export function decide(s: Signals, ctx: Ctx): { state: WatchStateName; kind?: st
   if (d?.kind === "leak_assert" && d.button && s.now - d.since >= 5000 && s.clicked !== d.hwnd && mayClick) {
     actions.push({ type: "click", hwnd: d.hwnd, button: d.button });
   }
-  // An assert writes crash.log at once; it stays blocked until Workbench logs again.
   const crashBlocks = !!s.crash?.assert && s.crash.at >= (s.lastLogAt ?? 0) - 2000;
   if ((d && s.now - d.since >= 10_000) || crashBlocks) {
     const leak = d?.kind === "leak_assert" || (!d && !!s.crash?.reason?.includes("Resources are leaking"));
@@ -260,67 +221,47 @@ export function decide(s: Signals, ctx: Ctx): { state: WatchStateName; kind?: st
   } else if (s.reloadOpenSince !== undefined) {
     state = "busy";
   }
-  if (
-    (state === "not_responding" || state === "stalled") &&
-    ctx.owned && ctx.autoRecover && ctx.lockHeld && !ctx.recovered &&
-    ctx.badSince !== undefined && s.now - ctx.badSince >= ctx.recoverAfterMs
-  ) {
-    actions.push({ type: "recover" });
-  }
   return { state, actions };
 }
 
-// --- Script Authorization (F2.8-AUTH) ---
-
-/** What the dialog says: the script (addon-relative path, no addon name), its line and the method it wants to call. */
 export interface AuthDialog {
   script: string;
   line: number;
   method: string;
 }
 
-/** The dialog's one UIA Text, with its two line breaks: "Allow script '<path>:<line>' / to access potentially dangerous / method '<Class.Method>'?". */
 export function parseAuthDialog(text: string): AuthDialog | undefined {
   const m = text.trim().match(/^Allow script '(.+):(\d+)'\s+to access potentially dangerous\s+method '([\w.]+)'\?$/);
   return m ? { script: m[1], line: Number(m[2]), method: m[3] } : undefined;
 }
 
-/** The Text elements of a dialog window, one per line. */
 export const authText = (w: WinInfo) => (w.children ?? []).filter((c) => c.cls === "Text").map((c) => c.text).join("\n");
 
-/** The dialog a window shows: the first of its Text elements that reads as the request (the real dialog has one; stand-ins may list button labels as Text too). */
 export const parseAuthWindow = (w: WinInfo) => (w.children ?? []).filter((c) => c.cls === "Text").map((c) => parseAuthDialog(c.text)).find((p) => !!p);
 
-/** FNV-1a over UTF-16 code units, so ANSWER_SCRIPT can recompute it from an integer argument and know the text did not change. */
 export function textHash(text: string): number {
   let h = 2166136261;
   for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
   return h;
 }
 
-/** Calls that start a program. The dialog does not show the command line, so these are never answered by the default rules. */
 export const PROGRAM_METHODS = ["Workbench.RunCmd", "Workbench.RunProcess"];
 
 export type AuthChoice = "yes" | "no" | "yes_to_all" | "report";
 
 export interface AuthInput {
   mode: AuthMode;
-  /** The PID is inside the per-watch authorizeScripts scope (owned, watched or never). */
   inScope: boolean;
   parsed?: AuthDialog;
-  /** The script is in an addon the Workbench loaded; undefined when that set could not be read. */
   inLoadSet?: boolean;
-  /** Automatic presses on this script line and method in the last 60 s. */
   presses: number;
 }
 
 export const AUTH_LOOP_LIMIT = 3;
 export const AUTH_LOOP_WINDOW_MS = 60_000;
 
-/** Press times inside the loop window. */
 export const recentPresses = (times: number[] | undefined, now: number) => (times ?? []).filter((t) => now - t < AUTH_LOOP_WINDOW_MS).length;
 
-/** What to do with one Script Authorization dialog. `report` leaves it open for the agent or the user. */
 export function decideAuth(a: AuthInput): { choice: AuthChoice; reason: string } {
   if (a.mode === "off") return { choice: "report", reason: "ENFUSION_SCRIPT_AUTH is off" };
   if (!a.inScope) return { choice: "report", reason: "this Workbench is outside the authorizeScripts scope" };
@@ -333,12 +274,10 @@ export function decideAuth(a: AuthInput): { choice: AuthChoice; reason: string }
   return { choice: "yes", reason: "a script in a loaded addon" };
 }
 
-/** The first string literal argument of the Workbench.RunCmd or RunProcess call at `line` (1-based, or in the next two lines), or undefined when the command is not a plain literal. */
 export function programCommand(source: string, line: number, method: string): string | undefined {
   const lines = source.split(/\r?\n/);
   const window = lines.slice(Math.max(0, line - 1), line + 2).join("\n");
   const m = window.match(new RegExp(`${method.replace(".", "\\.")}\\s*\\(\\s*"((?:[^"\\\\]|\\\\.)*)"\\s*([,)+]?)`));
-  // A literal followed by + is joined with something built at run time
   if (!m || m[2] === "+") return undefined;
   return m[1].replace(/\\(["\\])/g, "$1");
 }
@@ -351,9 +290,7 @@ export interface AuthLog {
   addon?: string;
   mode: AuthMode;
   reason: string;
-  /** Answered by a wb_watch answer call, not by the watchdog. */
   explicit?: boolean;
-  /** Program-run dialogs: the command read from the source line, or undefined when it is not readable. */
   command?: string;
   git?: string;
   edds?: number;
@@ -361,10 +298,8 @@ export interface AuthLog {
 
 const CHOICE_LABEL: Record<AuthChoice, string> = { yes: "YES", no: "NO", yes_to_all: "YES TO ALL", report: "LEFT OPEN" };
 
-/** Text that came from a script or a dialog is data in one short line: no line breaks, at most 200 characters. */
 const clip = (s: string) => s.replace(/\s+/g, " ").slice(0, 200);
 
-/** The one line for the lock file, the next tool result and the report. */
 export function authLine(e: AuthLog): string {
   const p = e.parsed;
   const what = p ? `script '${clip(p.script)}:${p.line}' (${clip(e.addon ?? "not in a loaded addon")}) method '${p.method}'` : "script (unreadable) method (unreadable)";
@@ -376,10 +311,8 @@ export function authLine(e: AuthLog): string {
   );
 }
 
-/** The log files that describe a crash: crash.log, any .mdmp, console.log, error.log, script.log. */
 const CRASH_NAMES = ["crash.log", "console.log", "error.log", "script.log"];
 
-/** Which of the folder's files to copy after a crash, and which of the expected ones are not there. */
 export function crashFiles(names: string[]): { copy: string[]; missing: string[] } {
   const lower = new Map(names.map((n) => [n.toLowerCase(), n]));
   const dumps = names.filter((n) => /\.mdmp$/i.test(n));
@@ -395,11 +328,9 @@ export interface CrashLog {
   dir?: string;
   copied: { name: string; size: number }[];
   missing: string[];
-  /** CrashReporter processes whose parent is the crashed Workbench: ended, or not ended with the reason. */
   reporters: { pid: number; ended: boolean; why?: string }[];
 }
 
-/** The one line for the lock file, the next tool result and the report. */
 export function crashLine(e: CrashLog): string {
   const files = e.copied.length ? ` (${e.copied.map((f) => `${f.name} ${f.size} bytes`).join(", ")})` : "";
   const missing = e.missing.length ? ` missing ${e.missing.join(", ")}` : "";

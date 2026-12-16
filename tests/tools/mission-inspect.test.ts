@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { rmSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerMissionInspect } from "../../src/tools/mission-inspect.js";
 import { makeProjects, write } from "../coalition/fixture.js";
+import { CRF_GUID } from "../../src/utils/coalition-paths.js";
 
 type Handler = (p: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }>;
 let fx: ReturnType<typeof makeProjects>;
@@ -20,10 +21,25 @@ const call = async (p: Record<string, unknown>) => {
 };
 
 describe("mission_inspect", () => {
+  it.each([
+    ["relative", "Worlds/Test/Author_TVT_Fixture.ent"],
+    ["{GUID}path", "{1234567890ABCDEF}Worlds/Test/Author_TVT_Fixture.ent"],
+    ["$Addon:path", "$CRF:Worlds/Test/Author_TVT_Fixture.ent"],
+    ["$GUID:path", `$${CRF_GUID}:Worlds/Test/Author_TVT_Fixture.ent`],
+  ])("takes the world as %s", async (_form, world) => {
+    const r = await call({ world });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("# Mission Author_TVT_Fixture");
+  });
+
+  it("takes the world as an absolute path", async () => {
+    expect((await call({ world: fx.world })).text).toContain("# Mission Author_TVT_Fixture");
+  });
+
   it("renders the side table with a safestart warning", async () => {
     const { text, isError } = await call({ sections: ["sides"] });
     expect(isError).toBe(false);
-    expect(text.split("\n").slice(1, 3)).toEqual([`CRF: clone unknown (${fx.crf})`, `Lobby: clone unknown (${fx.lobby})`]);
+    expect(text.split("\n").slice(1, 3)).toEqual([`CRF: trusted clone not a git checkout (${fx.crf})`, `Lobby: trusted clone not a git checkout (${fx.lobby})`]);
     expect(text).toContain("| Item | BLUFOR | OPFOR | INDFOR |");
     expect(text).toContain("| Slots (groups) | 3 (1) | 1 (1) | 2 (1) |");
     expect(text).toContain("| Spawn points | 1 | 2 | 0 |");
@@ -57,12 +73,12 @@ describe("mission_inspect", () => {
     expect(text).not.toContain("mission .conf files point");
   });
 
-  it("names the guide's COAL_ replacement when CRF has it, says when it does not, and lists off-list props (D-039)", async () => {
+  it("names the guide's COAL_ replacement when CRF has it, says when it does not, and lists off-list props", async () => {
     const { text } = await call({ sections: ["rules"] });
     expect(text).toContain(
       "- warning: Vanilla composition on the guide's avoid list (suspected server crashes): Prefabs/Compositions/Slotted/SlotRoadLarge/Barricade_L_US_01.et; use Prefabs/Compositions/Slotted/SlotRoadLarge/COAL_Barricade_L_US_Green_01.et"
     );
-    expect(text).toContain(`Helipad_L_US_01.et x2; the guide's replacement for it was not found in CRF clone unknown (${fx.crf}) or the game files`);
+    expect(text).toContain("Helipad_L_US_01.et x2; the guide's replacement for it was not found in the CRF copy or the game files");
     expect(text).toContain("- info: PROPS compositions on neither the guide's safe list nor its avoid list: Prefabs/Compositions/Slotted/SlotFlatSmall/SandbagPosition_S_US_01.et");
   });
 
@@ -129,10 +145,26 @@ describe("mission_inspect", () => {
     expect(await call({ world: resolve("/", "Windows", "x.ent") })).toMatchObject({ isError: true, text: expect.stringContaining("inside the project path") });
   });
 
+  it("reads a $Addon: world of the selected CRF copy when the addon is named by its gproj ID", async () => {
+    const gproj = resolve(fx.crf, "addon.gproj");
+    write(fx.crf, "addon.gproj", `GameProject {\n ID "COALITIONFramework"\n GUID "${CRF_GUID}"\n}\n`);
+    try {
+      const r = await call({ world: "$COALITIONFramework:Worlds/Test/Author_TVT_Fixture.ent" });
+      expect(r.isError).toBe(false);
+      expect(r.text).toContain("# Mission Author_TVT_Fixture");
+    } finally {
+      rmSync(gproj, { force: true });
+    }
+  });
+
+  it("does not leave the CRF copy for a missing $Addon: world of CRF", async () => {
+    expect((await call({ world: "$CRF:Worlds/Test/Nope.ent" })).text).toMatch(/^World not found: Worlds\/Test\/Nope\.ent is not in CRF /);
+  });
+
   it("names the CRF copy searched when a relative world is missing", async () => {
     expect(await call({ world: "Worlds/Test/Nope.ent" })).toMatchObject({
       isError: true,
-      text: `World not found: Worlds/Test/Nope.ent is not in CRF clone unknown (${fx.crf}) nor under ${fx.root}.`,
+      text: `World not found: Worlds/Test/Nope.ent is not in CRF trusted clone not a git checkout (${fx.crf}) nor under ${fx.root}.\nCRF: trusted clone not a git checkout (${fx.crf}). Lobby: trusted clone not a git checkout (${fx.lobby})`,
     });
   });
 });

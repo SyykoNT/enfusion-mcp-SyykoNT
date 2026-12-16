@@ -4,21 +4,10 @@ import { logger } from "../utils/logger.js";
 import type { PrefabRecipe, RecipeVariant, RecipeOverrideComponent } from "./recipe.js";
 import { loadConfig } from "../config.js";
 
-/**
- * RecipeLoader - Loads, validates, caches, and merges prefab recipes.
- *
- * Recipes are loaded from JSON files in the data/recipes/ directory.
- * The loader lazily reads and caches them, validates against schema,
- * and merges variant overrides on demand.
- */
 export class RecipeLoader {
   private cache: Map<string, PrefabRecipe> = new Map();
   private loaded = false;
 
-  /**
-   * Get a recipe by ID, optionally applying a variant override.
-   * Throws if recipe or variant does not exist.
-   */
   getRecipe(id: string, variant?: string): PrefabRecipe {
     this.ensureLoaded();
 
@@ -33,7 +22,6 @@ export class RecipeLoader {
       return structuredClone(recipe);
     }
 
-    // Find the variant and merge its overrides
     const variantDef = recipe.variants?.find((v) => v.name === variant);
     if (!variantDef) {
       throw new Error(
@@ -44,9 +32,6 @@ export class RecipeLoader {
     return this.mergeVariant(recipe, variantDef);
   }
 
-  /**
-   * List all available recipe IDs and their variants for discovery/help.
-   */
   listRecipes(): { id: string; name: string; variants: string[] }[] {
     this.ensureLoaded();
     return Array.from(this.cache.values()).map((recipe) => ({
@@ -56,13 +41,9 @@ export class RecipeLoader {
     }));
   }
 
-  /**
-   * Ensure recipes are loaded and cached.
-   */
   private ensureLoaded(): void {
     if (this.loaded) return;
 
-    // Expected recipe file names
     const recipeIds = [
       "firearm",
       "attachment",
@@ -101,7 +82,6 @@ export class RecipeLoader {
         const raw = readFileSync(path, "utf-8");
         const recipe = JSON.parse(raw) as PrefabRecipe;
 
-        // Validate schema at runtime
         this.validateRecipe(recipe);
         this.cache.set(id, recipe);
         logger.debug(`Loaded recipe: ${id}`);
@@ -119,9 +99,6 @@ export class RecipeLoader {
     this.loaded = true;
   }
 
-  /**
-   * Validate that a recipe matches the expected schema.
-   */
   private validateRecipe(recipe: PrefabRecipe): void {
     if (!recipe.id || typeof recipe.id !== "string")
       throw new Error("Recipe missing or invalid id");
@@ -140,7 +117,6 @@ export class RecipeLoader {
     if (!Array.isArray(recipe.postCreateNotes))
       throw new Error("Recipe missing or invalid postCreateNotes");
 
-    // Validate override components
     for (const comp of recipe.overrideComponents) {
       if (!comp.type || typeof comp.type !== "string")
         throw new Error("Override component missing or invalid type");
@@ -148,7 +124,6 @@ export class RecipeLoader {
         throw new Error("Override component properties must be an object");
     }
 
-    // Validate variants if present
     if (recipe.variants) {
       if (!Array.isArray(recipe.variants))
         throw new Error("Variants must be an array");
@@ -161,9 +136,6 @@ export class RecipeLoader {
     }
   }
 
-  /**
-   * Merge a variant's overrides into the base recipe.
-   */
   private mergeVariant(base: PrefabRecipe, variant: RecipeVariant): PrefabRecipe {
     const merged = structuredClone(base);
 
@@ -187,5 +159,4 @@ export class RecipeLoader {
   }
 }
 
-// Singleton instance
 export const recipeLoader = new RecipeLoader();

@@ -8,21 +8,14 @@ export type ScriptType =
   | "basic";
 
 export interface ScriptOptions {
-  /** Full class name including prefix (e.g., "TAG_MyComponent") */
   className: string;
-  /** Script template type */
   scriptType: ScriptType;
-  /** Parent class to extend (uses default per type if omitted) */
   parentClass?: string;
-  /** Method names to generate stubs for */
   methods?: string[];
-  /** Dynamically resolved methods from API index — overrides hardcoded defaults when no explicit methods given */
+  newMethods?: string[];
   dynamicMethods?: string[];
-  /** Description added as a comment at the top */
   description?: string;
-  /** (component, entity) Fields emitted as [Attribute("<default>", desc: "<desc>")] protected <type> <name>; */
   attributes?: ScriptAttribute[];
-  /** (component) One [RplProp] field with an authority-checked setter and its callback */
   replicated?: boolean;
 }
 
@@ -34,13 +27,13 @@ export interface ScriptAttribute {
 }
 
 const DEFAULT_PARENTS: Record<ScriptType, string> = {
-  modded: "", // must be provided
+  modded: "",
   component: "ScriptComponent",
   gamemode: "SCR_BaseGameMode",
   action: "ScriptedUserAction",
   entity: "GenericEntity",
-  manager: "", // static class, no parent
-  basic: "", // no parent
+  manager: "",
+  basic: "",
 };
 
 const COMPONENT_METHODS = [
@@ -107,20 +100,15 @@ const ENTITY_METHODS = [
   },
 ];
 
-/**
- * Generate an Enforce Script (.c) file from a template.
- */
 export function generateScript(opts: ScriptOptions): string {
   const parent = opts.parentClass || DEFAULT_PARENTS[opts.scriptType];
   const lines: string[] = [];
 
-  // Header comment
   if (opts.description) {
-    lines.push(`// ${opts.description}`);
+    for (const line of opts.description.split(/\r\n|\r|\n/)) lines.push(`// ${line}`);
     lines.push("");
   }
 
-  // Use dynamic methods as a fallback when no explicit methods given
   const effectiveMethods = opts.methods ?? opts.dynamicMethods;
 
   switch (opts.scriptType) {
@@ -147,7 +135,7 @@ export function generateScript(opts: ScriptOptions): string {
       break;
   }
 
-  lines.push(""); // trailing newline
+  lines.push("");
   return lines.join("\n");
 }
 
@@ -180,9 +168,14 @@ function generateModded(className: string, parent: string, methods?: string[]): 
   return lines;
 }
 
+function placeholderReturn(signature: string): string {
+  const type = signature.trim().replace(/^((static|protected|private|sealed)\s+)+/, "").split(/\s+/)[0];
+  const value = ({ void: "", int: "0", float: "0", bool: "false", string: '""', vector: "vector.Zero" } as Record<string, string>)[type] ?? "null";
+  return value ? `\n    return ${value};` : "";
+}
+
 function generateComponent(className: string, parent: string, methods?: string[], opts?: ScriptOptions): string[] {
   const lines: string[] = [];
-  // Enfusion requires a paired *Class definition for every ScriptComponent
   lines.push("[ComponentEditorProps(category: \"GameScripted\", description: \"\")]");
   lines.push(`class ${className}Class : ${parent}Class`);
   lines.push("{");
@@ -200,7 +193,7 @@ function generateComponent(className: string, parent: string, methods?: string[]
         const clean = stripOverride(m);
         return { signature: `override ${clean}`, body: `    // TODO: implement ${extractMethodName(clean)}` };
       })
-    : COMPONENT_METHODS);
+    : COMPONENT_METHODS).concat((opts?.newMethods ?? []).map((m) => ({ signature: m, body: `    // TODO: implement ${extractMethodName(m)}${placeholderReturn(m)}` })));
 
   for (const m of methodList) {
     lines.push(`  ${m.signature}`);
@@ -216,6 +209,10 @@ function generateComponent(className: string, parent: string, methods?: string[]
 
 function generateGamemode(className: string, parent: string, methods?: string[]): string[] {
   const lines: string[] = [];
+  lines.push(`class ${className}Class : ${parent}Class`);
+  lines.push("{");
+  lines.push("}");
+  lines.push("");
   lines.push(`class ${className} : ${parent}`);
   lines.push("{");
   lines.push("  // Member variables");
@@ -268,7 +265,6 @@ function generateAction(className: string, parent: string, methods?: string[]): 
 
 function generateEntity(className: string, parent: string, methods?: string[], opts?: ScriptOptions): string[] {
   const lines: string[] = [];
-  // Entities pair with a *Class definition, like components
   lines.push(`class ${className}Class : ${parent}Class`);
   lines.push("{");
   lines.push("}");
@@ -354,10 +350,6 @@ function generateBasic(className: string, parent: string, methods?: string[]): s
   return lines;
 }
 
-/**
- * A component's EOnInit/EOnFrame run only once its event mask is set (interfaceScriptComponent),
- * so OnPostInit sets one mask per event; OnPostInit is added when the method list lacks it.
- */
 function withEventMask(methods: { signature: string; body: string }[]): { signature: string; body: string }[] {
   const events = [["EOnInit", "INIT"], ["EOnFrame", "FRAME"]].filter(([n]) => methods.some((m) => extractMethodName(m.signature) === n));
   if (events.length === 0) return methods;
@@ -368,7 +360,6 @@ function withEventMask(methods: { signature: string; body: string }[]): { signat
   return methods.map((m) => (m === post ? { ...m, body: `${mask}\n${m.body}` } : m));
 }
 
-/** Escape a value for an Enforce string literal. */
 function quoted(s: string): string {
   return s.replace(/[\\"]/g, "\\$&");
 }
@@ -401,58 +392,38 @@ const REPLICATED_LINES = [
   "",
 ];
 
-/** Strip leading "override" keyword if already present */
 function stripOverride(sig: string): string {
   return sig.replace(/^\s*override\s+/, "");
 }
 
-/** "super.X(args);", with "return" when the method returns a value: "bool CanX()" → "return super.CanX();" */
 function superCall(sig: string, name: string, params: string): string {
-  // The API index writes a space before "(" ("void OnGameEnd ()").
   const returnType = sig.match(new RegExp(`(\\S+)\\s+${name}\\s*\\(`))?.[1];
   return `${returnType && returnType !== "void" ? "return " : ""}super.${name}(${params});`;
 }
 
-/** Extract the method name from a signature like "void OnInit(int x)" → "OnInit" */
 function extractMethodName(sig: string): string {
   const clean = stripOverride(sig);
   const match = clean.match(/(\w+)\s*\(/);
   return match ? match[1] : clean;
 }
 
-/** Extract parameter names from a signature for super forwarding.
- *  "void OnDamage(float damage, int type)" → "damage, type"
- *  "void OnInit()" → ""
- */
 function extractParamNames(sig: string): string {
   const match = sig.match(/\(([^)]*)\)/);
   if (!match || !match[1].trim()) return "";
   return match[1]
     .split(",")
     .map((p) => {
-      // Strip default value: "IEntity owner = null" → "IEntity owner"
       const withoutDefault = p.split("=")[0].trim();
-      // Take the last word as the param name
       const parts = withoutDefault.split(/\s+/);
       return parts[parts.length - 1];
     })
     .join(", ");
 }
 
-/**
- * Get the correct module subfolder for a script type.
- * Scripts must be in the right folder or they're silently ignored.
- */
 export function getScriptModuleFolder(scriptType: ScriptType): string {
-  // All standard mod scripts go in Scripts/Game/
-  // WorkbenchGame/ is only for editor plugins
-  // GameLib/ is for engine extensions (rare)
   return "Scripts/Game";
 }
 
-/**
- * Derive a filename from the class name.
- */
 export function getScriptFilename(className: string): string {
   return `${className}.c`;
 }

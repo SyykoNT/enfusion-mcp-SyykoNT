@@ -3,13 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveChassis, TYRE_MODEL_GROUPS } from "../../src/tuning-server/resolve-chassis.js";
 
-// Hand-written 1.9-shaped prefabs and confs with made-up numbers: the vanilla data tree.
 const VANILLA = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "vanilla");
 const P = "Prefabs/Vehicles/";
 const FRONT = "4D8B26DF957A8E1C";
 const REAR = "4D8B26DF8CF2F3D8";
 
-/** The vehicle's own .et, at a path that has no vanilla twin. */
 const leaf = (parent: string, body = "") => `Vehicle : "{ABCD0000AAAA0001}${P}${parent}" {\n${body}}\n`;
 const sim = (inner: string) =>
   ` components {\n  VehicleWheeledSimulation "{731B26FCA2F19855}" {\n   Simulation Wheeled "{4D8B26DEA5F25978}" {\n${inner}   }\n  }\n }\n`;
@@ -37,7 +35,6 @@ describe("TyreModel", () => {
     const g = resolve(leaf("Wheeled/Fix/Fix.et", own)).tyreModel!.groups;
     expect(g.top.NominalLoad).toEqual({ value: 4800, source: "own", file: `${P}Wheeled/Mod/Mod.et` });
     expect(g.Lateral.PCY1).toEqual({ value: 1.7, source: "own", file: `${P}Wheeled/Mod/Mod.et` });
-    // Not in the mod: the vehicle's conf, then the conf's parent, then the parent prefab's inline value.
     expect(g.top.NominalRadius).toEqual({ value: 0.37, source: "inherited", file: FIX_BASE });
     expect(g.Longitudinal.PCX1).toEqual({ value: 1.6, source: "inherited", file: `${P}Core/Configs/Pacejka/Pacejka2002_Fix.conf` });
     expect(g.Longitudinal.PDX2).toEqual({ value: -0.1, source: "inherited", file: `${P}Core/Configs/Pacejka/Pacejka2002_base.conf` });
@@ -75,8 +72,6 @@ describe("TyreModel", () => {
     const g = t.groups;
     expect(g.top.NominalLoad).toEqual({ value: 4600, source: "inherited", file: `${P}Wheeled/Fix/Fix_rally_base.et` });
     expect(g.Longitudinal.PDX1.value).toBe(0.885);
-    // Nearest first per key: the child's conf chain answers before the parent prefab's inline value
-    // and the parent's conf (PCX1 1.9 not 1.6; NominalRadius 0.38 not 0.37; PCY1 1.2 not 1.3).
     expect(g.Longitudinal.PCX1).toEqual({ value: 1.9, source: "inherited", file: `${P}Core/Configs/Pacejka/Pacejka2002_Rally.conf` });
     expect(g.top.NominalRadius.value).toBe(0.38);
     expect(g.Lateral.PCY1.value).toBe(1.2);
@@ -121,7 +116,6 @@ describe("axles", () => {
   it("lets an override copy see the vanilla leaf at its path before the leaf's parents", () => {
     const shadow = `${P}Wheeled/Fix/Fix_shadow.et`;
     const r = resolveChassis({ modText: leaf("Wheeled/Fix/Fix_base.et"), relPath: shadow, extractedPath: VANILLA });
-    // Fix_shadow.et says 0.55; its parent Fix_base.et says 0.4.
     expect(r.aerodynamics.DragCoefficient).toEqual({ value: 0.55, source: "inherited", file: shadow });
   });
 
@@ -141,12 +135,10 @@ describe("axles", () => {
     const r = resolve(mod);
     expect(r.axles).toHaveLength(2);
     const [front, rear] = r.axles;
-    // The rally parent gave the rear Steering a different block ID than Fix_base: one steering, the nearest ID.
     expect(rear.steering.id).toBe("BBBB000000000002");
     expect(rear.steering.fields.SteeringRatio).toEqual({ value: 20, source: "inherited", file: `${P}Wheeled/Fix/Fix_rally_base.et` });
     expect(front.steering.id).toBe("AAAA000000000001");
     expect(front.steering.fields.SteeringRatio.value).toBe(15);
-    // The tyre switches its conf: own inline first, then the child's conf chain before the parent's.
     expect(rear.tyre.fields.RollingDrag).toEqual({ value: 0.3, source: "own", file: `${P}Wheeled/Mod/Mod.et` });
     expect(rear.tyre.fields.LateralFriction.value).toBe(1.4);
     expect(rear.tyre.fields.LongitudinalFriction).toEqual({ value: 1.6, source: "inherited", file: `${P}Core/Configs/Tyre/Tyre_Rally.conf` });
@@ -209,9 +201,7 @@ describe("gearbox and append arrays", () => {
     );
     const r = resolve(mod);
     expect(r.gearbox.reverse).toEqual({ value: 5, source: "own", file: `${P}Wheeled/Mod/Mod.et` });
-    // The appended entries are flagged, the base list is still the conf's.
     expect(r.gearbox.forward).toMatchObject({ value: [3.9, 2.2, 1.3, 0.9], appended: true });
-    // The blocks after the array are still found.
     expect(r.axles[1].steering.fields.SteeringRatio).toEqual({ value: 21, source: "own", file: `${P}Wheeled/Mod/Mod.et` });
     expect(r.axles).toHaveLength(2);
   });

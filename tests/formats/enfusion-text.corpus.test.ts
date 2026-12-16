@@ -5,12 +5,9 @@ import { parseAll, serializeAll, type EnfusionNode } from "../../src/formats/enf
 import { buildDelta, mergeOverride } from "../../src/formats/config-override.js";
 import { PakVirtualFS } from "../../src/pak/vfs.js";
 
-// Read-only round trip over real files. Runs only when ENFUSION_CORPUS_DIRS lists addon folders
-// (";"-separated); the vanilla paks are added when the game is installed. Nothing is written.
 const DIRS = (process.env.ENFUSION_CORPUS_DIRS ?? "").split(";").filter(Boolean);
 const GAME = "C:/Program Files (x86)/Steam/steamapps/common/Arma Reforger";
 const EXTS = new Set([".et", ".conf", ".ct", ".layer", ".ent", ".gproj", ".meta", ".acp", ".layout", ".agf", ".agr", ".ast", ".asi", ".aw"]);
-// Known malformed files may throw: a stray brace, the legacy graph format, unescaped quotes
 const MAY_THROW = [
   "Prefabs/Structures/Rush/CRF_Rush_MCOM_NoNet.et",
   "Assets/Weapons/Handguns/workspaces/pistol_graphs.agr",
@@ -19,7 +16,6 @@ const MAY_THROW = [
 ];
 
 const norm = (s: string) => s.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\s+$/, "");
-// Independent of the module's tokenizer: strings (only \" escaped), braces and colons, bare words
 const tokens = (s: string) => JSON.stringify(s.match(/"(?:\\"|[^"])*"|[{}:]|[^\s"{}:]+/g) ?? []);
 
 function* walk(dir: string, root = dir): Generator<[string, string]> {
@@ -54,7 +50,6 @@ function roundTrip(label: string, files: Iterable<[string, string]>) {
     const out = serializeAll(nodes);
     if (norm(out) === norm(text)) {
       r.identical++;
-      // An override merge with nothing to change must give the file back byte for byte
       if (nodes.length === 1 && (ext === ".conf" || ext === ".et") && mergeOverride(text, buildDelta(nodes[0], []).delta) !== text) r.mergeChanged.push(path);
     } else if (tokens(out) === tokens(text)) r.tokenEqual.push(path);
     else r.changed.push(path);

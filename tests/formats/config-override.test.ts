@@ -1,10 +1,10 @@
 import { describe, it, expect } from "vitest";
+import { toEdit } from "../../src/tools/config-override.js";
 import { parse, createNode } from "../../src/formats/enfusion-text.js";
 import {
   resolveEffective, buildDelta, mergeNode, mergeOverride, overrideMeta, worldMeta, flatten, lookup, scaleNumber, type MergeEvent,
 } from "../../src/formats/config-override.js";
 
-// Trimmed from Configs/Campaign/XPRewards.conf and CampaignXPRewards.conf (Arma Reforger 1.8)
 const files: Record<string, string> = {
   "Configs/Campaign/XPRewards.conf": `SCR_XPRewardList {
  m_aRewardList {
@@ -34,7 +34,6 @@ describe("config override engine", () => {
     expect(eff.chain).toEqual(["Configs/Campaign/CampaignXPRewards.conf", "Configs/Campaign/XPRewards.conf"]);
     const objs = flatten(eff.root).filter((o) => o.node.id);
     expect(objs.map((o) => [lookup(o, "m_eRewardID"), o.props.m_iRewardXP])).toEqual([["ENEMY_KILL", "20"], ["SUICIDE", "-40"]]);
-    // header of the overridden file is kept
     expect(eff.root.inheritance).toBe("{E6FC4537B53EA00B}Configs/Campaign/XPRewards.conf");
   });
 
@@ -42,7 +41,7 @@ describe("config override engine", () => {
     const eff = resolveEffective(read, "Configs/Campaign/CampaignXPRewards.conf")!;
     const { delta, changes } = buildDelta(eff.root, [
       { match: (o) => lookup(o, "m_eRewardID") === "ENEMY_KILL", property: "m_iRewardXP", value: "100" },
-      { match: (o) => lookup(o, "m_eRewardID") === "SUICIDE", property: "m_iRewardXP", value: "-40" }, // unchanged
+      { match: (o) => lookup(o, "m_eRewardID") === "SUICIDE", property: "m_iRewardXP", value: "-40" },
     ]);
     expect(changes).toEqual([{ object: expect.stringContaining("ENEMY_KILL"), property: "m_iRewardXP", from: "20", to: "100" }]);
     const tree = parse(mergeOverride(null, delta));
@@ -52,6 +51,12 @@ describe("config override engine", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0].id).toBe("{51BC713E81C18CF3}");
     expect(entries[0].properties).toMatchObject([{ key: "m_iRewardXP", value: "100" }]);
+  });
+
+  it("matches a caller's where regex through the worker batch", () => {
+    const eff = resolveEffective(read, "Configs/Campaign/CampaignXPRewards.conf")!;
+    const { changes } = buildDelta(eff.root, [toEdit({ where: { m_eRewardID: "^enemy_kill$" }, property: "m_iRewardXP", value: "100" })]);
+    expect(changes.map((c) => c.to)).toEqual(["100"]);
   });
 
   it("keeps earlier edits when merging into an existing override", () => {
@@ -126,6 +131,34 @@ describe("config override engine", () => {
       { kind: "typeChange", path: "components/{5222CB01D5B9A306}", from: "SCR_UniversalInventoryStorageComponent", to: "InventoryItemComponent" },
       { kind: "set", path: "components/{5222CB01D5B9A306}/Attributes", key: "ItemVolume", value: "2000" },
     ]);
+  });
+
+  it("empties a value list that a child sets to {} without +", () => {
+    const base = parse(`SoundComponent "{AAAAAAAAAAAAAAAA}" {\n Filenames {\n  "Sounds/Day.acp"\n }\n}\n`);
+    const over = parse(`SoundComponent "{AAAAAAAAAAAAAAAA}" {\n Filenames {\n }\n}\n`);
+    const kept = parse(`SoundComponent "{AAAAAAAAAAAAAAAA}" {\n Volume 2\n}\n`);
+    const filenames = (n: ReturnType<typeof parse>) => n.children.find((c) => c.type === "Filenames")?.values;
+    expect(filenames(mergeNode(base, over))).toEqual([]);
+    expect(filenames(mergeNode(base, kept))).toEqual(["Sounds/Day.acp"]);
+  });
+
+  it("keeps sibling objects of one class that a file lists, and matches child entities by ID", () => {
+    const base = parse('E {\n {\n  G {\n   ID "A1"\n  }\n }\n}');
+    const over = parse('E {\n {\n  G {\n   ID "A2"\n  }\n  G {\n   ID "A3"\n  }\n }\n m_L {\n  I {\n   v 1\n  }\n  I {\n   v 2\n  }\n }\n}');
+    const out = mergeNode(base, over);
+    expect(out.children[0].children.map((c) => c.properties[0].value)).toEqual(["A1", "A2", "A3"]);
+    expect(out.children[1].children.map((c) => c.properties[0].value)).toEqual(["1", "2"]);
+  });
+
+  it("writes one child entity path for two edits beneath it, and merges it into an existing override", () => {
+    const eff = parse('E {\n {\n  G {\n   ID "A1A1A1A1A1A1A1A1"\n   components {\n    L "{BBBBBBBBBBBBBBBB}" {\n     Intensity 1\n     Radius 2\n    }\n   }\n  }\n }\n}');
+    const edit = (property: string, value: string) => ({ match: (o: { node: { id?: string } }) => o.node.id === "{BBBBBBBBBBBBBBBB}", property, value });
+    const { delta } = buildDelta(eff, [edit("Intensity", "5"), edit("Radius", "6")]);
+    expect(delta.children[0].children).toHaveLength(1);
+    const merged = parse(mergeOverride('E {\n {\n  G {\n   ID "A1A1A1A1A1A1A1A1"\n   components {\n    L "{BBBBBBBBBBBBBBBB}" {\n     Intensity 1\n    }\n   }\n  }\n }\n}\n', delta));
+    expect(merged.children[0].children).toHaveLength(1);
+    const light = merged.children[0].children[0].children[0].children[0];
+    expect(light.properties.map((p) => [p.key, p.value])).toEqual([["Intensity", "5"], ["Radius", "6"]]);
   });
 
   it("gives the same tree with and without an event callback", () => {

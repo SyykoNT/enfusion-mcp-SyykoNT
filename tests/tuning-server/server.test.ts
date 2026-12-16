@@ -1,11 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { rmSync } from "../helpers/rm-tree.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { createTuningServer } from "../../src/tuning-server/server.js";
+import type { Config } from "../../src/config.js";
 import { VEHICLES_SUBPATH } from "../../src/tuning-server/discover.js";
+
+const config = { projectPath: tmpdir(), gamePath: join(tmpdir(), "no-game"), workbenchPath: join(tmpdir(), "no-tools") } as Config;
 
 const REL = "Prefabs/Vehicles/Wheeled/M151A2/M151A2.et";
 
@@ -49,9 +53,7 @@ describe("tuning server", () => {
     etPath = join(dir, "M151A2.et");
     writeFileSync(etPath, VEHICLE_ET);
 
-    // Writing is opt-in now: the server is a read-only view of Workbench by
-    // default, so the POST tests below exercise the explicitly-enabled path.
-    server = createTuningServer(addonDir, undefined, true);
+    server = createTuningServer(config, addonDir, undefined, true);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
@@ -75,7 +77,6 @@ describe("tuning server", () => {
     expect(await res.text()).toContain("export function fx0");
     const page = await (await fetch(`${baseUrl}/`)).text();
     expect(page).toContain('from "/mf2002.js"');
-    // Only that one file: no general static handler next to it.
     expect((await fetch(`${baseUrl}/tuner.html`)).status).toBe(404);
     expect((await fetch(`${baseUrl}/mf2002.d.ts`)).status).toBe(404);
   });
@@ -98,13 +99,12 @@ describe("tuning server", () => {
     expect(body.fields.MaxPower).toMatchObject({ value: 53, source: "own", file: REL });
     expect(body.fields.Steepness).toMatchObject({ value: 15, source: "own" });
     expect(body.fields.RpmRedline.value).toBe(4200);
-    // No TyreModel, axles or differentials anywhere in this fixture: empty, not an error.
     expect(body.chassis).toMatchObject({ tyreModel: null, axles: [], differentials: [] });
   });
 
   it("GET /api/vehicles/<rel> carries the 1.9 chassis: tyreModel, axles and differentials with sources", async () => {
     const vanilla = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "vanilla");
-    const own = createTuningServer(addonDir, vanilla);
+    const own = createTuningServer(config, addonDir, vanilla);
     await new Promise<void>((resolve) => own.listen(0, "127.0.0.1", resolve));
     try {
       const rel = "Prefabs/Vehicles/Wheeled/Fix/Fix.et";
@@ -131,20 +131,6 @@ describe("tuning server", () => {
   });
 
   it("GET rejects a path outside Prefabs/Vehicles before touching the filesystem", async () => {
-    // Neither a literal ".." nor a percent-encoded "%2e%2e" segment can ever
-    // reach isSafeVehicleRelPath at all: per the WHATWG URL spec, Node's own
-    // `new URL()` treats "%2e"/"%2E" as equivalent to a literal "." for
-    // dot-segment removal, so ANY attempt to traverse via ".." is eliminated
-    // by URL parsing itself before routing ever sees the request, confirmed
-    // by inspecting `new URL(...).pathname` directly for both forms. The
-    // guard's own `..`-rejection branch is still real and correct, it's
-    // exhaustively unit-tested directly against isSafeVehicleRelPath in
-    // tests/tuning-server/discover.test.ts, it's just unreachable through
-    // this specific HTTP route, which is a property of the routing, not a gap.
-    // What we CAN and must prove at the HTTP layer is that the guard actually
-    // runs before any filesystem access: a wrong-prefix path is guaranteed to
-    // survive URL parsing untouched, so a 400 (not a 404 from existsSync)
-    // proves the guard fired first.
     const res = await fetch(`${baseUrl}/api/vehicles/Scripts/Game/Escape.et`);
     expect(res.status).toBe(400);
     expect((await res.json()).message).toContain("Invalid");
@@ -173,7 +159,6 @@ describe("tuning server", () => {
   });
 
   it("POST rejects a path outside Prefabs/Vehicles before touching the filesystem", async () => {
-    // See the GET test above for why a wrong-prefix path is used instead of "..".
     const res = await fetch(`${baseUrl}/api/vehicles/Scripts/Game/Escape.et`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -234,7 +219,7 @@ describe("tuning server, read-only by default", () => {
     etPath = join(dir, "M151A2.et");
     writeFileSync(etPath, VEHICLE_ET);
 
-    server = createTuningServer(addonDir);
+    server = createTuningServer(config, addonDir);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
@@ -260,7 +245,6 @@ describe("tuning server, read-only by default", () => {
     expect(res.status).toBe(403);
     const { message } = await res.json();
     expect(message).toContain("read-only");
-    // The real switch (index.ts), not the retired ENFUSION_TUNING_ALLOW_WRITE.
     expect(message).toContain("ENFUSION_TUNING_READONLY");
     expect(message).not.toContain("ALLOW_WRITE");
     expect(readFileSync(etPath, "utf-8")).toBe(before);
@@ -283,7 +267,7 @@ describe("tuning server, Workbench notification after write", () => {
     writeFileSync(etPath, VEHICLE_ET);
 
     seen = [];
-    server = createTuningServer(addonDir, undefined, true, async (rel) => {
+    server = createTuningServer(config, addonDir, undefined, true, async (rel) => {
       seen.push(rel);
       return notifier(rel);
     });
@@ -316,8 +300,6 @@ describe("tuning server, Workbench notification after write", () => {
     };
     const res = await post();
     const body = await res.json();
-    // The bytes are on disk either way, an unreachable editor must not turn a
-    // completed write into a failed request.
     expect(res.status).toBe(200);
     expect(body.status).toBe("ok");
     expect(body.written).toEqual(["Engine.MaxPower"]);

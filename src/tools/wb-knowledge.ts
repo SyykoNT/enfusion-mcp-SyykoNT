@@ -3,10 +3,9 @@ import { z } from "zod";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { searchKb, getIndexSummary, getKbEntry } from "./kb-loader.js";
-import { takePart } from "../utils/paging.js";
+import { MAX_PAGE_CHARS, takePart } from "../utils/paging.js";
 
-/** Characters of KB text per answer, across all files: many MCP clients truncate results above about 50,000 characters. */
-const BUDGET = 30_000;
+const BUDGET = MAX_PAGE_CHARS;
 
 const KB_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -21,7 +20,7 @@ export function registerWbKnowledge(server: McpServer): void {
     "wb_knowledge",
     {
       description:
-        "Search the Arma Reforger modding knowledge base — distilled pattern files covering scripting, " +
+        "Search the knowledge base for modding Arma Reforger: patterns covering scripting, " +
         "audio, weapons, vehicles, AI, UI, game modes, animation, and all other modding domains. " +
         "Use this before writing EnforceScript code or setting up any Enfusion modding system. " +
         "Call with query='index' to see all available topics. One answer holds up to 30,000 chars; a file cut short " +
@@ -29,6 +28,7 @@ export function registerWbKnowledge(server: McpServer): void {
       inputSchema: {
         query: z
           .string()
+          .max(512)
           .optional()
           .describe(
             "Topic to look up (e.g. 'replication', 'weapon suppressor', 'scenario framework', 'audio signals'). Use 'index' to list all topics."
@@ -69,7 +69,6 @@ export function registerWbKnowledge(server: McpServer): void {
         };
       }
 
-      // Files in score order, each gets what is left of the budget
       let left = BUDGET;
       const parts = result.files.map((f) => {
         const part = takePart(f.content, 0, Math.max(0, left));

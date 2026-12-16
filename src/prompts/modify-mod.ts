@@ -35,25 +35,25 @@ Follow this workflow:
    - If it exists: this is a phased project. Read the plan carefully. It contains the full mod vision, what's been completed, what's pending, architecture notes, class prefixes, and file names. Use this as your primary context. If the user's task matches the next pending phase, execute that phase. If it's a different task, still respect the existing architecture.
    - If it doesn't exist: this is either a simple mod or one created before planning was added. Proceed normally.
 
-2. **Understand the project** — Use **project** (action='browse') and **project** (action='read') to explore:
+2. **Understand the project**: Use **project** (action='browse') and **project** (action='read') to explore:
    - Read the .gproj for addon name and dependencies
    - Read existing scripts, prefabs, configs, and layouts
    - Identify the class prefix convention in use
 
 3. **Research the API**: use the MCP tools first (they read .pak files and an offline wiki snapshot). If they disagree with the local Workbench API docs, the docs win. **asset_search** finds assets by name, **game_browse**/**game_read** list and read game files, **api_search** looks up classes and methods, **component_search** finds components by category or event handler, **wiki_search**/**wiki_read** search and read the wiki snapshot.
 
-   Use **api_search** to find relevant classes and methods. **CRITICAL: NEVER guess or assume Enfusion API method names.** The API is non-standard — methods that seem obvious often don't exist (e.g., \`HitZone.SetHealth()\`, \`IEntity.GetVelocity()\`). You MUST search every class you plan to call methods on and verify the methods exist in the search results — inherited methods from parent classes are included automatically, so one lookup is usually enough. Check the **Related Classes** section for sibling classes in the same API group. For enums/constants, use \`api_search(type: "enum")\` which detects enum-like constant classes. If a method isn't listed, it does not exist — find an alternative.
+   Use **api_search** to find relevant classes and methods. **CRITICAL: NEVER guess or assume Enfusion API method names.** The API is non-standard: methods that seem obvious often don't exist (e.g., \`HitZone.SetHealth()\`, \`IEntity.GetVelocity()\`). You MUST search every class you plan to call methods on and verify the methods exist in the search results: inherited methods from parent classes are included automatically, so one lookup is usually enough. Check the **Related Classes** section for sibling classes in the same API group. For enums/constants, use \`api_search(type: "enum")\` which detects enum-like constant classes. If a method isn't listed, it does not exist: find an alternative.
 
-4. **Plan the changes** — Determine what to modify, create, or remove. For phased projects, verify your plan aligns with the MODPLAN. Only use API methods verified via api_search.
+4. **Plan the changes**: Determine what to modify, create, or remove. For phased projects, verify your plan aligns with the MODPLAN. Only use API methods verified via api_search.
 
-5. **Implement** — Make all modifications:
+5. **Implement**: Make all modifications:
    - Existing files: **project** (action='read') then **project** (action='write')
    - New scripts: **script_create** (match existing prefix)
    - New prefabs: **prefab** (action='create')
    - New configs: **config_create**
    - New layouts: **layout_create**
 
-6. **Validate** — Use **mod** (action='validate') to check for issues.
+6. **Validate**: Use **mod** (action='validate') to check for issues.
 
 7. **Compile** (MANDATORY): **mod** (action='compile'): headless Workbench, errors reported as \`file:line\`.
    Fix and re-run until OK. mod compile refuses while a Workbench GUI is open unless force is set (two instances on one addon can crash the GUI one). Ask the user to close that Workbench, or wait.
@@ -65,7 +65,7 @@ Follow this workflow:
 9. If you used the live editor (**wb_launch** …), finish with **wb_close** and **wb_cleanup** (remove the handler
    scripts before publishing; NEVER skip).
 
-10. **Update the plan** — If a \`MODPLAN.md\` exists, use **project** (action='read') then **project** (action='write') to update it:
+10. **Update the plan**: If a \`MODPLAN.md\` exists, use **project** (action='read') then **project** (action='write') to update it:
    - Mark completed phases as \`COMPLETE\` with a list of files created/modified
    - Keep pending phases unchanged (unless the user asked to adjust them)
    - Add any new architecture notes or design decisions made during this session
@@ -74,7 +74,7 @@ Follow this workflow:
 11. Summarize what changed and how the mod works now.
 
 Enfusion rules:
-- NEVER guess API methods — if you didn't verify it via api_search, assume it doesn't exist
+- NEVER guess API methods: if you didn't verify it via api_search, assume it doesn't exist
 - Read existing code BEFORE modifying it. Understand what's there first.
 - Match existing code style, class prefix, and naming conventions.
 - All scripts go in Scripts/Game/ (other folders are silently ignored)

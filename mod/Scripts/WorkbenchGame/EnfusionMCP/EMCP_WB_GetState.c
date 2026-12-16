@@ -1,16 +1,7 @@
-/**
- * EMCP_WB_GetState.c - Full state snapshot handler
- *
- * Returns a comprehensive snapshot of the current Workbench/WorldEditor state.
- * No request parameters needed.
- * Called via NET API TCP protocol: APIFunc = "EMCP_WB_GetState"
- */
-
 class EMCP_WB_GetStateRequest : JsonApiStruct
 {
 	void EMCP_WB_GetStateRequest()
 	{
-		// No request parameters
 	}
 }
 
@@ -26,7 +17,6 @@ class EMCP_WB_GetStateResponse : JsonApiStruct
 	string boundsMin;
 	string boundsMax;
 
-	// Selected entity names
 	ref array<string> m_aSelectedNames;
 
 	void EMCP_WB_GetStateResponse()
@@ -90,7 +80,6 @@ class EMCP_WB_GetState : NetApiHandler
 			resp.mode = "game";
 			resp.message = "In game mode (WorldEditorAPI not available)";
 
-			// Still get terrain bounds from WorldEditor
 			vector bMin, bMax;
 			if (worldEditor.GetTerrainBounds(bMin, bMax))
 			{
@@ -109,14 +98,12 @@ class EMCP_WB_GetState : NetApiHandler
 			return resp;
 		}
 
-		// Edit mode - collect full state
 		resp.mode = "edit";
 		resp.entityCount = api.GetEditorEntityCount();
 		resp.selectedCount = api.GetSelectedEntitiesCount();
 		resp.currentSubScene = api.GetCurrentSubScene();
 		resp.isPrefabEditMode = worldEditor.IsPrefabEditMode();
 
-		// Terrain bounds
 		vector bMin, bMax;
 		if (worldEditor.GetTerrainBounds(bMin, bMax))
 		{
@@ -124,7 +111,6 @@ class EMCP_WB_GetState : NetApiHandler
 			resp.boundsMax = bMax[0].ToString() + " " + bMax[1].ToString() + " " + bMax[2].ToString();
 		}
 
-		// Selected entity names (cap at 50)
 		int maxSel = resp.selectedCount;
 		if (maxSel > 50)
 			maxSel = 50;

@@ -1,0 +1,42 @@
+[
+  {"name":"array","parents":[],"methods":[
+    {"name":"Count","returnType":"proto native int","signature":"proto native int Count ()","params":[]},
+    {"name":"Contains","returnType":"proto bool","signature":"proto bool Contains (T value)","params":[{"type":"T"}]},
+    {"name":"IsEmpty","returnType":"proto native bool","signature":"proto native bool IsEmpty ()","params":[],"description":"Returnstrue if the array size is 0, false otherwise."},
+    {"name":"RemoveOrdered","returnType":"proto native void","signature":"proto native void RemoveOrdered (int index)","params":[{"type":"int"}],"description":"Removes element from array, but retains all elements ordered. It's slower than Remove(). Parameters indexIndex of element to be removed."},
+    {"name":"Insert","returnType":"proto int","signature":"proto int Insert (T value)","params":[{"type":"T"}],"description":"Inserts element at the end of array. Parameters valueElement to be inserted. ReturnsPosition at which element is inserted."}
+  ]},
+  {"name":"map","parents":["Managed"],"methods":[
+    {"name":"Remove","returnType":"proto bool","signature":"proto bool Remove (TKey key)","params":[{"type":"TKey"}],"description":""},
+    {"name":"Count","returnType":"proto native int"},
+    {"name":"IsEmpty","returnType":"proto native bool","signature":"proto native bool IsEmpty ()","params":[],"description":"Returnstrue if the map size is 0, false otherwise."},
+    {"name":"GetElement","returnType":"proto TValue","signature":"proto TValue GetElement (int index)","params":[{"type":"int"}],"description":"Return the i-th element in the map. NoteThis operation is O(n) complexity. Use with care! Parameters indexThe position of the element in the map. ReturnsThe element on the i-th position."},
+    {"name":"Set","returnType":"proto void","signature":"proto void Set (TKey key, TValue value)","params":[{"type":"TKey"},{"type":"TValue"}],"description":"Sets value of element with given key. If element with given key does not exist, it is created. NoteCreating new elements is faster using Insert() function."},
+    {"name":"Insert","returnType":"proto bool","signature":"proto bool Insert (TKey key, TValue value)","params":[{"type":"TKey"},{"type":"TValue"}],"description":"Insert new element into map. Parameters keyKey of element to be inserted. valueData of element to be inserted."}
+  ]},
+  {"name":"set","parents":["Managed"],"methods":[{"name":"Count","returnType":"proto native int"}]},
+  {"name":"Class","parents":[],"staticMethods":[{"name":"Cast","returnType":"static proto Class","signature":"static proto Class Cast (Class from)","params":[{"type":"Class"}]}]},
+  {"name":"TypeName","parents":[],"methods":[{"name":"IsInherited","returnType":"proto external bool"}]},
+  {"name":"ChimeraCharacter","parents":["GameEntity"]},
+  {"name":"GameEntity","parents":["BaseGameEntity"]},
+  {"name":"BaseGameEntity","parents":[]},
+  {"name":"ArmaReforgerScripted","parents":["ChimeraGame"],"methods":[{"name":"GetCallqueue","returnType":"ScriptCallQueue","signature":"ScriptCallQueue GetCallqueue ()","params":[]}]},
+  {"name":"ChimeraGame","parents":[]},
+  {"name":"Game","parents":[],"methods":[{"name":"GetWorld","returnType":"World"}]},
+  {"name":"System","parents":[],"staticMethods":[{"name":"GetTickCount","returnType":"static proto int","signature":"static proto int GetTickCount (int prev=0)","params":[{"type":"int"}]}]},
+  {"name":"string","parents":[],"methods":[{"name":"IsEmpty","returnType":"proto external bool","signature":"proto external bool IsEmpty ()","params":[]}],"staticMethods":[
+    {"name":"Format","returnType":"static proto string","signature":"static proto string Format (string fmt, void param1=NULL, void param2=NULL, void param3=NULL, void param4=NULL, void param5=NULL, void param6=NULL, void param7=NULL, void param8=NULL, void param9=NULL)","params":[{"type":"string"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"},{"type":"void"}]}
+  ]},
+  {"name":"InventoryStorageManagerComponent","parents":["GameComponent"],"methods":[
+    {"name":"GetStorages","returnType":"proto external int","signature":"proto external int GetStorages (out notnull array< BaseInventoryStorageComponent > outStorages, EStoragePurpose purpose=EStoragePurpose.PURPOSE_ANY)","params":[{"type":"out notnull array< BaseInventoryStorageComponent >"},{"type":"EStoragePurpose"}]},
+    {"name":"FindItemWithComponents","returnType":"proto external IEntity","signature":"proto external IEntity FindItemWithComponents (array< TypeName > componentsQuery, EStoragePurpose purpose=EStoragePurpose.PURPOSE_DEPOSIT)","params":[{"type":"array< TypeName >"},{"type":"EStoragePurpose"}]}
+  ]},
+  {"name":"BaseInventoryStorageComponent","parents":["InventoryItemComponent"],"methods":[
+    {"name":"GetAll","returnType":"proto external int","signature":"proto external int GetAll (out notnull array< IEntity > outItems, bool includeChildComponents=true)","params":[{"type":"out notnull array< IEntity >"},{"type":"bool"}]},
+    {"name":"GetOwnedStorages","returnType":"proto external bool","signature":"proto external bool GetOwnedStorages (out notnull array< BaseInventoryStorageComponent > outStorages, int depth, bool includeHierarchy)","params":[{"type":"out notnull array< BaseInventoryStorageComponent >"},{"type":"int"},{"type":"bool"}]}
+  ]},
+  {"name":"IEntity","parents":["Managed"],"methods":[{"name":"FindComponent","returnType":"proto external Managed","signature":"proto external Managed FindComponent (TypeName typeName)","params":[{"type":"TypeName"}]}]},
+  {"name":"ScriptCallQueue","parents":[],"methods":[{"name":"CallLater","returnType":"proto void"},{"name":"Remove","returnType":"proto void"}]},
+  {"name":"ScriptInvokerBase","parents":["Managed"],"methods":[{"name":"Insert","returnType":"proto void"}]},
+  {"name":"vector","parents":[],"methods":[{"name":"Length","returnType":"proto external float"}]}
+]

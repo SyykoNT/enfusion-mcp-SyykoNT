@@ -1,11 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { WorkbenchClient } from "../workbench/client.js";
+import type { Config } from "../config.js";
+import { coalitionPreview, previewFields, previewTypes } from "../coalition/placement-preview.js";
+import { WorkbenchError, isUndefinedHandler, type WorkbenchClient } from "../workbench/client.js";
 import { ensureMode, formatConnectionStatus } from "../workbench/status.js";
 
 const SF = "Prefabs/Systems/ScenarioFramework/Components";
 
-// GUIDs verified from live Workbench layer files (TESTING CLAUD sample worlds)
 const PREFABS: Record<string, Record<string, string>> = {
   kill: {
     layerTask: `{2008B4EE6C4D528E}${SF}/LayerTaskKill.et`,
@@ -31,23 +32,39 @@ const AREA_PREFAB    = `{C72F956E4AC6A6E7}${SF}/Area.et`;
 const LAYER_PREFAB   = `{5F9FFF4BF027B3A3}${SF}/Layer.et`;
 const SLOT_AI_PREFAB = `{8D43830F02C3F114}${SF}/SlotAI.et`;
 
-// ---------------------------------------------------------------------------
-// Shared helpers for WB scenario tools
-// ---------------------------------------------------------------------------
+async function place(client: WorkbenchClient, placed: string[], params: { prefab: string; name: string; position?: string }): Promise<void> {
+  try {
+    await client.call("EMCP_WB_CreateEntity", params);
+  } catch (e) {
+    if (e instanceof WorkbenchError && e.code === "TIMEOUT" && e.maybeSent !== false) e.message += `\n"${params.name}" may still be created once Workbench answers.`;
+    throw e;
+  }
+  placed.push(params.name);
+}
 
-/** Delete all entities in the placed list (best-effort cleanup on failure). */
-async function cleanupEntities(client: WorkbenchClient, placed: string[]): Promise<string[]> {
+async function cleanupEntities(client: WorkbenchClient, placed: string[], failure: unknown): Promise<string> {
+  if (!placed.length) return "No entities needed cleanup.";
+  const stops = (e: unknown) => e instanceof WorkbenchError && (e.code === "TIMEOUT" || e.code === "HANDLERS_ABSENT" || isUndefinedHandler(e));
   const cleaned: string[] = [];
+  let stopped = stops(failure);
+  const why = new Set<string>();
   for (const entityName of placed) {
+    if (stopped) break;
     try {
       await client.call("EMCP_WB_DeleteEntity", { name: entityName });
       cleaned.push(entityName);
-    } catch { /* Entity might not exist */ }
+    } catch (e) {
+      stopped = stops(e);
+      why.add(e instanceof Error ? e.message : String(e));
+    }
   }
-  return cleaned;
+  const done = cleaned.length > 0 ? `Cleaned up ${cleaned.length} entities: ${cleaned.join(", ")}` : "";
+  const left = placed.filter((n) => !cleaned.includes(n));
+  if (!left.length) return done;
+  return [done, `${stopped ? "Workbench stopped taking calls, so cleanup stopped. " : ""}Placed and not confirmed deleted: ${left.join(", ")}. ` +
+    "Check the world once Workbench answers, then delete them.", ...why].filter(Boolean).join("\n");
 }
 
-/** Set a component property via WB API. Collects warnings for properties that can't be set. */
 async function setEntityProp(
   client: WorkbenchClient,
   warnings: string[],
@@ -58,7 +75,6 @@ async function setEntityProp(
   const dot = componentDotProp.lastIndexOf(".");
   const propertyPath = dot === -1 ? "" : componentDotProp.slice(0, dot);
   let propertyKey    = dot === -1 ? componentDotProp : componentDotProp.slice(dot + 1);
-  // Strip surrounding quotes from property key (Enfusion file format uses "faction affiliation" style keys)
   if (propertyKey.startsWith('"') && propertyKey.endsWith('"')) {
     propertyKey = propertyKey.slice(1, -1);
   }
@@ -70,7 +86,6 @@ async function setEntityProp(
   }
 }
 
-/** Resolve position — use provided value, or query current camera position. */
 async function resolvePosition(
   client: WorkbenchClient,
   position: string | undefined,
@@ -84,47 +99,38 @@ async function resolvePosition(
   return { error: `**${toolName} failed**\nCould not get camera position: ${camRes.message ?? "unknown error"}. Pass an explicit 'position' parameter.` };
 }
 
-export function registerScenarioTools(server: McpServer, client: WorkbenchClient): void {
-
-  // ---------------------------------------------------------------------------
-  // Conflict base placement tool constants
-  // ---------------------------------------------------------------------------
+export function registerScenarioTools(server: McpServer, client: WorkbenchClient, config?: Config): void {
 
   const CONFLICT_BASE_PREFAB   = "{2BCE96CD93121D01}Prefabs/Systems/MilitaryBase/ConflictBase_Base.et";
   const CONFLICT_SPAWN_PREFAB  = "{E7F4D5562F48DDE4}Prefabs/MP/Spawning/SpawnPoint_Base.et";
 
-  // Faction-specific patrol prefabs (faction affiliation pre-baked — no property setting needed)
-  // FIA has a known faction-specific GUID; US/USSR use base + property set via fixed setEntityProp
   const PATROL_PREFAB_BY_FACTION: Record<string, string> = {
     FIA: "{9273AB931008C271}Prefabs/Systems/AmbientPatrol/AmbientPatrolSpawnpoint_FIA.et",
   };
   const CONFLICT_PATROL_PREFAB_DEFAULT = "{1E4C8AD00BBB16AA}Prefabs/Systems/AmbientPatrol/AmbientPatrolSpawnpoint_Base.et";
 
-  // Patrol offsets relative to base position (x, z)
   const PATROL_OFFSETS = [[30,0],[-30,0],[0,30],[0,-30],[25,25],[-25,-25]] as [number,number][];
 
-  server.registerTool(
-    "scenario_create",
-    {
+  const createConfig = {
       description:
         "Create a scenario element in the live Workbench scene. " +
         "Use type='objective' for Scenario Framework objectives (SP/co-op narrative missions): " +
         "places an Area → LayerTask → Layer_AI → SlotKill + SlotAI hierarchy. " +
         "Use type='base' for Conflict multiplayer bases: places a ConflictBase entity, " +
         "ambient patrol spawnpoints, and a faction spawn point. " +
-        "Requires Workbench running in Edit mode with a world open.",
-      inputSchema: {
+        "Requires Workbench running in Edit mode with a world open." +
+        (config?.coalitionTools ? " Coalition types coaMarker, coaSpawn and coaTaskAnchor require dryRun: true and never place anything." : ""),
+      inputSchema: (() => {
+        const legacy = {
         type: z
           .enum(["base", "objective"])
           .describe("Action discriminator. 'objective' = Scenario Framework objective (SP/co-op). 'base' = Conflict military base (MP)."),
 
-        // --- shared ---
         position: z
           .string()
           .optional()
           .describe("World position as 'x y z' (e.g. '1234 0 5678'). Omit to place at the current camera position."),
 
-        // --- (objective) params ---
         taskType: z
           .enum(["kill", "clearArea", "destroy"])
           .optional()
@@ -134,7 +140,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
           .optional()
           .describe(
             "(objective) Short identifier used as entity name prefix and task title (e.g. 'Eliminate_Patrol'). " +
-            "No spaces — use underscores. All placed entity names derive from this."
+            "No spaces: use underscores. All placed entity names derive from this."
           ),
         description: z
           .string()
@@ -149,7 +155,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
             "For 'destroy' type this is a vehicle or object prefab. " +
             "For 'clearArea' type this is the object prefab to clear. " +
             "Use asset_search to find the GUID-prefixed path. " +
-            "WARNING: do NOT pass a group prefab here — that causes a NULL pointer crash at runtime."
+            "WARNING: do NOT pass a group prefab here: that causes a NULL pointer crash at runtime."
           ),
         aiGroupPrefab: z
           .string()
@@ -169,7 +175,6 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
           .optional()
           .describe("(objective) Faction key that owns this task (e.g. 'US', 'USSR'). Optional."),
 
-        // --- (base) params ---
         baseName: z
           .string()
           .optional()
@@ -193,13 +198,27 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
           .max(6)
           .default(2)
           .describe("(base) Number of ambient patrol spawnpoints to place around the base (0-6, default 2)."),
-      },
-    },
-    async (args) => {
+        };
+        return config?.coalitionTools ? z.object({
+          ...legacy, ...previewFields,
+          type: z.enum(["base", "objective", ...previewTypes]),
+          triggerRadius: z.number().optional(),
+          patrolCount: z.number().min(0).max(6).optional(),
+        }) : z.object(legacy);
+      })(),
+  };
+  server.registerTool(
+    "scenario_create",
+    createConfig,
+    async (args: z.output<typeof createConfig.inputSchema>) => {
       const { type } = args;
+      if (type !== "base" && type !== "objective") return coalitionPreview(client, config, args);
+      if ("dryRun" in args && args.dryRun !== undefined) {
+        return { content: [{ type: "text" as const, text: `Error: dryRun is not supported for type '${type}'; this type always places entities. Call again without dryRun. Nothing was placed.` }], isError: true };
+      }
 
       if (type === "objective") {
-        const { taskType, taskName, description, position, targetPrefab, aiGroupPrefab, triggerRadius, faction } = args;
+        const { taskType, taskName, description, position, targetPrefab, aiGroupPrefab, triggerRadius = 100, faction } = args;
 
         const modeErr = await ensureMode(client, "edit", "create scenario objective");
         if (modeErr) {
@@ -234,49 +253,32 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
         const resolvedPosition = posResult.position;
 
         try {
-          // 1. Place Area at position
-          await client.call("EMCP_WB_CreateEntity", { prefab: AREA_PREFAB, name: names.area, position: resolvedPosition });
-          placed.push(names.area);
+          await place(client, placed, { prefab: AREA_PREFAB, name: names.area, position: resolvedPosition });
 
-          // 2-5. Place children at world origin, reparent with transformChildToParentSpace=false
-          // so their local coords stay 0 0 0 (at parent's origin).
-          await client.call("EMCP_WB_CreateEntity", { prefab: p.layerTask, name: names.layerTask });
-          placed.push(names.layerTask);
+          await place(client, placed, { prefab: p.layerTask, name: names.layerTask });
           await client.call("EMCP_WB_ModifyEntity", { action: "reparent", name: names.layerTask, value: names.area });
 
-          // SlotKill/SlotClearArea/SlotDestroy must be a DIRECT child of LayerTask (not inside Layer_AI).
-          // GetSlotTask() only searches direct children of LayerTask for SCR_ScenarioFrameworkSlotTask.
-          await client.call("EMCP_WB_CreateEntity", { prefab: p.slot, name: names.slot });
-          placed.push(names.slot);
+          await place(client, placed, { prefab: p.slot, name: names.slot });
           await client.call("EMCP_WB_ModifyEntity", { action: "reparent", name: names.slot, value: names.layerTask });
 
-          await client.call("EMCP_WB_CreateEntity", { prefab: LAYER_PREFAB, name: names.layerAI });
-          placed.push(names.layerAI);
+          await place(client, placed, { prefab: LAYER_PREFAB, name: names.layerAI });
           await client.call("EMCP_WB_ModifyEntity", { action: "reparent", name: names.layerAI, value: names.layerTask });
 
-          await client.call("EMCP_WB_CreateEntity", { prefab: SLOT_AI_PREFAB, name: names.slotAI });
-          placed.push(names.slotAI);
+          await place(client, placed, { prefab: SLOT_AI_PREFAB, name: names.slotAI });
           await client.call("EMCP_WB_ModifyEntity", { action: "reparent", name: names.slotAI, value: names.layerAI });
 
-          // 6. Wire properties — Area trigger (m_fAreaRadius confirmed from game sample layers)
           await setEntityProp(client, propWarnings, names.area, "SCR_ScenarioFrameworkArea.m_fAreaRadius", String(triggerRadius));
 
-          // 7. Wire properties — LayerTask title/description/faction
           await setEntityProp(client, propWarnings, names.layerTask, `${p.layerComp}.m_sTaskTitle`, taskName);
           await setEntityProp(client, propWarnings, names.layerTask, `${p.layerComp}.m_sTaskDescription`, description);
           if (faction) {
             await setEntityProp(client, propWarnings, names.layerTask, `${p.layerComp}.m_sFactionKey`, faction);
           }
 
-          // 8. Wire Slot — what to spawn / kill
-          // targetPrefab must be a character prefab for kill type (group prefab causes NULL pointer crash in SCR_TaskKill.OnGroupEmpty)
           await setEntityProp(client, propWarnings, names.slot, `${p.slotComp}.m_sObjectToSpawn`, targetPrefab);
-          // Give the target a wait waypoint so it stands in place
           await setEntityProp(client, propWarnings, names.slot, `${p.slotComp}.m_sWPToSpawn`, "{531EC45063C1F57B}Prefabs/AI/Waypoints/AIWaypoint_Wait.et");
-          // Activate only when player enters the area trigger (not on mission start)
           await setEntityProp(client, propWarnings, names.slot, `${p.slotComp}.m_eActivationType`, "ON_TRIGGER_ACTIVATION");
 
-          // 9. Wire SlotAI — group to spawn, also trigger-activated
           await setEntityProp(client, propWarnings, names.slotAI, "SCR_ScenarioFrameworkSlotAI.m_sObjectToSpawn", aiGroupPrefab);
           await setEntityProp(client, propWarnings, names.slotAI, "SCR_ScenarioFrameworkSlotAI.m_eActivationType", "ON_TRIGGER_ACTIVATION");
 
@@ -297,7 +299,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
           if (propWarnings.length > 0) {
             lines.push(
               ``,
-              `**Property warnings** (${propWarnings.length} properties could not be set — set them manually in Workbench):`,
+              `**Property warnings** (${propWarnings.length} properties could not be set: set them manually in Workbench):`,
               ...propWarnings,
               ``,
               `Cause: setProperty returns false when the component class is not compiled in the current`,
@@ -320,7 +322,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
 
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
-          const cleaned = await cleanupEntities(client, placed);
+          const cleaned = await cleanupEntities(client, placed, e);
           return {
             content: [{
               type: "text" as const,
@@ -328,9 +330,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
                 `**scenario_create (objective) failed**`,
                 `Error: ${msg}`,
                 ``,
-                cleaned.length > 0
-                  ? `Cleaned up ${cleaned.length} entities: ${cleaned.join(", ")}`
-                  : "No entities needed cleanup.",
+                cleaned,
               ].join("\n") + formatConnectionStatus(client),
             }],
             isError: true,
@@ -339,7 +339,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
       }
 
       if (type === "base") {
-        const { baseName, position, baseFaction, baseType, patrolCount } = args;
+        const { baseName, position, baseFaction, baseType, patrolCount = 2 } = args;
 
         const modeErr = await ensureMode(client, "edit", "create conflict base");
         if (modeErr) {
@@ -365,7 +365,6 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
         }
         const resolvedPosition = posResult.position;
 
-        // Parse position for patrol offsets
         const posParts = resolvedPosition.trim().split(/\s+/);
         const px = parseFloat(posParts[0] ?? "0");
         const py = parseFloat(posParts[1] ?? "0");
@@ -377,11 +376,8 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
         };
 
         try {
-          // 1. Place base entity
-          await client.call("EMCP_WB_CreateEntity", { prefab: CONFLICT_BASE_PREFAB, name: names.base, position: resolvedPosition });
-          placed.push(names.base);
+          await place(client, placed, { prefab: CONFLICT_BASE_PREFAB, name: names.base, position: resolvedPosition });
 
-          // 2. Wire base properties
           await setEntityProp(client, propWarnings, names.base, "SCR_CampaignMilitaryBaseComponent.m_sBaseName", baseName);
           await setEntityProp(client, propWarnings, names.base, 'SCR_FactionAffiliationComponent."faction affiliation"', baseFaction);
           if (baseType === "MOB") {
@@ -391,8 +387,6 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
             await setEntityProp(client, propWarnings, names.base, "SCR_CampaignSeizingComponent.Enabled", "0");
           }
 
-          // 3. Place patrol spawnpoints around base
-          // Use faction-specific prefab where available (faction pre-baked), otherwise base + property set
           const patrolPrefab = PATROL_PREFAB_BY_FACTION[baseFaction] ?? CONFLICT_PATROL_PREFAB_DEFAULT;
           const needsFactionProp = !(baseFaction in PATROL_PREFAB_BY_FACTION);
           const count = Math.min(Math.max(patrolCount, 0), 6);
@@ -401,18 +395,14 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
             const [ox, oz] = PATROL_OFFSETS[i]!;
             const patrolPos = `${px + ox} ${py} ${pz + oz}`;
             const patrolName = `${baseName}_Patrol_${i + 1}`;
-            await client.call("EMCP_WB_CreateEntity", { prefab: patrolPrefab, name: patrolName, position: patrolPos });
-            placed.push(patrolName);
+            await place(client, placed, { prefab: patrolPrefab, name: patrolName, position: patrolPos });
             patrolNames.push(patrolName);
             if (needsFactionProp) {
               await setEntityProp(client, propWarnings, patrolName, 'SCR_FactionAffiliationComponent."faction affiliation"', baseFaction);
             }
           }
 
-          // 4. Place spawn point
-          await client.call("EMCP_WB_CreateEntity", { prefab: CONFLICT_SPAWN_PREFAB, name: names.spawnPoint, position: resolvedPosition });
-          placed.push(names.spawnPoint);
-          // m_sFaction is a root entity property on SCR_SpawnPoint, not inside a component
+          await place(client, placed, { prefab: CONFLICT_SPAWN_PREFAB, name: names.spawnPoint, position: resolvedPosition });
           await setEntityProp(client, propWarnings, names.spawnPoint, "m_sFaction", baseFaction);
 
           const lines = [
@@ -430,7 +420,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
           if (propWarnings.length > 0) {
             lines.push(
               ``,
-              `**Property warnings** (${propWarnings.length} properties could not be set — set manually in Workbench):`,
+              `**Property warnings** (${propWarnings.length} properties could not be set: set manually in Workbench):`,
               ...propWarnings,
             );
           }
@@ -451,7 +441,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
 
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
-          const cleaned = await cleanupEntities(client, placed);
+          const cleaned = await cleanupEntities(client, placed, e);
           return {
             content: [{
               type: "text" as const,
@@ -459,9 +449,7 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
                 `**scenario_create (base) failed**`,
                 `Error: ${msg}`,
                 ``,
-                cleaned.length > 0
-                  ? `Cleaned up ${cleaned.length} entities: ${cleaned.join(", ")}`
-                  : "No entities needed cleanup.",
+                cleaned,
               ].join("\n") + formatConnectionStatus(client),
             }],
             isError: true,
@@ -469,7 +457,6 @@ export function registerScenarioTools(server: McpServer, client: WorkbenchClient
         }
       }
 
-      // Should never reach here due to z.enum constraint, but TypeScript needs a return
       return {
         content: [{ type: "text" as const, text: `**scenario_create failed**\nUnknown type.` }],
         isError: true,

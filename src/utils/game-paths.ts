@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { resolve, join, sep, basename, dirname, isAbsolute, relative } from "node:path";
+import { resolve, join, sep, basename, dirname, isAbsolute, relative, posix, win32, type PlatformPath } from "node:path";
 import type { Config } from "../config.js";
 import { readGproj } from "../workbench/cli.js";
-import { forbiddenRoot, realPathOf } from "./safe-path.js";
+import { resolveAddonTarget } from "../pak/stack.js";
+import { getProperty, parse } from "../formats/enfusion-text.js";
+import { FORBIDDEN_HINT, forbiddenReason, forbiddenRoot, realPathOf, realSpellingOf } from "./safe-path.js";
+import { STOCK_WORKBENCH_EXE } from "./workbench-image.js";
 
 let shellDocs: string | null | undefined;
-/** The Documents folder Windows records (it can be moved anywhere), or null off Windows or when the read fails. */
 function shellDocuments(): string | null {
   if (shellDocs !== undefined) return shellDocs;
   shellDocs = null;
@@ -19,34 +21,23 @@ function shellDocuments(): string | null {
     const raw = /Personal\s+REG_(?:EXPAND_)?SZ\s+(.+)/.exec(out)?.[1]?.trim();
     if (raw) shellDocs = raw.replace(/%([^%]+)%/g, (m, v: string) => process.env[v] ?? m);
   } catch {
-    // keep the two fixed candidates
   }
   return shellDocs;
 }
 
-/**
- * The "My Games" folder Arma Reforger and Workbench write to: under the Documents folder Windows
- * records, else Documents or OneDrive\Documents in the home folder, whichever holds an Arma folder.
- */
 export function myGamesDir(documents: string | null = shellDocuments()): string {
   const home = homedir();
   let profile = "";
   try {
     profile = userInfo().homedir;
   } catch {
-    // no profile: use the shell folder as written
   }
-  // A shell folder inside the user profile follows the home folder, as %USERPROFILE% would
   const rel = documents && profile ? relative(profile, documents) : "";
   const docs = documents && rel && !rel.startsWith("..") && !isAbsolute(rel) ? join(home, rel) : documents;
   const dirs = [...(docs ? [join(docs, "My Games")] : []), join(home, "Documents", "My Games"), join(home, "OneDrive", "Documents", "My Games")];
   return dirs.find((d) => existsSync(join(d, "ArmaReforgerWorkbench")) || existsSync(join(d, "ArmaReforger"))) ?? join(home, "Documents", "My Games");
 }
 
-/**
- * Resolve the game data directory (loose/extracted files).
- * Tries gamePath/addons/data first (standard Steam install), then gamePath/addons.
- */
 export function resolveGameDataPath(gamePath: string): string | null {
   const dataPath = join(gamePath, "addons", "data");
   if (existsSync(dataPath)) return dataPath;
@@ -55,36 +46,29 @@ export function resolveGameDataPath(gamePath: string): string | null {
   return null;
 }
 
-/**
- * Find a loose file in the game data directory.
- * Handles paths with DataXXX prefix ("Data006/Prefabs/...") and bare paths ("Prefabs/...").
- */
 export function findLooseFile(gameDataPath: string, relativePath: string): string | null {
   const direct = join(gameDataPath, relativePath);
   if (existsSync(direct)) return direct;
 
-  if (!relativePath.startsWith("Data")) {
+  if (!/^data\d*[\\/]/i.test(relativePath)) {
     try {
       const entries = readdirSync(gameDataPath, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isDirectory() || !entry.name.startsWith("Data")) continue;
+        if (!entry.isDirectory() || !/^data/i.test(entry.name)) continue;
         const candidate = join(gameDataPath, entry.name, relativePath);
         if (existsSync(candidate)) return candidate;
       }
     } catch {
-      // ignore
     }
   }
 
   return null;
 }
 
-/** Find the addon directory: by modName (folder name) or first addon with a .gproj. */
 export function resolveAddonDir(projectPath: string, modName?: string): string | null {
   if (modName) {
     const base = resolve(projectPath);
     const dir = resolve(base, modName);
-    // Prevent path traversal — modName must not escape projectPath
     if (dir !== base && !dir.startsWith(base + sep)) return null;
     return existsSync(dir) ? dir : null;
   }
@@ -96,33 +80,78 @@ export function resolveAddonDir(projectPath: string, modName?: string): string |
       if (findGproj(dir)) return dir;
     }
   } catch {
-    // ignore
   }
   return null;
 }
 
-/** True when the addon's .gproj GUID or ID, or its folder name, is listed in ENFUSION_PROTECTED_ADDONS. */
 export function isProtectedAddon(config: Config, gproj: string): boolean {
-  const { id, guid } = readGproj(gproj);
-  const name = basename(dirname(gproj));
-  return (config.protectedAddons ?? []).some((p) => [guid, id, name].some((v) => v && v.toLowerCase() === p.toLowerCase()));
+  return ownProtected(config, gproj) || protectedAddonOf(config, gproj) !== null;
 }
 
-/** The protected addon folder that holds path (its nearest parent with a .gproj), or null. */
+function ownProtected(config: Config, gproj: string): boolean {
+  const dir = dirname(gproj);
+  let all = [gproj];
+  try {
+    all = [gproj, ...readdirSync(dir, { withFileTypes: true }).filter((e) => !e.isDirectory() && /\.gproj$/i.test(e.name)).map((e) => join(dir, e.name))];
+  } catch {
+  }
+  const values = [...all.flatMap(gprojIds), basename(dir), basename(realFolder(dir) ?? "")];
+  return (config.protectedAddons ?? []).some((p) => values.some((v) => v && v.toLowerCase() === p.toLowerCase()));
+}
+
+function gprojIds(gproj: string): string[] {
+  const { id, guid } = readGproj(gproj);
+  try {
+    const node = parse(readFileSync(gproj, "utf-8"));
+    return [id, guid, ...["ID", "GUID"].map((k) => getProperty(node, k)).filter((v): v is string => typeof v === "string")];
+  } catch {
+    return [id, guid];
+  }
+}
+
+export const UNLISTED = " <cannot be listed>";
+
 export function protectedAddonOf(config: Config, path: string): string | null {
+  if (!config.protectedAddons?.length) return null;
+  let real = path;
+  try {
+    real = realSpellingOf(path);
+  } catch {
+  }
+  return nearestProtected(config, path) ?? nearestProtected(config, real);
+}
+
+function nearestProtected(config: Config, path: string): string | null {
   for (let d = dirname(resolve(path)); ; d = dirname(d)) {
-    const g = findGproj(d);
-    if (g) return isProtectedAddon(config, g) ? d : null;
+    let g: string | undefined;
+    try {
+      g = readdirSync(d, { withFileTypes: true }).find((e) => !e.isDirectory() && /\.gproj$/i.test(e.name))?.name;
+    } catch (e) {
+      if (!["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) return `${d}${UNLISTED}`;
+    }
+    if (g && ownProtected(config, join(d, g))) return d;
     if (dirname(d) === d) return null;
   }
 }
 
-/**
- * The addon a file-writing tool may write into. Needs an explicit projectPath (wins) or modName
- * (under the project path or an ENFUSION_ADDONS_DIR entry): writes never fall back to
- * ENFUSION_DEFAULT_MOD or the first addon found. Refuses forbidden roots (installs, Workshop
- * caches), the projects folder itself, folders without a .gproj and ENFUSION_PROTECTED_ADDONS.
- */
+export function containsReal(root: string, dir: string, path: Pick<PlatformPath, "relative" | "join" | "sep">): boolean {
+  const r = path.relative(root, dir);
+  return r !== ".." && !r.startsWith(".." + path.sep) && path.join(root, r) === dir;
+}
+
+export function realFolder(p: string): string | undefined {
+  try {
+    return statSync(p).isDirectory() ? realpathSync.native(p) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function holds(root: string, dir: string): boolean {
+  const [r, d] = [realFolder(root), realFolder(dir)];
+  return r !== undefined && d !== undefined && containsReal(r, d, process.platform === "win32" ? win32 : posix);
+}
+
 export function resolveWriteAddon(
   config: Config,
   { projectPath, modName }: { projectPath?: string; modName?: string }
@@ -131,14 +160,11 @@ export function resolveWriteAddon(
   if (projectPath) {
     dir = resolve(projectPath);
   } else if (modName) {
-    const bases = [config.projectPath, ...(config.addonsDir ?? "").split(",")].map((d) => d.trim()).filter(Boolean);
-    const found = bases.map((b) => resolveAddonDir(b, modName)).find((d) => d);
-    if (!found) {
-      return {
-        error: `modName "${modName}" not found under ${config.projectPath} or ENFUSION_ADDONS_DIR. For an addon elsewhere (for example a test addon folder) pass projectPath.`,
-      };
+    try {
+      dir = resolveAddonTarget(config, modName).root;
+    } catch (e) {
+      return { error: `modName ${(e as Error).message}. For an addon elsewhere (for example a test addon folder) pass projectPath.` };
     }
-    dir = found;
   } else {
     return {
       error: `No target addon. Pass modName (a folder under ${config.projectPath}) or projectPath (an addon root). Writes never default to ENFUSION_DEFAULT_MOD.`,
@@ -147,7 +173,7 @@ export function resolveWriteAddon(
 
   const root = forbiddenRoot(config, dir);
   if (root) {
-    return { error: `Refused: ${dir} is inside ${root} (game or Tools install, Workshop cache, or ENFUSION_FORBIDDEN_DIRS). Copy what you need into your own addon.` };
+    return { error: `Refused: ${dir} ${forbiddenReason(dir, root, FORBIDDEN_HINT)}. Copy what you need into your own addon.` };
   }
   if (realPathOf(dir) === realPathOf(config.projectPath)) {
     return { error: `Refused: ${dir} is the projects folder, not an addon. Pass modName or projectPath of one addon.` };
@@ -158,38 +184,33 @@ export function resolveWriteAddon(
   if (isProtectedAddon(config, gproj)) {
     return { error: `Refused: ${basename(dir)} (GUID ${readGproj(gproj).guid || "unknown"}) is protected (ENFUSION_PROTECTED_ADDONS). Use a test addon.` };
   }
+  if (config.writeRoots?.length && !config.writeRoots.some((root) => holds(root, dir))) {
+    return { error: `Refused: ${dir} is outside every folder in writeRoots of profile "${config.profile}" (ENFUSION_PROFILES_FILE).` };
+  }
   return { dir, gproj };
 }
 
-const WORKBENCH_EXE_NAME = "ArmaReforgerWorkbenchSteamDiag.exe";
 const WORKBENCH_SUBDIR = "Workbench";
 
-/**
- * Find the Workbench executable given the tools installation path.
- * Checks the Workbench subdirectory first (standard Steam layout),
- * then the root in case the config points directly to Workbench/.
- */
 export function findWorkbenchExe(workbenchPath: string): string | null {
-  const subPath = join(workbenchPath, WORKBENCH_SUBDIR, WORKBENCH_EXE_NAME);
+  const subPath = join(workbenchPath, WORKBENCH_SUBDIR, STOCK_WORKBENCH_EXE);
   if (existsSync(subPath)) return subPath;
 
-  const rootPath = join(workbenchPath, WORKBENCH_EXE_NAME);
+  const rootPath = join(workbenchPath, STOCK_WORKBENCH_EXE);
   if (existsSync(rootPath)) return rootPath;
 
   return null;
 }
 
-/** Find the first .gproj file in a directory. */
 export function findGproj(dir: string): string | null {
   try {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const e of entries) {
-      if (!e.isDirectory() && e.name.endsWith(".gproj")) {
+      if (!e.isDirectory() && /\.gproj$/i.test(e.name)) {
         return join(dir, e.name);
       }
     }
   } catch {
-    // ignore
   }
   return null;
 }
